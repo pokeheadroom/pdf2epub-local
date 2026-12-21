@@ -40,6 +40,7 @@ def cmd_inspect(pdf_path: Path, output: Path | None) -> None:
         "n_pages": report.n_pages,
         "is_mrc_pdf": report.is_mrc_pdf,
         "archetype": report.archetype,
+        "layer_summary": report.layer_summary,
         "metadata_issues": report.metadata_issues,
         "stats": report.stats,
     }, ensure_ascii=False, indent=2))
@@ -49,7 +50,7 @@ def cmd_inspect(pdf_path: Path, output: Path | None) -> None:
 @click.argument("pdf_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path), help="Output EPUB3 path.")
 @click.option("-w", "--work-dir", type=click.Path(file_okay=False, path_type=Path), default=None, help="Cache/intermediate work directory.")
-@click.option("--mode", type=click.Choice(["auto", "reflow", "fxl"]), default="auto", show_default=True)
+@click.option("--mode", type=click.Choice(["auto", "reflow", "hybrid", "fxl"]), default="auto", show_default=True)
 @click.option("--ocr", "ocr_mode", type=click.Choice(["always", "auto", "embedded"]), default="always", show_default=True)
 @click.option("--dpi", type=int, default=280, show_default=True)
 @click.option("--workers", type=int, default=None, help="Parallel worker count (defaults to CPU count - 2, capped at 8).")

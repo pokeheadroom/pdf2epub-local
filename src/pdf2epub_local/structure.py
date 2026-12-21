@@ -416,6 +416,9 @@ def parse_printed_toc(
         else:
             if len(title_part) >= 1 and not (re.search(r"\.\s*$", title_part) and len(title_part.split()) <= 2):
                 pending_title = _dehyphen_join(pending_title, title_part).strip()
+    from .recovery import enforce_roman_monotonicity
+
+    enforce_roman_monotonicity(entries)
     return entries
 
 

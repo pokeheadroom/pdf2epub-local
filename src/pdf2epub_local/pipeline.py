@@ -44,6 +44,17 @@ from .layout import (
     merge_cross_page_paragraphs,
     roman_to_int,
 )
+from .layout_onnx import (
+    ExtractedFigure,
+    HybridPageResult,
+    can_stitch_panoramic_pair,
+    get_optional_layout_engine,
+    is_layout_engine_available,
+    load_hybrid_cache,
+    save_hybrid_cache_line,
+    segment_and_ocr_hybrid_page,
+    stitch_panoramic_pair,
+)
 from .normalize import (
     SpanishNormalizer,
     clean_catalog_title,
@@ -592,30 +603,24 @@ def convert_reflowable_book(
             flush=True,
         )
 
-        # Preserve illustration/map/photo plates rotated upright via portable OSD & dict-hit gated captions
+        # Preserve illustration/map/photo plates using dual-angle 90/270 caption scoring (fixes KI-01!)
+        from .recovery import resolve_plate_orientation_dual_angle
+
         plate_assets_by_pdf_page: dict[int, tuple[str, str]] = {}
         for p in forensics.pages:
             if p.role in ("illustration_map", "photo_plate") and p.pdf_page not in (1, n):
                 if p.photo_score < 0.18 and p.chars < 20:
                     continue
                 rgb_tmp = render_page_rgb(doc, p.pdf_page - 1, dpi=180)
-                rot = detect_orientation_osd(normalize_background_gray(rgb_tmp), tessdata_dir=tessdata_dir)
+                osd_rot = detect_orientation_osd(normalize_background_gray(rgb_tmp), tessdata_dir=tessdata_dir)
+                rot, recovered_cap = resolve_plate_orientation_dual_angle(rgb_tmp, osd_rot, normalizer, lang="spa")
                 plate_jpg = work_dir / f"plate_p{p.pdf_page:03d}.jpg"
                 save_plate_image(doc, p.pdf_page - 1, plate_jpg, max_width=1400, dpi=200, jpeg_quality=85, rotate_cw=rot, trim_borders=True)
                 href = f"images/plate_{p.pdf_page:03d}.jpg"
                 assets.append(EpubAsset(id=f"plate-{p.pdf_page:03d}", href=href, media_type="image/jpeg", data=plate_jpg.read_bytes()))
 
-                raw_cap = ""
-                if rot != 0:
-                    arr = cv2.imread(str(plate_jpg), cv2.IMREAD_GRAYSCALE)
-                    if arr is not None:
-                        # Check both bottom and top 22% strips (handles 180°-flipped OSD ambiguities)
-                        for strip in (arr[int(arr.shape[0] * 0.78):, :], arr[:int(arr.shape[0] * 0.22), :]):
-                            cand = re.sub(r"\s+", " ", pytesseract.image_to_string(strip, lang="spa", config="--psm 6")).strip()[:160]
-                            if is_plausible_caption(cand, normalizer, min_dict_hit=0.55):
-                                raw_cap = cand
-                                break
-                elif p.pdf_page in ocr_pages:
+                raw_cap = recovered_cap
+                if not raw_cap and rot == 0 and p.pdf_page in ocr_pages:
                     raw_cap = re.sub(r"\s+", " ", ocr_pages[p.pdf_page].plain_text()).strip()[:160]
 
                 if is_plausible_caption(raw_cap, normalizer, min_dict_hit=0.55):
@@ -848,6 +853,392 @@ def convert_reflowable_book(
     }
 
 
+def convert_hybrid_illustrated_book(
+    pdf_path: Path,
+    out_epub: Path,
+    work_dir: Path,
+    forensics: BookForensics,
+    normalizer: SpanishNormalizer,
+    max_page_width: int = 1280,
+    jpeg_quality: int = 82,
+    workers: int | None = None,
+    bleed_strength: str = "soft",
+    epubcheck_jar: Path | None = None,
+    tessdata_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Reflowable EPUB3 for illustrated/photography books using image-masked layout separation.
+
+    Text-heavy essay pages reflow cleanly (preserving 2-column reading order); mixed pages
+    separate photographs (with framed-ad border expansion and nested newspaper-plate merging)
+    into cropped figures placed cleanly after their accompanying prose with a `[Figura N]`
+    reference marker. Facing panoramic photo spreads are stitched automatically.
+    """
+    t0 = time.time()
+    layout_engine = get_optional_layout_engine()
+    if layout_engine is None:
+        raise RuntimeError(
+            "Hybrid mode requires optional `rapid-layout` + `onnxruntime` "
+            "(install with: pip install 'pdf2epub-local[layout]')."
+        )
+    if workers is None:
+        workers = max(1, min(8, (os.cpu_count() or 4) - 2))
+
+    doc = open_pdf(pdf_path)
+    try:
+        n = len(doc)
+        key_pages = sorted({
+            i for i in range(n)
+            if i < 16 or i >= n - 6 or forensics.pages[i].role in ("toc", "colophon", "back_cover")
+        })
+        ocr_cache = work_dir / "ocr_key_pages.jsonl"
+        ocr_res = load_or_run_ocr(
+            pdf_path,
+            key_pages,
+            ocr_cache,
+            normalizer,
+            mode="always",
+            dpi=240,
+            lang="spa",
+            workers=min(workers, 8),
+            do_deskew=False,
+            bleed_strength=bleed_strength,
+            tessdata_dir=tessdata_dir,
+        )
+
+        cover_info = save_cover_image(doc, work_dir / "cover.jpg", page_index=0, max_width=1280, jpeg_quality=86)
+        cover_bytes = Path(cover_info["path"]).read_bytes()
+
+        front_texts = {p: ocr_res[p].plain_text() for p in sorted(ocr_res) if p <= 16}
+        colophon_texts = {
+            p: ocr_res[p].plain_text()
+            for p in sorted(ocr_res)
+            if forensics.pages[p - 1].role == "colophon" or p in (12, n - 5, n - 6)
+        }
+        back_lines = ocr_res[n].lines if n in ocr_res else []
+        meta = extract_metadata_cascade(forensics, doc, back_lines, front_texts, colophon_texts, normalizer)
+        title_text = "\n".join(ocr_res[p].plain_text() for p in sorted(ocr_res) if 7 <= p <= 11)
+        _enrich_metadata_from_title_and_colophon(meta, title_text, "\n".join(colophon_texts.values()), forensics)
+
+        toc_pages_info: list[tuple[int, list[LineBox], float]] = []
+        toc_heights: dict[int, float] = {}
+        toc_pnos: set[int] = set()
+        for p in sorted(ocr_res):
+            txt = ocr_res[p].plain_text()
+            if p <= 18 and re.search(r"^\s*(?:sumario|[ií]ndice)\b", txt, re.I | re.M) and not is_alphabetical_name_index_page(txt):
+                toc_pnos.add(p)
+                toc_pages_info.append((p, ocr_res[p].lines, ocr_res[p].width))
+                toc_heights[p] = ocr_res[p].height
+
+        offset_votes = []
+        for i in range(16, min(n - 2, 100)):
+            page = doc[i]
+            try:
+                tp = page.get_textpage()
+                try:
+                    txt = tp.get_text_range() or ""
+                finally:
+                    tp.close()
+            finally:
+                page.close()
+            m = re.search(
+                r"(?:^|\n)(\d{1,3})\s+(?:M[eé]xico|Introducci[oó]n|Presentaci[oó]n|La\s+Revoluci[oó]n)|(?:^|\n)(\d{1,3})\s*$",
+                txt[:200],
+            )
+            if m:
+                f = int(m.group(1) or m.group(2))
+                if 1 <= f <= n and -5 <= (i + 1 - f) <= 15:
+                    offset_votes.append((i + 1) - f)
+        offset = max(set(offset_votes), key=offset_votes.count) if offset_votes else 2
+        toc_entries = parse_printed_toc(toc_pages_info, normalizer, offset=offset, page_heights_by_page=toc_heights)
+
+        # Run or load resumable PP_DOC_LAYOUTV3 figure-separation + image-masked OCR across body pages
+        fig_dir = work_dir / "figures"
+        fig_dir.mkdir(parents=True, exist_ok=True)
+        hybrid_cache_path = work_dir / "hybrid_cache.jsonl"
+        hybrid_pages = load_hybrid_cache(hybrid_cache_path)
+
+        skip_roles = {"cover", "back_cover", "ia_boilerplate", "blank", "colophon"}
+        target_pnos = [
+            p.pdf_page
+            for p in forensics.pages
+            if 2 <= p.pdf_page <= n - 1
+            and p.role not in skip_roles
+            and p.pdf_page not in toc_pnos
+            and p.pdf_page >= 4
+        ]
+        # Skip front-matter title/credits/copyright pages that are already in front_texts (keep from p.6 panoramic or first TOC)
+        todo_pnos = [pno for pno in target_pnos if pno not in hybrid_pages]
+        if todo_pnos:
+            print(
+                f"  [Hybrid] Segmenting & mask-OCRing {len(todo_pnos)} pages (PP_DOC_LAYOUTV3 + Tesseract 5)...",
+                flush=True,
+            )
+            for idx_done, pno in enumerate(todo_pnos, start=1):
+                page_obj = doc[pno - 1]
+                try:
+                    pw_pt, ph_pt = page_obj.get_size()
+                finally:
+                    page_obj.close()
+                rgb_ocr = render_page_rgb(doc, pno - 1, dpi=240)
+                rgb = rgb_ocr
+                if rgb.shape[1] > max_page_width:
+                    scale = max_page_width / float(rgb.shape[1])
+                    rgb = cv2.resize(rgb, (max_page_width, int(round(rgb.shape[0] * scale))), interpolation=cv2.INTER_AREA)
+                hres = segment_and_ocr_hybrid_page(
+                    rgb, pno, float(pw_pt), float(ph_pt), fig_dir, layout_engine,
+                    rgb_ocr=rgb_ocr, lang="spa", jpeg_quality=jpeg_quality,
+                )
+                hybrid_pages[pno] = hres
+                save_hybrid_cache_line(hybrid_cache_path, hres)
+                if idx_done % 25 == 0 or idx_done == len(todo_pnos):
+                    print(f"    [Hybrid] {idx_done}/{len(todo_pnos)} pages processed (last=p.{pno}, figs={len(hres.figures)})", flush=True)
+
+        # Convert HybridPageResults into PageTextResult map for unified layout/column cleaning
+        from .ocr import PageTextResult
+
+        ocr_map: dict[int, PageTextResult] = {}
+        for pno, hres in hybrid_pages.items():
+            ocr_map[pno] = PageTextResult(
+                pdf_page=pno,
+                width=hres.width_pt,
+                height=hres.height_pt,
+                source="hybrid_masked_tesseract",
+                score_selected=0.95 if hres.lines else 0.0,
+                score_embedded=0.0,
+                score_tesseract=0.95 if hres.lines else 0.0,
+                deskew_angle=0.0,
+                rotated_cw=0,
+                lines=hres.lines,
+            )
+        cleaned_list, inferred_off = clean_pages_and_infer_offset(ocr_map, normalizer, is_two_col_book=False)
+        if inferred_off is not None and abs(inferred_off - offset) <= 2:
+            offset = inferred_off
+        cleaned_by_pno = {cp.pdf_page: cp for cp in cleaned_list}
+
+        # Detect facing panoramic spreads (e.g., p.6 + p.7) and stitch once
+        stitched_panos: dict[int, ExtractedFigure] = {}
+        consumed_odd_pnos: set[int] = set()
+        for pno in sorted(hybrid_pages):
+            if pno % 2 == 0 and (pno + 1) in hybrid_pages:
+                if can_stitch_panoramic_pair(hybrid_pages[pno], hybrid_pages[pno + 1]):
+                    pano = stitch_panoramic_pair(
+                        hybrid_pages[pno].figures[0],
+                        hybrid_pages[pno + 1].figures[0],
+                        fig_dir,
+                        jpeg_quality=jpeg_quality,
+                    )
+                    if pano is not None:
+                        stitched_panos[pno] = pano
+                        consumed_odd_pnos.add(pno + 1)
+
+        # Build chapter buckets keyed by Sumario TOC entries (falling back to single body stream)
+        toc_starts: list[tuple[int, str]] = []
+        for te in toc_entries:
+            if te.pdf_page and 1 <= te.pdf_page <= n:
+                toc_starts.append((te.pdf_page, te.title))
+        toc_starts.sort(key=lambda x: x[0])
+
+        assets: list[EpubAsset] = [
+            EpubAsset(id="cover-img", href="images/cover.jpg", media_type="image/jpeg", data=cover_bytes, properties="cover-image")
+        ]
+        chapters: list[EpubChapter] = [
+            EpubChapter(
+                id="cover",
+                filename="cover.xhtml",
+                title="Portada",
+                body_html=f'    <div class="cover-page"><img src="images/cover.jpg" alt="{_esc(meta.title)} — Portada"/></div>',
+            ),
+            EpubChapter(
+                id="titlepage",
+                filename="title.xhtml",
+                title="Portadilla",
+                body_html=make_title_page_html(meta),
+            ),
+            EpubChapter(
+                id="synopsis",
+                filename="synopsis.xhtml",
+                title="Descripción de la obra",
+                body_html=make_synopsis_html(meta),
+            ),
+        ]
+
+        # Pre-seed original Sumario page
+        if toc_entries:
+            s_html = ['    <section><h1>Sumario</h1><ul class="toc-list">']
+            for te in toc_entries:
+                pg_str = f'<span class="toc-pg">{te.printed_page}</span>' if te.printed_page else ""
+                s_html.append(f'      <li>{_esc(te.title)}{pg_str}</li>')
+            s_html.append("    </ul></section>")
+            chapters.append(EpubChapter(id="sumario", filename="sumario.xhtml", title="Sumario", body_html="\n".join(s_html)))
+
+        # Assign each body page to a chapter bucket
+        first_toc_pno = toc_starts[0][0] if toc_starts else 1
+        sections: list[dict[str, Any]] = []
+        cur: dict[str, Any] = {"title": "Láminas preliminares" if first_toc_pno > 6 else "Contenido", "pages": []}
+        toc_idx = 0
+        for pno in sorted(hybrid_pages):
+            if pno in consumed_odd_pnos:
+                continue
+            # Skip redundant front-matter leaves before first panoramic plate (keep p.6+ always)
+            if pno < min(6, first_toc_pno):
+                continue
+            if pno < first_toc_pno and pno not in stitched_panos and not hybrid_pages[pno].figures:
+                continue
+            while toc_idx < len(toc_starts) and pno >= toc_starts[toc_idx][0]:
+                if cur["pages"]:
+                    sections.append(cur)
+                cur = {"title": toc_starts[toc_idx][1], "pages": []}
+                toc_idx += 1
+            cur["pages"].append(pno)
+        if cur["pages"]:
+            sections.append(cur)
+
+        fig_counter = 0
+        pano_counter = 0
+        essay_pages_reflowed = 0
+        mixed_pages_separated = 0
+        total_body_words = 0
+        seen_pl: set[int] = set()
+        page_list: list[tuple[str, str]] = []
+        nav_entries: list[tuple[str, str, int]] = [
+            ("Portada", "cover.xhtml", 1),
+            ("Descripción de la obra", "synopsis.xhtml", 1),
+        ]
+        if toc_entries:
+            nav_entries.append(("Sumario", "sumario.xhtml", 1))
+
+        for s_idx, sec in enumerate(sections, start=1):
+            fname = f"ch_{s_idx:03d}.xhtml"
+            parts: list[str] = [f'    <h1>{_esc(sec["title"])}</h1>']
+            sec_printed_pages: list[int] = []
+            for pno in sec["pages"]:
+                hres = hybrid_pages[pno]
+                cp = cleaned_by_pno.get(pno)
+                printed_pg = cp.printed_page if (cp and cp.printed_page is not None) else max(1, pno - offset)
+                paras = cp.body_paragraphs if cp else []
+
+                # Determine figures for this page (stitched panorama overrides single page fig)
+                page_figs: list[ExtractedFigure] = []
+                if pno in stitched_panos:
+                    page_figs = [stitched_panos[pno]]
+                    pano_counter += 1
+                else:
+                    page_figs = list(hres.figures)
+
+                if not page_figs and paras:
+                    essay_pages_reflowed += 1
+                elif page_figs and paras:
+                    mixed_pages_separated += 1
+
+                # Pagebreak anchor
+                pb = ""
+                if printed_pg not in seen_pl:
+                    seen_pl.add(printed_pg)
+                    pb = f'<span id="pg_{printed_pg}" epub:type="pagebreak" role="doc-pagebreak" aria-label="Página {printed_pg}"/>'
+                    sec_printed_pages.append(printed_pg)
+
+                body_text = " ".join(p.text for p in paras).strip()
+                is_short_caption_only = bool(page_figs) and len(body_text) <= 260 and len(paras) <= 2
+
+                # Emit prose paragraphs first (with `[Figura N]` reference when large image follows)
+                emitted_pb = False
+                if paras and not is_short_caption_only:
+                    for p_i, para in enumerate(paras):
+                        tag_pb = pb if not emitted_pb else ""
+                        emitted_pb = True
+                        cls = ' class="first"' if p_i == 0 else ""
+                        parts.append(f"    <p{cls}>{tag_pb}{_esc(para.text)}</p>")
+                        total_body_words += len(para.text.split())
+
+                if page_figs:
+                    if not is_short_caption_only and paras:
+                        label_range = (
+                            f"pp. {page_figs[0].pdf_pages[0]}–{page_figs[0].pdf_pages[1]}"
+                            if page_figs[0].is_panorama
+                            else f"p. {printed_pg}"
+                        )
+                        next_num = fig_counter + 1
+                        suffix = f"–{fig_counter + len(page_figs)}" if len(page_figs) > 1 else ""
+                        parts.append(f'    <p class="plate-ref">[Figura {next_num}{suffix} · {label_range}]</p>')
+
+                    for f_i, fg in enumerate(page_figs):
+                        fig_counter += 1
+                        fpath = fig_dir / fg.filename
+                        if not fpath.exists():
+                            continue
+                        aid = f"hyb-fig-{fig_counter:03d}"
+                        href = f"images/{fg.filename}"
+                        assets.append(EpubAsset(id=aid, href=href, media_type="image/jpeg", data=fpath.read_bytes()))
+                        if is_short_caption_only and f_i == 0 and body_text:
+                            cap = body_text
+                            total_body_words += len(body_text.split())
+                        elif fg.is_panorama:
+                            cap = f"Figura {fig_counter}. Lámina panorámica (pp. {fg.pdf_pages[0]}–{fg.pdf_pages[1]})."
+                        else:
+                            cap = f"Figura {fig_counter} (p. {printed_pg})."
+                        tag_pb = pb if (not emitted_pb and f_i == 0) else ""
+                        if tag_pb:
+                            emitted_pb = True
+                        cls_fig = "plate-figure panorama" if fg.is_panorama else "plate-figure"
+                        parts.append(
+                            f'    <figure class="{cls_fig}">{tag_pb}'
+                            f'<img src="{_esc(href)}" alt="{_esc(cap)}"/>'
+                            f'<figcaption class="caption">{_esc(cap)}</figcaption></figure>'
+                        )
+                elif pb and not emitted_pb:
+                    parts.append(f'    <p class="first">{pb}</p>')
+
+            body_html = "\n".join(parts)
+            chapters.append(EpubChapter(id=f"ch-{s_idx:03d}", filename=fname, title=sec["title"], body_html=body_html))
+            nav_entries.append((sec["title"][:120], fname, 1))
+            for pg in sec_printed_pages:
+                if f'id="pg_{pg}"' in body_html:
+                    page_list.append((str(pg), f"{fname}#pg_{pg}"))
+
+        if meta.description:
+            bc_html = make_synopsis_html(meta) + f'\n    <p class="back-note">Generado localmente sin LLM (pdf2epub-local hybrid). Origen: {_esc(meta.archive_url or pdf_path.name)}.</p>'
+            chapters.append(EpubChapter(id="backnote", filename="back_cover_info.xhtml", title="Contraportada", body_html=bc_html))
+            nav_entries.append(("Contraportada", "back_cover_info.xhtml", 1))
+
+        landmarks = [
+            ("cover", "Portada", "cover.xhtml"),
+            ("toc", "Sumario", "sumario.xhtml" if toc_entries else "synopsis.xhtml"),
+            ("bodymatter", "Texto", "ch_001.xhtml" if sections else "synopsis.xhtml"),
+        ]
+
+        epub_info = write_epub3(
+            out_epub,
+            meta=meta,
+            chapters=chapters,
+            assets=assets,
+            nav_entries=nav_entries,
+            landmarks=landmarks,
+            page_list=page_list,
+            fixed_layout=False,
+        )
+    finally:
+        doc.close()
+
+    qa = validate_epub(out_epub, json_out=out_epub.with_suffix(".epubcheck.json"), jar_path=epubcheck_jar)
+    elapsed = round(time.time() - t0, 1)
+    return {
+        "mode": "hybrid_reflow_with_figures",
+        "elapsed_s": elapsed,
+        "offset_pdf_minus_printed": offset,
+        "figures_extracted": fig_counter,
+        "panoramas_stitched": pano_counter,
+        "essay_pages_reflowed": essay_pages_reflowed,
+        "mixed_pages_separated": mixed_pages_separated,
+        "total_body_words": total_body_words,
+        "cover": cover_info,
+        "metadata": asdict(meta),
+        "toc_parsed_count": len(toc_entries),
+        "epub": epub_info,
+        "epubcheck": qa,
+        "normalizer_stats": dict(normalizer.stats),
+    }
+
+
 def _redact_report_paths(obj: Any) -> Any:
     """Replace absolute local filesystem paths in `report.json` with basenames."""
     if isinstance(obj, dict):
@@ -894,13 +1285,33 @@ def run_pipeline(
         )
 
     normalizer = SpanishNormalizer(enable_symspell=True)
-    use_fxl = (mode == "fxl") or (mode == "auto" and forensics.archetype == "visual_photo_book")
-    if use_fxl:
+    if mode == "hybrid":
+        res = convert_hybrid_illustrated_book(
+            pdf_path, out_epub, work_dir, forensics, normalizer,
+            workers=workers, bleed_strength=bleed_strength,
+            epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
+        )
+    elif mode == "fxl":
         res = convert_visual_photo_book(
             pdf_path, out_epub, work_dir, forensics, normalizer,
             workers=workers, bleed_strength=bleed_strength,
             epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
         )
+    elif mode == "auto" and forensics.archetype == "visual_photo_book":
+        if is_layout_engine_available():
+            print("  [Route] visual_photo_book + rapid-layout available -> hybrid reflow + figure separation", flush=True)
+            res = convert_hybrid_illustrated_book(
+                pdf_path, out_epub, work_dir, forensics, normalizer,
+                workers=workers, bleed_strength=bleed_strength,
+                epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
+            )
+        else:
+            print("  [Route] visual_photo_book (install pdf2epub-local[layout] for hybrid figure separation) -> fxl", flush=True)
+            res = convert_visual_photo_book(
+                pdf_path, out_epub, work_dir, forensics, normalizer,
+                workers=workers, bleed_strength=bleed_strength,
+                epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
+            )
     else:
         res = convert_reflowable_book(
             pdf_path, out_epub, work_dir, forensics, normalizer,
@@ -913,6 +1324,7 @@ def run_pipeline(
         "size_mb": forensics.size_mb,
         "is_mrc_pdf": forensics.is_mrc_pdf,
         "archetype": forensics.archetype,
+        "layer_summary": forensics.layer_summary,
         "metadata_issues": forensics.metadata_issues,
         "stats": forensics.stats,
     }

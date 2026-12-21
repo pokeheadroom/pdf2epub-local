@@ -173,11 +173,14 @@ def ocr_toc_margin_hints(
     dpi: int = 300,
     lang: str = "spa",
 ) -> dict[str, list[tuple[float, str]]]:
-    """Run targeted bleed-suppressed margin OCR on a TOC page.
+    """Run multi-recipe bleed-suppressed margin OCR on a TOC page (KI-02).
 
-    Returns `{"right_digits": [(y_frac, digits), ...], "left_roman": [(y_frac, roman), ...]}`
-    to recover faint single-digit folios and Roman prefixes masked by verso bleed-through.
+    Votes across `soft_bgnorm`, `dotted_leader_mask`, `strong_bleed`, and `upscale_2x`
+    independently on the left Roman-prefix margin and right folio-digit margin so
+    aggressive bleed clipping never destroys faint digits like `377` -> `3`.
     """
+    from .recovery import remove_dotted_leaders
+
     doc = open_pdf(pdf_path)
     try:
         rgb = render_page_rgb(doc, page_index, dpi=dpi)
@@ -185,47 +188,60 @@ def ocr_toc_margin_hints(
         doc.close()
     gray_soft = normalize_background_gray(rgb, sigma=31.0, suppress_bleed=True, bleed_strength="soft")
     gray_strong = normalize_background_gray(rgb, sigma=31.0, suppress_bleed=True, bleed_strength="strong")
+    gray_nodot = remove_dotted_leaders(gray_soft)
     h, w = gray_soft.shape[:2]
 
     right_x0 = int(w * 0.76)
-    right_crop = gray_soft[:, right_x0:]
     left_x1 = int(w * 0.11)
-    left_crop = gray_strong[:, :left_x1]
 
-    right_digits: list[tuple[float, str]] = []
-    try:
-        r_tsv = pytesseract.image_to_data(
-            right_crop,
-            lang=lang,
-            config="--psm 6 --oem 1 -c tessedit_char_whitelist=0123456789",
-            output_type=pytesseract.Output.DICT,
-        )
-        for i in range(len(r_tsv["text"])):
-            txt = (r_tsv["text"][i] or "").strip()
-            conf = float(r_tsv["conf"][i])
-            if txt.isdigit() and 1 <= int(txt) <= 999 and conf >= 35.0:
-                yc = (int(r_tsv["top"][i]) + 0.5 * int(r_tsv["height"][i])) / max(1, h)
-                right_digits.append((round(yc, 4), txt))
-    except Exception:
-        pass
+    # Multi-recipe voting for right-margin folios (keep best conf per vertical row band)
+    right_best: dict[int, tuple[float, float, str]] = {}
+    for label, canvas in (("soft", gray_soft[:, right_x0:]), ("nodot", gray_nodot[:, right_x0:]), ("strong", gray_strong[:, right_x0:])):
+        try:
+            r_tsv = pytesseract.image_to_data(
+                canvas,
+                lang=lang,
+                config="--psm 6 --oem 1 -c tessedit_char_whitelist=0123456789",
+                output_type=pytesseract.Output.DICT,
+            )
+            for i in range(len(r_tsv["text"])):
+                txt = (r_tsv["text"][i] or "").strip()
+                conf = float(r_tsv["conf"][i])
+                if txt.isdigit() and 1 <= int(txt) <= 999 and conf >= 35.0:
+                    yc = (int(r_tsv["top"][i]) + 0.5 * int(r_tsv["height"][i])) / max(1, h)
+                    band = int(round(yc / 0.012))
+                    # Slight preference for longer multi-digit match when conf is comparable (avoids clipped `3` beating `377`)
+                    rank = conf + (8.0 if len(txt) >= 2 else 0.0) + (3.0 if label == "soft" else 0.0)
+                    prev = right_best.get(band)
+                    if prev is None or rank > prev[0]:
+                        right_best[band] = (rank, round(yc, 4), txt)
+        except Exception:
+            continue
+    right_digits = [(yc, txt) for _rk, yc, txt in sorted(right_best.values(), key=lambda x: x[1])]
 
-    left_roman: list[tuple[float, str]] = []
-    try:
-        l_tsv = pytesseract.image_to_data(
-            left_crop,
-            lang=lang,
-            config="--psm 6 --oem 1 -c tessedit_char_whitelist=IVXL.",
-            output_type=pytesseract.Output.DICT,
-        )
-        for i in range(len(l_tsv["text"])):
-            txt = (l_tsv["text"][i] or "").strip()
-            conf = float(l_tsv["conf"][i])
-            norm_r = txt.upper().replace("IL", "II").replace("L", "I").rstrip(".")
-            if norm_r in {"I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"} and conf >= 35.0:
-                yc = (int(l_tsv["top"][i]) + 0.5 * int(l_tsv["height"][i])) / max(1, h)
-                left_roman.append((round(yc, 4), f"{norm_r}."))
-    except Exception:
-        pass
+    left_best: dict[int, tuple[float, float, str]] = {}
+    for label, canvas in (("strong", gray_strong[:, :left_x1]), ("soft", gray_soft[:, :left_x1])):
+        try:
+            l_tsv = pytesseract.image_to_data(
+                canvas,
+                lang=lang,
+                config="--psm 6 --oem 1 -c tessedit_char_whitelist=IVXL.",
+                output_type=pytesseract.Output.DICT,
+            )
+            for i in range(len(l_tsv["text"])):
+                txt = (l_tsv["text"][i] or "").strip()
+                conf = float(l_tsv["conf"][i])
+                norm_r = txt.upper().replace("IL", "II").replace("L", "I").rstrip(".")
+                if norm_r in {"I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"} and conf >= 30.0:
+                    yc = (int(l_tsv["top"][i]) + 0.5 * int(l_tsv["height"][i])) / max(1, h)
+                    band = int(round(yc / 0.012))
+                    rank = conf + (4.0 if label == "strong" else 0.0)
+                    prev = left_best.get(band)
+                    if prev is None or rank > prev[0]:
+                        left_best[band] = (rank, round(yc, 4), f"{norm_r}.")
+        except Exception:
+            continue
+    left_roman = [(yc, txt) for _rk, yc, txt in sorted(left_best.values(), key=lambda x: x[1])]
 
     return {"right_digits": right_digits, "left_roman": left_roman}
 

@@ -102,6 +102,7 @@ class TestNormalizationAndOCRFixes(unittest.TestCase):
 
     def test_plate_caption_gating(self) -> None:
         self.assertFalse(is_plausible_caption("he S Lo MÉXICO E A e 1] > . e : IÑ L A lr 2 parlar = ¡ao E y E y 5", self.norm))
+        self.assertFalse(is_plausible_caption("$ .. a E [Or mr popa Lo 8 ye EA A A e e A AA A eS Mz 07 757 gl y 0 7 Tór a LR O TA", self.norm))
         self.assertTrue(
             is_plausible_caption(
                 "Mapa de Orozco y Berra, que marca el movimiento militar de Cortés en torno a Tenochtitlan",
@@ -325,6 +326,118 @@ class TestEpubBuilderAndSecurity(unittest.TestCase):
         res = discover_epubcheck(Path("/nonexistent/epubcheck.jar"))
         # Either None or found via env/PATH — never raises
         self.assertTrue(res is None or isinstance(res, tuple))
+
+
+class TestLayerCheckAndHybridLayout(unittest.TestCase):
+    def test_classify_page_layer_mode(self) -> None:
+        from pdf2epub_local.layer_check import classify_page_layer_mode
+
+        self.assertEqual(
+            classify_page_layer_mode(has_smask=False, is_ocr_overlay=False, n_images=0, has_full_page_image=False, visible_chars=5),
+            "blank",
+        )
+        self.assertEqual(
+            classify_page_layer_mode(has_smask=False, is_ocr_overlay=False, n_images=0, has_full_page_image=False, visible_chars=400),
+            "native_text_only",
+        )
+        self.assertEqual(
+            classify_page_layer_mode(has_smask=False, is_ocr_overlay=False, n_images=2, has_full_page_image=False, visible_chars=300),
+            "native_separated",
+        )
+        self.assertEqual(
+            classify_page_layer_mode(has_smask=True, is_ocr_overlay=True, n_images=2, has_full_page_image=True, visible_chars=0),
+            "flattened_raster",
+        )
+
+    def test_expand_to_enclosing_frame(self) -> None:
+        import cv2
+        from pdf2epub_local.layout_onnx import expand_to_enclosing_frame
+
+        canvas = np.full((600, 500, 3), 255, dtype=np.uint8)
+        # Draw a solid dark printed frame enclosing photo + ad copy below it
+        cv2.rectangle(canvas, (100, 60), (400, 500), (20, 20, 20), thickness=3)
+        cv2.rectangle(canvas, (130, 90), (370, 340), (120, 110, 100), thickness=-1)
+        expanded = expand_to_enclosing_frame(canvas, [130, 90, 370, 340])
+        # Should expand close to (100, 60, 400, 500)
+        self.assertLessEqual(expanded[0], 110)
+        self.assertLessEqual(expanded[1], 70)
+        self.assertGreaterEqual(expanded[2], 390)
+        self.assertGreaterEqual(expanded[3], 485)
+
+    def test_merge_nested_photo_plate_keeps_outside_column(self) -> None:
+        from pdf2epub_local.layout_onnx import merge_nested_photo_plate
+
+        canvas = np.full((1000, 1000, 3), 255, dtype=np.uint8)
+        boxes = [
+            [80, 150, 350, 350],    # sub-photo 1
+            [370, 150, 650, 350],   # sub-photo 2
+            [80, 380, 650, 620],    # sub-photo 3
+            [80, 650, 350, 880],    # sub-photo 4
+            [120, 90, 610, 140],    # interior newspaper headline
+            [720, 500, 950, 900],   # outside Spanish commentary column
+        ]
+        classes = ["image", "image", "image", "image", "doc_title", "text"]
+        scores = [0.9, 0.9, 0.9, 0.9, 0.9, 0.95]
+        merged = merge_nested_photo_plate(canvas, boxes, classes, scores)
+        self.assertEqual(len(merged), 1)
+        self.assertLessEqual(merged[0][2], 715)  # Must NEVER swallow outside commentary column
+        self.assertLessEqual(merged[0][1], 95)   # Includes interior headline
+
+    def test_panoramic_pair_detection(self) -> None:
+        from pdf2epub_local.layout_onnx import ExtractedFigure, HybridPageResult, can_stitch_panoramic_pair
+
+        ev = HybridPageResult(
+            pdf_page=6, width_pt=600, height_pt=700, img_w=1280, img_h=1500, is_two_col=False,
+            figures=[ExtractedFigure("f1", "a.jpg", [630, 10, 1278, 1450], 648, 1440, is_full_bleed=False, pdf_pages=[6])],
+        )
+        od = HybridPageResult(
+            pdf_page=7, width_pt=600, height_pt=700, img_w=1280, img_h=1500, is_two_col=False,
+            figures=[ExtractedFigure("f2", "b.jpg", [0, 10, 1250, 1470], 1250, 1460, is_full_bleed=True, pdf_pages=[7])],
+        )
+        self.assertTrue(can_stitch_panoramic_pair(ev, od))
+        od_bad = HybridPageResult(
+            pdf_page=7, width_pt=600, height_pt=700, img_w=1280, img_h=1500, is_two_col=False,
+            figures=[ExtractedFigure("f2", "b.jpg", [200, 10, 1200, 1470], 1000, 1460, is_full_bleed=True, pdf_pages=[7])],
+        )
+        self.assertFalse(can_stitch_panoramic_pair(ev, od_bad))
+
+    def test_enhance_faint_gray_text(self) -> None:
+        from pdf2epub_local.layout_onnx import _enhance_faint_gray_text
+
+        gray = np.full((200, 200), 245, dtype=np.uint8)
+        gray[50:58, 20:180] = 175  # faint gray caption ink
+        out = _enhance_faint_gray_text(gray)
+        self.assertLess(float(out[52:56, 40:160].mean()), float(gray[52:56, 40:160].mean()))
+
+    def test_remove_dotted_leaders_and_roman_monotonicity(self) -> None:
+        from pdf2epub_local.recovery import enforce_roman_monotonicity, remove_dotted_leaders
+        from pdf2epub_local.structure import TocEntry
+
+        gray = np.full((120, 400), 255, dtype=np.uint8)
+        # Draw a horizontal dotted leader of 12 tiny dots
+        for x in range(60, 320, 20):
+            gray[60:64, x : x + 4] = 20
+        cleaned = remove_dotted_leaders(gray)
+        self.assertGreater(float(cleaned[59:65, 60:320].mean()), 250.0)
+
+        entries = [
+            TocEntry('I. "...bloque..."', 13, 13, 1),
+            TocEntry('II. "...Huerta..."', 137, 137, 1),
+            TocEntry('III. "...verdades..."', 237, 237, 1),
+            TocEntry('IV. "...calumnia..."', 377, 377, 1),
+            TocEntry('"...agricultura..."', 425, 425, 2),
+        ]
+        fixed = enforce_roman_monotonicity(entries)
+        self.assertEqual(fixed, 1)
+        self.assertTrue(entries[4].title.startswith("V. "))
+
+    def test_running_footer_stripped(self) -> None:
+        from pdf2epub_local.layout import _is_header_or_folio_line
+
+        is_hf1, f1 = _is_header_or_folio_line(LineBox(20, 710, 220, 720, "26 México: fotografía y revolución"), 600, 750)
+        is_hf2, f2 = _is_header_or_folio_line(LineBox(450, 710, 580, 720, "Introducción 25"), 600, 750)
+        self.assertEqual((is_hf1, f1), (True, 26))
+        self.assertEqual((is_hf2, f2), (True, 25))
 
 
 if __name__ == "__main__":

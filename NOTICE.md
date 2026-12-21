@@ -37,6 +37,8 @@ Under CC BY-SA 4.0, any modified/derived copy of `es_50k.txt` must retain attrib
 |---|---|---|
 | [Tesseract OCR 5](https://github.com/tesseract-ocr/tesseract) (`spa`, `eng`, `osd`) | Apache-2.0 | Local LSTM OCR and page orientation detection (OSD) |
 | [W3C EPUBCheck](https://github.com/w3c/epubcheck) (v5.4.0 recommended) | BSD-3-Clause | Standards-conformance validation via Java CLI |
+| Optional: [pdf-inspector](https://github.com/firecrawl/pdf-inspector) | MIT | Fast Rust-backed document-level classification (`text_based` / `scanned` / `image_based` / `mixed`) |
+| Optional: [rapid-layout](https://github.com/RapidAI/RapidLayout) (`PP_DOC_LAYOUTV3` ONNX) | Apache-2.0 | Local non-LLM figure/photo/text layout segmentation for flattened illustrated & photography books |
 | Optional: [RapidOCR](https://github.com/RapidAI/RapidOCR) + `onnxruntime` | Apache-2.0 / MIT | Optional local ONNX cross-engine fallback for low-confidence pages |
 
 ## Conceptual References (Clean-Room; No Code Copied)

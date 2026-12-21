@@ -248,13 +248,20 @@ def is_plausible_caption(text: str, normalizer: SpanishNormalizer, min_dict_hit:
     toks = re.findall(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,}", cleaned)
     if len(toks) < 3:
         return False
-    # High single-letter/punctuation ratio indicates contours/hatching lines
     raw_parts = cleaned.split()
-    single_char_frac = sum(1 for t in raw_parts if len(t) == 1 and t.lower() not in ("a", "y", "o", "e", "u")) / max(1, len(raw_parts))
-    if single_char_frac > 0.25:
+    single_char_frac = sum(1 for t in raw_parts if len(t) == 1) / max(1, len(raw_parts))
+    if single_char_frac > 0.28:
         return False
-    weird = len(re.findall(r"[\[\]\{\}\|\\=~<>^_]", cleaned))
-    if weird >= 2:
+    # Reject symbol/contour clutter (`$`, brackets, isolated pipes, stray digits)
+    weird = len(re.findall(r"[\[\]\{\}\|\\=~<>^_\$]", cleaned))
+    if weird >= 1:
+        return False
+    digit_toks = sum(1 for t in raw_parts if re.search(r"\d", t) and not re.match(r"^(?:1[0-9]{3}|20[0-9]{2}|[0-9]{1,3}[.,]?)$", t))
+    if digit_toks >= 2:
+        return False
+    # Require real multi-letter words (prevents short uppercase map abbreviations passing dict-hit)
+    real_long = sum(1 for t in toks if len(t) >= 4 and normalizer.is_known_word(t))
+    if len(raw_parts) >= 5 and real_long < max(2, int(0.32 * len(toks))):
         return False
     return normalizer.dict_hit_rate(cleaned) >= min_dict_hit
 

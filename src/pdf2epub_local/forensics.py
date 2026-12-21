@@ -19,6 +19,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from .layer_check import classify_page_layer_mode, run_pdf_layer_check
 from .pdf_backend import (
     RawWordBox,
     extract_page_words_and_text,
@@ -70,6 +71,7 @@ class PageProfile:
     gutter_x_frac: float | None
     role: str = "unknown"
     text_sample: str = ""
+    layer_mode: str = "flattened_raster"
 
 
 @dataclass
@@ -91,6 +93,7 @@ class BookForensics:
     pages: list[PageProfile] = field(default_factory=list)
     stats: dict[str, Any] = field(default_factory=dict)
     source_fingerprint: str = ""
+    layer_summary: dict[str, Any] = field(default_factory=dict)
 
 
 def compute_pdf_fingerprint(pdf_path: Path) -> str:
@@ -222,6 +225,7 @@ def _classify_page_role(p: PageProfile, idx: int, n_pages: int, text: str) -> st
 def inspect_pdf(pdf_path: Path, sample_metrics_all: bool = True) -> BookForensics:
     pdf_path = Path(pdf_path)
     fingerprint = compute_pdf_fingerprint(pdf_path)
+    layer_report = run_pdf_layer_check(pdf_path)
     probe = probe_pdf_structure(pdf_path)
     doc = open_pdf(pdf_path)
     try:
@@ -271,9 +275,17 @@ def inspect_pdf(pdf_path: Path, sample_metrics_all: bool = True) -> BookForensic
                 pages_with_smask += 1
 
             is_ocr_layer = (pno in probe.pages_with_glyphless) or (pno in probe.pages_with_invisible_text)
-            if not is_ocr_layer and n_imgs > 0 and page_has_full_image(doc, idx) and pno in probe.pages_with_smask:
+            full_img = n_imgs > 0 and page_has_full_image(doc, idx)
+            if not is_ocr_layer and full_img and pno in probe.pages_with_smask:
                 is_ocr_layer = True
             born_dig = (not is_ocr_layer) and (c_len >= 20)
+            p_layer_mode = classify_page_layer_mode(
+                has_smask=has_smask,
+                is_ocr_overlay=is_ocr_layer,
+                n_images=n_imgs,
+                has_full_page_image=full_img,
+                visible_chars=c_len if born_dig else 0,
+            )
 
             cols_est, gutter = estimate_column_layout_from_words(words_boxes, pw, ph)
             if cols_est >= 2:
@@ -311,6 +323,7 @@ def inspect_pdf(pdf_path: Path, sample_metrics_all: bool = True) -> BookForensic
                 cols_est=cols_est,
                 gutter_x_frac=gutter,
                 text_sample=re.sub(r"\s+", " ", txt.strip())[:180],
+                layer_mode=p_layer_mode,
             )
             pp.role = _classify_page_role(pp, idx, n_pages, txt)
             if pp.role == "photo_plate":
@@ -339,6 +352,18 @@ def inspect_pdf(pdf_path: Path, sample_metrics_all: bool = True) -> BookForensic
             archetype = "text_reflowable_1col"
 
         role_counts = dict(Counter(p.role for p in pages))
+        layer_counts = dict(Counter(p.layer_mode for p in pages))
+        layer_summary: dict[str, Any] = {
+            "page_layer_counts": layer_counts,
+            "all_pages_flattened": layer_counts.get("flattened_raster", 0) >= max(1, int(0.9 * n_pages)),
+            "has_native_separated_pages": layer_counts.get("native_separated", 0) > 0,
+            "needs_figure_segmentation": (
+                layer_counts.get("flattened_raster", 0) > 0
+                and (photo_heavy_count + mixed_count) > 0
+            ),
+        }
+        if layer_report is not None:
+            layer_summary["pdf_inspector"] = asdict(layer_report)
         stats = {
             "total_words": total_words,
             "avg_chars_per_page": round(avg_chars, 1),
@@ -373,6 +398,7 @@ def inspect_pdf(pdf_path: Path, sample_metrics_all: bool = True) -> BookForensic
             pages=pages,
             stats=stats,
             source_fingerprint=fingerprint,
+            layer_summary=layer_summary,
         )
     finally:
         doc.close()

@@ -113,6 +113,18 @@ p.first, p.noindent, .synopsis p, .colophon p, .caption {
   max-width: 100%;
   height: auto;
 }
+.plate-figure.panorama img {
+  width: 100%;
+  height: auto;
+}
+.plate-ref {
+  font-size: 0.84em;
+  font-style: italic;
+  color: #555;
+  text-indent: 0;
+  margin: 0.6em 0 0.25em 0;
+  text-align: center;
+}
 .caption {
   font-size: 0.88em;
   font-style: italic;

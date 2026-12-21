@@ -63,7 +63,7 @@ def _extract_folio_from_line(txt: str) -> int | None:
     m2 = re.match(r"^(\d{1,4})\s+[A-ZÁÉÍÓÚÜÑ“\"'.]", t)
     if m2:
         return int(m2.group(1))
-    m3 = re.search(r"[A-ZÁÉÍÓÚÜÑ.\"'”…]\s+(\d{1,4})$", t)
+    m3 = re.search(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ.\"'”…]\s+(\d{1,4})$", t)
     if m3:
         return int(m3.group(1))
     return None
@@ -86,11 +86,17 @@ def _is_header_or_folio_line(ln: LineBox, pw: float, ph: float) -> tuple[bool, i
         ):
             return True, folio
     if yc > 0.905 * ph:
+        folio = _extract_folio_from_line(t)
         if re.match(r"^[\[\(]?\s*(\d{1,4}|[ivxlcdmIVXLCDM]{1,6})\s*[\]\)]?$", t):
             f = int(re.sub(r"\D", "", t)) if re.search(r"\d", t) else None
             return True, f
         if (ln.x1 - ln.x0) < 0.20 * pw and re.match(r"^\d{1,4}$", t):
             return True, int(t)
+        # Running footer line with leading or trailing folio (e.g. `26 Book Title` or `Chapter 25`)
+        if folio is not None and len(t) <= 68 and (
+            re.match(r"^\d{1,4}\s+[A-ZÁÉÍÓÚÜÑ]", t) or re.search(r"[A-Za-záéíóúüñ.]\s+\d{1,4}$", t)
+        ):
+            return True, folio
     return False, None
 
 
@@ -248,6 +254,20 @@ def clean_pages_and_infer_offset(
     is_two_col_book: bool = False,
 ) -> tuple[list[CleanedPage], int | None]:
     """Process all OCR pages: strip headers/folios, infer PDF->printed offset, rebuild paragraphs."""
+    # Pass 0: detect repeating bottom-margin running footers (works for any book/language!)
+    bottom_counts: Counter[str] = Counter()
+    for pno in sorted(ocr_pages):
+        res = ocr_pages[pno]
+        seen_on_page: set[str] = set()
+        for ln in res.lines:
+            yc = 0.5 * (ln.y0 + ln.y1)
+            if res.height > 0 and yc > 0.905 * res.height:
+                norm_key = re.sub(r"[\d\s]+", " ", ln.text.strip().lower()).strip()
+                if 4 <= len(norm_key) <= 70 and norm_key not in seen_on_page:
+                    seen_on_page.add(norm_key)
+                    bottom_counts[norm_key] += 1
+    repeated_footers = {k for k, v in bottom_counts.items() if v >= 3}
+
     raw_cleaned: list[tuple[PageTextResult, str, int | None, list[LineBox]]] = []
     offset_votes: Counter[int] = Counter()
 
@@ -261,6 +281,11 @@ def clean_pages_and_infer_offset(
         folio: int | None = None
         for ln in res.lines:
             is_hf, f = _is_header_or_folio_line(ln, res.width, res.height)
+            if not is_hf and repeated_footers and (0.5 * (ln.y0 + ln.y1)) > 0.905 * res.height:
+                nk = re.sub(r"[\d\s]+", " ", ln.text.strip().lower()).strip()
+                if nk in repeated_footers:
+                    is_hf = True
+                    f = _extract_folio_from_line(ln.text)
             if is_hf:
                 if f is not None and 1 <= f <= 2000 and folio is None:
                     folio = f

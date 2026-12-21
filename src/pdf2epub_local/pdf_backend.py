@@ -278,3 +278,94 @@ def page_has_full_image(doc: pdfium.PdfDocument, page_index: int) -> bool:
 
 def get_page_image_bounds_ok(res: Any) -> bool:
     return bool(res)
+
+
+def extract_native_page_images(
+    pdf_path: Path | str,
+    page_index: int,
+    out_dir: Path,
+    *,
+    min_px: int = 80,
+) -> list[dict[str, Any]]:
+    """Losslessly extract discrete embedded Image XObjects from a `native_separated` PDF page.
+
+    Uses `pdfminer.six` (MIT) to inspect `Do` placements via the page interpreter state
+    so born-digital illustrated PDFs avoid ML layout segmentation altogether.
+    Returns list of `{filename, bbox_pt, width, height}`.
+    """
+    from io import BytesIO
+    from PIL import Image
+    from pdfminer.converter import PDFPageAggregator
+    from pdfminer.layout import LTFigure, LTImage
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    extracted: list[dict[str, Any]] = []
+
+    def _walk_images(obj: Any, page_h: float) -> None:
+        if isinstance(obj, LTImage):
+            stream = obj.stream
+            raw = None
+            try:
+                raw = stream.get_data()
+            except Exception:
+                return
+            if not raw:
+                return
+            try:
+                w, h = int(obj.srcsize[0]), int(obj.srcsize[1])
+            except Exception:
+                w, h = 0, 0
+            if w < min_px or h < min_px:
+                return
+            pil_img = None
+            # Direct JPEG/JPEG2000/PNG byte stream check first (lossless!)
+            if raw[:3] == b"\xff\xd8\xff" or raw[:8] == b"\x89PNG\r\n\x1a\n" or raw[:4] == b"jP  ":
+                try:
+                    pil_img = Image.open(BytesIO(raw)).convert("RGB")
+                except Exception:
+                    pil_img = None
+            if pil_img is None:
+                # Try raw uncompressed RGB/L/CMYK pixel buffer matching srcsize
+                try:
+                    cs_str = str(getattr(obj, "colorspace", "") or "").lower()
+                    if len(raw) == w * h * 3:
+                        pil_img = Image.frombytes("RGB", (w, h), raw)
+                    elif len(raw) == w * h:
+                        pil_img = Image.frombytes("L", (w, h), raw).convert("RGB")
+                    elif len(raw) == w * h * 4 and "cmyk" in cs_str:
+                        pil_img = Image.frombytes("CMYK", (w, h), raw).convert("RGB")
+                except Exception:
+                    pil_img = None
+            if pil_img is None:
+                return
+            idx = len(extracted) + 1
+            fname = f"native_{page_index + 1:03d}_{idx}.jpg"
+            pil_img.save(str(out_dir / fname), format="JPEG", quality=88, optimize=True, progressive=True)
+            x0, y0_b, x1, y1_b = [float(v) for v in obj.bbox]
+            extracted.append({
+                "filename": fname,
+                "bbox_pt": [round(x0, 1), round(max(0.0, page_h - y1_b), 1), round(x1, 1), round(max(0.0, page_h - y0_b), 1)],
+                "width": int(pil_img.width),
+                "height": int(pil_img.height),
+            })
+        elif isinstance(obj, LTFigure):
+            for child in obj:
+                _walk_images(child, page_h)
+
+    with Path(pdf_path).open("rb") as fh:
+        from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
+
+        pdoc = PDFDocument(PDFParser(fh))
+        rsrcmgr = PDFResourceManager()
+        device = PDFPageAggregator(rsrcmgr)
+        interpreter = PDFPageInterpreter(rsrcmgr, device)
+        for idx, page in enumerate(PDFPage.create_pages(pdoc)):
+            if idx != page_index:
+                continue
+            interpreter.process_page(page)
+            layout = device.get_result()
+            page_h = float(layout.height)
+            for item in layout:
+                _walk_images(item, page_h)
+            break
+    return extracted

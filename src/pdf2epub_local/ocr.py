@@ -38,17 +38,76 @@ _RAPIDOCR_CHECKED = False
 
 
 def get_optional_rapidocr() -> Any | None:
+    """Lazily initialize RapidOCR with Apache-2.0 Latin `PP-OCRv5` mobile model (preserves Spanish accents!)."""
     global _RAPIDOCR_ENGINE, _RAPIDOCR_CHECKED
     if _RAPIDOCR_CHECKED:
         return _RAPIDOCR_ENGINE
     _RAPIDOCR_CHECKED = True
     try:
-        from rapidocr import RapidOCR  # type: ignore
+        from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR  # type: ignore
 
-        _RAPIDOCR_ENGINE = RapidOCR()
+        _RAPIDOCR_ENGINE = RapidOCR(
+            params={
+                "Rec.lang_type": LangRec.LATIN,
+                "Rec.ocr_version": OCRVersion.PPOCRV5,
+                "Rec.model_type": ModelType.MOBILE,
+            }
+        )
     except Exception:
-        _RAPIDOCR_ENGINE = None
+        try:
+            from rapidocr import RapidOCR  # type: ignore
+
+            _RAPIDOCR_ENGINE = RapidOCR()
+        except Exception:
+            _RAPIDOCR_ENGINE = None
     return _RAPIDOCR_ENGINE
+
+
+def run_rapidocr_lines(
+    img_gray_or_bgr: Any,
+    pw_pt: float,
+    ph_pt: float,
+    *,
+    engine: Any | None = None,
+) -> list[LineBox]:
+    """Run local ONNX RapidOCR (Latin PP-OCRv5) and return bbox-mapped `LineBox`es."""
+    import cv2
+
+    eng = engine if engine is not None else get_optional_rapidocr()
+    if eng is None:
+        return []
+    gh, gw = img_gray_or_bgr.shape[:2]
+    bgr = cv2.cvtColor(img_gray_or_bgr, cv2.COLOR_GRAY2BGR) if img_gray_or_bgr.ndim == 2 else img_gray_or_bgr
+    try:
+        res_ro = eng(bgr)
+    except Exception:
+        return []
+    txts = getattr(res_ro, "txts", None)
+    boxes = getattr(res_ro, "boxes", None)
+    scores = getattr(res_ro, "scores", None)
+    if not txts or boxes is None or scores is None:
+        return []
+    sx, sy = pw_pt / max(1, gw), ph_pt / max(1, gh)
+    out: list[LineBox] = []
+    for txt, box, sc in zip(txts, boxes, scores):
+        t = str(txt).strip()
+        if not t:
+            continue
+        xs = [float(p[0]) for p in box]
+        ys = [float(p[1]) for p in box]
+        y0, y1 = min(ys) * sy, max(ys) * sy
+        out.append(
+            LineBox(
+                x0=round(min(xs) * sx, 1),
+                y0=round(y0, 1),
+                x1=round(max(xs) * sx, 1),
+                y1=round(y1, 1),
+                text=t,
+                conf=round(float(sc) * 100.0, 1),
+                font_size=round(max(4.0, (y1 - y0) * 0.78), 1),
+            )
+        )
+    return out
 
 
 @dataclass

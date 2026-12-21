@@ -1,28 +1,25 @@
 # Changelog
 
-## 0.3.0 — Hybrid Figure Separation, Layer Check & Multi-Recipe Recovery
+## 0.4.0 — 2-Stage Cross-Family Recovery, TOC Links, Seam Blending & Parallel Hybrid OCR
 
 ### Added
-- **`layer_check.py` (MIT `pdf-inspector` integration + per-page layer mode):** Classifies documents and individual pages as `native_separated`, `flattened_raster`, `native_text_only`, or `blank`, flagging `needs_figure_segmentation` inside `pdf2epub-local inspect` and `forensics.json`.
-- **`layout_onnx.py` (Apache-2.0 `rapid-layout` `PP_DOC_LAYOUTV3` ONNX):**
-  - Automatic routing of `visual_photo_book` PDFs to `--mode hybrid` when `rapid-layout` is installed (keeping `--mode fxl` as explicit override/fallback).
-  - Enclosing printed-frame expansion (keeps framed ads/illustrations together with their interior copy).
-  - Multi-photo nested-plate merging (keeps reproduced newspaper pages as one archival `<figure>` without crossing into outside commentary columns).
-  - Dual-resolution pipeline: ONNX layout on `~1280px`, figure crops preserved in natural color, **240-DPI white-masked Tesseract 5 OCR** with gentle faint-gray contrast lift.
-  - Facing even/odd **panoramic spread detection & stitching** (`pano_NNN_MMM.jpg`).
-  - Resumable `hybrid_cache.jsonl` cache (`9.5s` cached rebuild on 246-page photography book).
-- **`recovery.py` (adaptive multi-recipe local recovery engine):**
-  - Complementary OpenCV recipe ladder: `soft_bgnorm`, `strong_bleed`, `faint_gray_lift`, `dotted_leader_mask`, `sauvola_local`, `upscale_2x`, `dewarp_deskew`.
-  - Dual-angle `90°`/`270°` caption orientation resolution (`resolve_plate_orientation_dual_angle`).
-  - Sequential Roman-prefix monotonicity inference (`enforce_roman_monotonicity`).
-- **Generic repeating bottom-footer detector** in `layout.py` (works across languages without hardcoding titles).
-- **7 new unit tests** (`32/32` passing).
+- **2-stage `RapidOCR` Latin `PP-OCRv5` recovery (`ocr.py`, `recovery.py`):** Explicitly configures `LangRec.LATIN` + `OCRVersion.PPOCRV5` + `ModelType.MOBILE` (7.54 MB Apache-2.0 ONNX, preserves Spanish accents). Wired into multi-page chapter-TOC recovery (`recover_toc_page_lines`) and low-confidence/suspicious-glyph hybrid masked-text escalation (`escalate_masked_lines_with_rapidocr`), emitting structured `recovery_events` provenance in `report.json`.
+- **Spine chapter cross-links in `original_index.xhtml`** (Roman/chapter-number matching with non-monotonic collision guard + `rapidfuzz` fallback).
+- **Inline footnote `<a epub:type="noteref">` + backlink generation** (`_link_inline_footnotes` in `pipeline.py`, CSS in `epub_builder.py`) safely emitted only for matched IDs on the same page.
+- **Feathered panoramic seam equalization** (`equalize_panorama_seam` in `layout_onnx.py`).
+- **Mid-column inset figure placement** (`class="plate-figure inset"` for narrow `< 62%`-width inset figures inside multi-paragraph essay pages).
+- **Lossless `native_separated` XObject extraction** (`extract_native_page_images` in `pdf_backend.py`) wired to bypass ONNX layout segmentation on born-digital mixed PDFs (verified on a synthetic PDF).
+- **Parallel Phase-B 240-DPI masked Tesseract OCR** (`_worker_hybrid_masked_ocr` via `ProcessPoolExecutor`).
+- **4 new unit tests** (`36/36` passing).
 
 ### Fixed
-- **KI-01:** Recovered upright `90° CW` orientation and exact caption on *Historia verdadera* p. 41 (*Mapa de Orozco y Berra*); hardened `is_plausible_caption()` to reject `$`/symbol/digit/short-token map clutter on p. 40.
-- **KI-02:** Multi-recipe margin voting + Roman monotonicity recovered **7/7** TOC entries on *Crónica del poder* p. 479 (`Prólogo 7`, `Las maniobras y los actos 7`, `I.`–`V.`).
-- Fixed `_extract_folio_from_line()` to match lowercase letters before trailing folios (e.g., `Introducción 25`), eliminating running-footer leaks (`47 → 1` on *México: fotografía y revolución*).
+- **Footnote protection regression (`57 → 28 → 57`):** Narrowed bottom-margin running-footer heuristic so numbered bottom-of-column footnotes are never stripped.
+- **Front-matter Roman `VII → 7` collision:** Guarded `toc_by_pdf_page` against front-matter `Introducción`/`Prólogo` entries overwriting early body chapters.
+- **Confidence calibration:** Reweighted `score_text_candidate()` toward Spanish dict-hit (`0.68`) over raw engine confidence (`0.27`) to reduce uncalibrated cross-engine tiebreak errors.
+- Added `CAPíruLo` / `CaPftuLo` mixed-case variants to `_BAD_CAP_RE` and sorted `after_sample` into reading order.
+
+## 0.3.0 — Hybrid Figure Separation, Layer Check & Multi-Recipe Recovery
+- Added `layer_check.py` (MIT `pdf-inspector`), `layout_onnx.py` (Apache-2.0 `PP_DOC_LAYOUTV3` ONNX hybrid mode + panoramic stitching), `recovery.py` multi-recipe ladder, and generic repeating bottom-footer suppression. Resolved `KI-01` and `KI-02`.
 
 ## 0.2.0 — First Public Audited Release (MIT Source)
-- Replaced AGPL-licensed `PyMuPDF` with permissive `pypdfium2` + `pdfminer.six`.
-- Added fingerprinted `forensics.json` cache, parallel FXL rendering, portable tool discovery, path redaction by default, alphabetical name-index exclusion, caption plausibility gating, Spanish OCR regex & dictionary-verified leading-digit fixes, `SECURITY.md`, `NOTICE.md`, `KNOWN_ISSUES.md`, CI workflow, and 25 unit tests.
+- Replaced AGPL-licensed `PyMuPDF` with permissive `pypdfium2` + `pdfminer.six`. Added fingerprinted caching, portable tool discovery, path redaction by default, `SECURITY.md`, `NOTICE.md`, `KNOWN_ISSUES.md`, and CI workflow.

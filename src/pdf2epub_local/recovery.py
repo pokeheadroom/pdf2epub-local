@@ -138,7 +138,9 @@ def score_text_candidate(text: str, mean_conf: float, normalizer: SpanishNormali
     leader_junk = len(re.findall(r"(?i)\b[o0cn]{7,}\b", clean))
     weird = len(re.findall(r"[\{\}\|~`^]", clean))
     penalty = (0.12 * diw) + (0.15 * leader_junk) + (0.04 * weird)
-    return round(max(0.0, 0.50 * dict_hit + 0.45 * conf_norm + accent_bonus - penalty), 4)
+    # Weight dictionary hit heavily over raw engine confidence because OCR engines
+    # (Tesseract vs RapidOCR PP-OCRv5) are not calibrated on the same confidence scale.
+    return round(max(0.0, 0.68 * dict_hit + 0.27 * conf_norm + accent_bonus - penalty), 4)
 
 
 def _run_tesseract_scored(img: np.ndarray, lang: str, config: str) -> tuple[str, float]:
@@ -271,3 +273,141 @@ def enforce_roman_monotonicity(entries: list[Any]) -> int:
                 last_val = nxt
                 fixed += 1
     return fixed
+
+
+def recover_toc_page_lines(
+    rgb: np.ndarray,
+    pw_pt: float,
+    ph_pt: float,
+    baseline_lines: list[Any],
+    normalizer: SpanishNormalizer,
+    *,
+    lang: str = "spa",
+    pdf_page: int = 0,
+    rapidocr_engine: Any | None = None,
+) -> tuple[list[Any], dict[str, Any] | None]:
+    """2-stage recovery for dotted-leader multi-page chapter TOCs (KI-03).
+
+    Stage 1: OpenCV `remove_dotted_leaders()` + Tesseract 5 TSV.
+    Stage 2: Optional local ONNX `RapidOCR` Latin PP-OCRv5 on the dot-masked image.
+    Returns `(winning_lines, event_dict_or_none)`.
+    """
+    from .ocr import LineBox, _tesseract_tsv_to_lines, get_optional_rapidocr, run_rapidocr_lines
+
+    def _score_lines(lns: list[Any]) -> tuple[float, float]:
+        txt = "\n".join(l.text for l in lns)
+        conf = sum(l.conf for l in lns) / max(1, len(lns)) if lns else 0.0
+        sc = score_text_candidate(txt, conf, normalizer)
+        # Bonus for clean `Capítulo` hits & real trailing page digits, penalty for leader noise
+        bad_t = len(re.findall(r"\bCAP[IÍ]TUL[O0]\s+T\b", txt, re.I))
+        junk = len(re.findall(r"(?i)\b[o0cn]{7,}\b", txt))
+        adj = sc - (0.04 * bad_t) - (0.05 * junk)
+        return round(adj, 4), round(conf, 1)
+
+    base_sc, base_conf = _score_lines(baseline_lines)
+    base_txt = "\n".join(l.text for l in baseline_lines)
+    needs_recovery = (
+        base_conf < 86.0
+        or normalizer.dict_hit_rate(base_txt) < 0.85
+        or bool(re.search(r"(?i)\b[o0cn]{7,}\b|Capr|Carítu|CAP[IÍ]TUL[O0]\s+T\b|dich0|dS\s+br", base_txt))
+    )
+    if not needs_recovery:
+        return baseline_lines, None
+
+    soft = normalize_background_gray(rgb, sigma=31.0, suppress_bleed=True, bleed_strength="soft")
+    nodot = remove_dotted_leaders(soft)
+    gh, gw = nodot.shape[:2]
+
+    best_recipe = "baseline"
+    best_sc = base_sc
+    best_conf = base_conf
+    best_lines: list[Any] = baseline_lines
+
+    # Stage 1: classical dot-leader masking + Tesseract 5 TSV
+    try:
+        nd_lines = _tesseract_tsv_to_lines(nodot, pw_pt / max(1, gw), ph_pt / max(1, gh), lang=lang, psm=6)
+        if nd_lines:
+            sc, cf = _score_lines(nd_lines)
+            if sc > best_sc + 0.015:
+                best_recipe, best_sc, best_conf, best_lines = "dotted_leader_mask+tesseract", sc, cf, nd_lines
+    except Exception:
+        pass
+
+    # Stage 2: cross-family escalation -> RapidOCR Latin PP-OCRv5
+    eng = rapidocr_engine if rapidocr_engine is not None else get_optional_rapidocr()
+    if eng is not None:
+        ro_lines = run_rapidocr_lines(nodot, pw_pt, ph_pt, engine=eng)
+        if ro_lines and len(ro_lines) >= max(4, int(0.6 * len(baseline_lines))):
+            sc, cf = _score_lines(ro_lines)
+            if sc > best_sc + 0.015:
+                best_recipe, best_sc, best_conf, best_lines = "dotted_leader_mask+rapidocr_latin_v5", sc, cf, ro_lines
+
+    if best_recipe == "baseline":
+        return baseline_lines, None
+
+    event = {
+        "pdf_page": pdf_page,
+        "zone": "toc_body",
+        "baseline_score": base_sc,
+        "baseline_conf": base_conf,
+        "winner_recipe": best_recipe,
+        "winner_score": best_sc,
+        "winner_conf": best_conf,
+        "before_sample": re.sub(r"\s+", " ", base_txt)[:120],
+        "after_sample": re.sub(r"\s+", " ", "\n".join(l.text for l in best_lines))[:120],
+    }
+    return best_lines, event
+
+
+def escalate_masked_lines_with_rapidocr(
+    masked_rgb_or_gray: np.ndarray,
+    pw_pt: float,
+    ph_pt: float,
+    tess_lines: list[Any],
+    normalizer: SpanishNormalizer,
+    *,
+    pdf_page: int = 0,
+    rapidocr_engine: Any | None = None,
+) -> tuple[list[Any], dict[str, Any] | None]:
+    """Stage-2 cross-family escalation on low-confidence/faint-gray hybrid text regions."""
+    from .ocr import get_optional_rapidocr, run_rapidocr_lines
+
+    if not tess_lines:
+        return tess_lines, None
+    tess_txt = "\n".join(l.text for l in tess_lines)
+    tess_conf = sum(l.conf for l in tess_lines) / max(1, len(tess_lines))
+    dict_hit = normalizer.dict_hit_rate(tess_txt)
+    has_suspicious_glyph = bool(re.search(r"\|\.|[A-Z]\s+\|\.|[a-z]\.[a-z]|\b1\s+[A-Z]|\|", tess_txt))
+    is_short_caption = len(tess_lines) <= 14
+    if tess_conf >= 89.0 and dict_hit >= 0.85 and not has_suspicious_glyph and not (is_short_caption and dict_hit < 0.89):
+        return tess_lines, None
+
+    eng = rapidocr_engine if rapidocr_engine is not None else get_optional_rapidocr()
+    if eng is None:
+        return tess_lines, None
+
+    ro_lines = run_rapidocr_lines(masked_rgb_or_gray, pw_pt, ph_pt, engine=eng)
+    if not ro_lines:
+        return tess_lines, None
+
+    ro_txt = "\n".join(l.text for l in ro_lines)
+    ro_conf = sum(l.conf for l in ro_lines) / max(1, len(ro_lines))
+    sc_t = score_text_candidate(tess_txt, tess_conf, normalizer)
+    sc_r = score_text_candidate(ro_txt, ro_conf, normalizer)
+    # Require comparable text yield so we never drop paragraphs
+    # Sort RapidOCR boxes roughly into reading order before reporting `after_sample`
+    ro_sorted = sorted(ro_lines, key=lambda l: (round(l.y0 / 12.0), l.x0))
+    if sc_r >= sc_t + 0.02 and len(ro_txt) >= int(0.85 * len(tess_txt)):
+        event = {
+            "pdf_page": pdf_page,
+            "zone": "hybrid_masked_text",
+            "baseline_score": sc_t,
+            "baseline_conf": round(tess_conf, 1),
+            "winner_recipe": "rapidocr_latin_v5",
+            "winner_score": sc_r,
+            "winner_conf": round(ro_conf, 1),
+            "before_sample": re.sub(r"\s+", " ", tess_txt)[:120],
+            "after_sample": re.sub(r"\s+", " ", "\n".join(l.text for l in ro_sorted))[:120],
+        }
+        return ro_lines, event
+    return tess_lines, None

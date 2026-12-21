@@ -1,63 +1,48 @@
-# Known Issues, Resolved Catches & Next-Step Recommendations
+# Known Issues, v0.4.0 Empirical Scorecard & v0.5 Recommendations
 
-This document tracks candid findings from testing `pdf2epub-local` against real-world archival scanned books (public bibliographic titles and short illustrative OCR snippets only — zero copyrighted book dumps or local paths).
-
----
-
-## Resolved in v0.3.0
-
-- **KI-01 (OSD `90°` vs `270°` ambiguity on cartographic plates)** — **RESOLVED via dual-angle `90°`/`270°` caption scoring (`recovery.py`):**
-  On *Historia verdadera* p. 41 (*Mapa de Orozco y Berra*), `resolve_plate_orientation_dual_angle()` automatically recovered the upright `90° CW` orientation and exact caption (`"Mapa de Orozco y Berra, que marca el movimiento militar de Cortés en torno a Tenochtitlan"`). On p. 40, hardened `is_plausible_caption()` rejected map-hatching clutter (`"$ .. a E [Or mr popa..."`) and fell back cleanly to `"Lámina / mapa (p. 40)"`.
-- **KI-02 (Bleed-through merging unnumbered TOC headings & dropping `IV.`/`V.`)** — **RESOLVED via per-zone multi-recipe margin voting + Roman monotonicity (`ocr.py` + `recovery.py`):**
-  On *Crónica del poder* (`ÍNDICE`, p. 479), voting independently across `soft_bgnorm`, `dotted_leader_mask`, and `strong_bleed` (without aggressive clipping corrupting `377 → 3`) plus sequential Roman monotonicity recovered **7/7 entries** (`Prólogo 7`, `Las maniobras y los actos 7`, `I.`–`V.`).
-- **Photobook FXL-only flattening** — **RESOLVED via `layer_check.py` + `layout_onnx.py` (`--mode hybrid`):**
-  *México: fotografía y revolución* converted from `28.39 MB` source PDF → **`22.0 MB` reflowable hybrid EPUB3** (vs `33.96 MB` FXL in v0.2), extracting **193 separate figures**, stitching **7 panoramic facing spreads**, reflowing **48 essay pages**, and separating **154 mixed pages** with `0` EPUBCheck errors/warnings.
+Candid evaluation of every feature attempted in `v0.4.0` across all three real-world archival reference books (public bibliographic titles and short illustrative OCR snippets only — zero copyrighted book dumps or local paths).
 
 ---
 
-## Open Issues & Recommendations (for v0.4 Review)
+## v0.4.0 Implementation Scorecard (Successes vs Partial / Failures)
 
-### KI-03 — Residual Archival TOC OCR Artifacts (`CaprítULO T.`, Dotted Leaders)
-- **Observed example:** *Historia verdadera de la conquista de la Nueva España* (`original_index.xhtml`).
-- **Status:** 24 alphabetical proper-name index pages excluded (`258 → 177` entries) and `[o0cn]{7,}` noise stripped, plus `remove_dotted_leaders()` is now available in `recovery.py`. However, running `dotted_leader_mask` only on margin crops has not yet been applied to **full-body** multi-page historical TOC pages (`CaprítULO T.`, `dS briendo`, trailing `...o`).
-- **Recommendation (v0.4):** Trigger `recover_problem_region(..., recipe_names=["soft_bgnorm", "dotted_leader_mask", "sauvola_local"])` on detected chapter-TOC body rows whose confidence `< 75` or that match dot-leader heuristics, and link `original_index.xhtml` entries directly to spine `ch_NNN.xhtml` chapters.
+| Feature | Result | Quantitative Proof | Honest Catch / Root Cause |
+|---|---|---|---|
+| **2-stage `dotted_leader_mask` + `RapidOCR` Latin `PP-OCRv5` on multi-page TOCs (`KI-03`)** | **MAJOR SUCCESS** | *Historia verdadera*: **14/16 TOC pages** upgraded (p. 727 `0.4698 → 0.9489`, p. 728 `0.0739 → 0.9362`, p. 729 `0.5416 → 0.9135`), **`177 → 209`** parsed entries (**+32 chapters!**) | Front-matter Roman `VII` misread as Arabic `7` collided with body p. 7 until guarded; minor mixed-case `INtRODUCCIÓn` / `relacion` still appears in archival TOC text. |
+| **Stage-2 `RapidOCR` Latin `PP-OCRv5` escalation on hybrid photobook (`KI-04`)** | **MAJOR SUCCESS** | *México: fotografía y revolución*: **41 pages** upgraded, words jumped **`48,796 → 50,179` (+1,383 words)** — e.g., p. 4 `0.7654 (47.9) → 0.9652 (99.3)`, p. 18 `0.2259 (30.3) → 0.9567 (99.1)`, p. 36 `0.4045 (28.8) → 0.9538 (99.0)` | **Uncalibrated confidence trap:** Raw `RapidOCR` scores (`98–100%`) beat cleaner Tesseract text on tiny typos (`"fotografía y r revolución"` on p. 9) before lowering `conf` weight (`0.45 → 0.27`). Conversely, Tesseract gave `92–96%` confidence on light-gray `p. 6` (`"Francisco |. Madero"`, `"retónca"`, `"maguey"`), and `sc_r - sc_t < +0.02` prevented escalation even though standalone `RapidOCR` read `p. 6` cleanly! |
+| **Spine chapter cross-links in `original_index.xhtml` (`KI-03`)** | **PARTIAL SUCCESS** | *Historia verdadera*: **149/209** entries linked; *Crónica del poder*: **5/7** linked (all numbered chapters `I.`–`V.`). EPUBCheck `F=0, E=0, W=0`. | Earlier OCR heading mismatches in body (`ch_003` read as `CAPÍTULO XXXIV` instead of `II`) caused fuzzy fallback to point `CAPÍTULO II` and `III` to `ch_005.xhtml` (after fixing the `ch_051` collision). Needs chapter-number interpolation + printed-page proximity matching (`abs(ch_pg - toc_pg) <= 3`)! |
+| **Inline footnote `<a epub:type="noteref">` linking (`KI-09`)** | **PARTIAL / 0 LIVE HITS** | Unit test passes; *Historia verdadera* footnotes restored **`28 → 57`** after fixing footer regex regression. **0/57** linked automatically on live corpus. | In dense 2-col 16th-century scans, Tesseract 5 drops tiny superscript digits (`palabra¹`) inside body text or turns them into `’`/`*`/spaces, leaving no adjacent digit token for regex matching. |
+| **Mid-column inset figure placement (`KI-05`)** | **SUCCESS** | *México: fotografía y revolución*: **20** narrow inset figures (width `< 62%` of page) placed mid-page between prose paragraphs with `[Figura N · p. P]` marker. | Split point currently uses `len(paras) // 2` rather than mapping the exact vertical `y`-coordinate of the figure bbox onto `LineBox` paragraph slots (e.g., `p. 47` Kodak ad wraps slightly differently from the original right column). |
+| **Feathered panorama seam equalization (`KI-05`)** | **WEAK / SUBTLE** | All 7 panoramas stitched seamlessly geometrically (`pano_006_007`, `pano_024_025`, `pano_034_035`, `pano_080_081`, etc.); unit test cuts synthetic seam delta `> 50%`. | On real facing scans (`pano_006_007`, `pano_024_025`), visual inspection showed only subtle change because the inner fold carries a **non-uniform curved gutter-shadow gradient**, not just a flat mean-brightness step across `[0.85, 1.18]`. |
+| **Parallel Phase-B 240-DPI masked OCR (`KI-08`)** | **SUCCESS** | Phase A (ONNX layout) + Phase B (parallel 240-DPI Tesseract) dropped from `398.6s` (v0.3, 150 DPI) to **`344s` (v0.4, 240 DPI)**! Cached rebuild: **`12.9s`**. | Adding sequential CPU `RapidOCR` Stage-2 escalation across flagged pages added **`+169s`** (`514.5s` total fresh runtime). |
+| **Lossless `native_separated` XObject extractor (`KI-06`)** | **VERIFIED SYNTHETICALLY** | Passes unit test extracting embedded `100×100` RGB XObject losslessly from a minimal born-digital PDF without invoking `PP_DOC_LAYOUTV3`. | All 3 real test PDFs are `100%` flattened MRC scans (`native_separated_pages = 0`). Still needs testing against a real-world born-digital magazine/textbook PDF with JPEG/CMYK/SMask XObjects. |
 
-### KI-04 — Multi-Recipe Problem-Region Recovery Wiring Beyond TOC & Maps
-- **Current state:** `recovery.py` implements the full local recipe ladder (`soft_bgnorm`, `strong_bleed`, `faint_gray_lift`, `dotted_leader_mask`, `sauvola_local`, `upscale_2x`, `dewarp_deskew`) and is wired into TOC margins and map-plate orientation. General body paragraphs and photo-book captions are not yet automatically escalated on low-confidence lines (e.g., occasional `retónca` / `maguey` / `bacia` on faint-gray captions in *México: fotografía y revolución*).
-- **Recommended architecture (instead of brute-force full-book multi-pass retries):**
-  1. **Score-gated per-region fallback:** Only re-OCR lines/crops where Tesseract word conf `< 75`, dict-hit `< 0.70`, or noise regex fires — keeping clean pages fast.
-  2. **Per-zone winner selection:** Keep different recipes for different margins/blocks on the same page (proven on *Crónica del poder* p. 479 where `strong_bleed` won left Roman prefixes while `soft_bgnorm` won right digits).
-  3. **2-stage cross-family escalation:** Classical OpenCV variants first → optional local ONNX `RapidOCR` (`latin_PP-OCRv5_rec_mobile_infer.onnx`) second so a different model family breaks correlated Tesseract errors (like `anetar` for `anotar`).
-  4. **Provenance logging:** Emit a `recovery_events` list in `report.json` recording which recipe won each flagged region.
+---
 
-### KI-05 — Panoramic Spread Exposure Seam & Figure Placement Granularity
-- **Observed examples (*México: fotografía y revolución*):**
-  - Stitched panoramas (`pano_006_007`, `pano_024_025`, `pano_034_035`, `pano_080_081`) align geometrically cleanly across facing scans, though physical scanner exposure differences between left and right leaves leave a faint vertical tone step at the center fold.
-  - Mixed pages (`p. 47` Kodak ad inset, `p. 15` Villa commentary) currently place extracted figure(s) **after** the page's prose block with a `[Figura N · p. P]` marker. True inline anchoring (inserting `p. 47`'s Kodak ad between paragraph 3 and paragraph 4 right where the right column wraps) would be even smoother.
-- **Recommendations (v0.4):**
-  - Add optional horizontal gain-matching / feathered luminance equalization across the 24px seam strip of stitched panoramas (preserving original tones away from the fold).
-  - Use `PP_DOC_LAYOUTV3` vertical reading order to place inset figures mid-page when a photo sits inside a 2-column essay page.
+## Resolved Prior Bugs & Regression Caught During v0.4.0
 
-### KI-06 — Native-Separated Mixed PDF Direct XObject Extraction
-- **Current state:** `layer_check.py` accurately distinguishes `native_separated` pages (real vector text + discrete embedded raster XObjects) from `flattened_raster` pages (whole-page scans/MRC) using `pdf-inspector` + `pdfminer.six`.
-- **Recommendation (v0.4):** When a page is flagged `native_separated`, extract each embedded `Image` XObject directly losslessly from the PDF stream with its exact page placement bbox instead of invoking `PP_DOC_LAYOUTV3`, reserving ONNX layout segmentation strictly for `flattened_raster` pages.
+- **Fixed `footnotes_isolated` regression (`57 → 28 → 57`):** Tightening the bottom-margin running-footer heuristic to `len <= 48` without internal `,;` stopped numbered bottom-of-column footnotes (e.g., `"1 D. Cecilio A. Robelo, en su..."`) from being mistaken for running footers. **Tradeoff:** non-repeating leading-digit footers rose from `1 → 2` occurrences on *México: fotografía y revolución*.
+- **Fixed `RapidOCR` default-model trap:** Calling `RapidOCR()` without params defaults to Chinese/English `PP-OCRv4`, which strips Spanish accents. Explicitly selecting `LangRec.LATIN` + `OCRVersion.PPOCRV5` + `ModelType.MOBILE` (`7.54 MB` Apache-2.0 ONNX) restored full Spanish diacritics.
+- **Fixed `RapidOCR` detector-order log display:** `clean_pages_and_infer_offset()` correctly re-sorted `p. 064` (`pg_62`) columns by gutter inside the EPUB, even though raw `after_sample` initially looked interleaved because `RapidOCR` emits boxes in detector order. `after_sample` now sorts into reading order.
+- **Resolved `KI-01` & `KI-02` (carried forward from v0.3.0):** *Historia verdadera* p. 41 upright `90° CW` map caption recovered (p. 40 clutter rejected); *Crónica del poder* p. 479 **7/7** TOC entries recovered (`Prólogo 7`, `Las maniobras 7`, `I.`–`V.`).
 
-### KI-07 — Single-Page Scan Anomalies Outside OCR Scope
-- **Unscanned / missing leaves:** e.g., *Crónica del poder* omits the copyright leaf and *Prólogo* p. 7 (p. 8 opens mid-sentence `"el ejercicio de la política..."`).
-- **Publisher-printed ISBN checksum typos:** e.g., *Historia verdadera* colophon prints `978-970-07-7331-0` (fails GS1 mod-10; check digit should be `5`, not `0`). Flagged in provenance, never silently rewritten.
-- **Multiple valid ISBNs across printings:** *Historia verdadera* has both valid colophon `9789700774763` and valid earlier-printing back-cover barcode `9789700760810`.
-- **Curved-spine warps & cover stickers:** Vintage paperbacks scanned without glass flattening cause severe 3D curls, `¡`/`¿` misread as `j`/`;`, and adhesive stickers over cover art. `--dewarp` handles gentle vertical bowing; severe curls warrant an optional cubic-sheet solver (`page-dewarp`) and interactive crop/review step.
+---
 
-### KI-08 — Hybrid Processing Throughput & Optional Parallelism
-- Running `PP_DOC_LAYOUTV3` ONNX + 240-DPI masked Tesseract sequentially across 237 pages took ~6.6 minutes (`~1.6s/page` CPU). Cached rebuilds already take **`9.5s`**.
-- **Recommendation (v0.4):** Batch/parallelize the masked Tesseract 240-DPI step across CPU workers (just like `ocr.py`) while running ONNX inference on GPU/DirectML or batched CPU sessions — cutting fresh 250-page hybrid conversions to `< 90s`.
+## Specific Improvements Recommended for v0.5 (For Review)
 
-### KI-09 — Language Specialization, Footnote Links & Name-Index Appendix
-- Bundled `es_50k.txt`, `HISTORICAL_WHITELIST`, `SAFE_REGEX_RULES`, and publisher regexes target Spanish-language historical works. Externalize language packs (`es`, `en`, `fr`) into YAML profiles and optionally pair `es-MX` Hunspell stems.
-- Cross-link inline body footnote numbers to `<aside epub:type="footnote">` IDs via `<a epub:type="noteref">`, and optionally preserve excluded alphabetical name-index pages in a dedicated two-column back-matter appendix.
-
-### KI-10 — External Dependencies & Future Desktop Packaging
-- `pdf2epub-local` ships as a Python wheel + sdist and expects user-installed Tesseract 5 (`spa`, `eng`, `osd`) and optional Java/EPUBCheck. Standalone portable Windows executables (PyInstaller/Nuitka) and an interactive GUI for reviewing cropped figures, TOC entries, and flagged problem regions before export remain planned milestones.
-
-### KI-11 — Intermediate Cache Hygiene
-- Final `report.json` files redact absolute local filesystem paths to basenames by default (`--keep-paths` opts out). Local intermediate files (`work/forensics.json`, `hybrid_cache.jsonl`) remain gitignored and should never be committed to public repositories.
+1. **Cross-engine token-level consensus (fixes `p. 6` & `p. 9` without confidence traps):**
+   Instead of picking whole-page `RapidOCR` vs whole-page `Tesseract` via raw confidence scores, align matching lines between the two engines (using `rapidfuzz`) and pick **per word / per line** preferring valid Spanish dictionary + accent forms — breaking both Tesseract's faint-gray errors (`retónca`, `maguey`, `Francisco |.`) and RapidOCR's occasional stray-letter artifacts (`"y r revolución"`).
+2. **Printed-page proximity + monotonic chapter linking for `original_index.xhtml`:**
+   Resolve `CAPÍTULO N` links by matching `abs(ch_printed_page - toc_printed_page) <= 3` *first* (falling back to Roman number / fuzzy match only when pages agree), fixing the `ch_003` (`CAPÍTULO XXXIV` OCR typo) → `ch_005` misfire completely.
+3. **Superscript-aware footnote callout detection:**
+   When Tesseract drops tiny superscript digits (`palabra¹`), inspect **connected components strictly above the baseline** (upper 45% of line box height, tiny area) or run a cropped 3×-upscaled `RapidOCR` / digit-whitelist pass on candidate lines whenever a page has isolated footnotes lacking body `noteref` matches.
+4. **Row-wise vertical low-pass gutter equalization for panoramas:**
+   Replace the scalar mean gain clamp (`[0.85, 1.18]`) in `equalize_panorama_seam()` with a **smooth vertical-band polynomial/Gaussian illumination model** across a wider inner-fold strip (`~120 px`) so curved scanner shadows blend invisibly without shifting sky/foreground contrast.
+5. **Exact `y`-coordinate inset anchoring:**
+   Use `PP_DOC_LAYOUTV3` bounding-box `y0/y1` vs `LineBox` column assignment (instead of `len(paras) // 2`) so inset figures like the `p. 47` Kodak ad land at the exact prose boundary.
+6. **Parallelize or GPU-accelerate Stage-2 `RapidOCR` & ONNX layout:**
+   Running `RapidOCR` sequentially on CPU added `+169s`; running a batched worker pool or optional DirectML/CUDA ONNX provider will bring fresh 250-page hybrid conversions under ~90s.
+7. **Real born-digital `native_separated` corpus test + optional GUI / standalone packaging:**
+   Validate `extract_native_page_images()` against real multi-column born-digital PDFs (with Flate/DCT/JPX/CMYK/transparency masks), externalize Spanish language/publisher YAML profiles, and plan PyInstaller/Nuitka standalone Windows builds + interactive figure/TOC review UI.
+8. **Physical scan anomalies (cannot be solved by OCR alone):**
+   Missing leaves (*Crónica del poder* copyright + *Prólogo* p. 7), publisher-printed ISBN checksum typos (*Historia verdadera* `978-970-07-7331-0`, flagged in provenance), dual printing ISBNs (`9789700774763` vs `9789700760810`), and severe 3D paperback spine warps/cover stickers.

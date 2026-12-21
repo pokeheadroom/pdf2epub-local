@@ -92,9 +92,11 @@ def _is_header_or_folio_line(ln: LineBox, pw: float, ph: float) -> tuple[bool, i
             return True, f
         if (ln.x1 - ln.x0) < 0.20 * pw and re.match(r"^\d{1,4}$", t):
             return True, int(t)
-        # Running footer line with leading or trailing folio (e.g. `26 Book Title` or `Chapter 25`)
-        if folio is not None and len(t) <= 68 and (
-            re.match(r"^\d{1,4}\s+[A-ZÁÉÍÓÚÜÑ]", t) or re.search(r"[A-Za-záéíóúüñ.]\s+\d{1,4}$", t)
+        # Only strip leading-digit bottom lines here when they are short & punctuation-free
+        # (prevents stripping numbered bottom-of-column footnotes like `1 D. Cecilio A. Robelo...`!).
+        # Repeating running footers with digits are stripped cleanly by Pass-0 `repeated_footers`.
+        if folio is not None and len(t) <= 48 and not re.search(r"[,;]", t) and (
+            re.search(r"[A-Za-záéíóúüñ]\s+\d{1,4}$", t)
         ):
             return True, folio
     return False, None

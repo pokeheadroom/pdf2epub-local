@@ -23,8 +23,11 @@ from symspellpy import SymSpell, Verbosity
 DATA_DIR = Path(__file__).resolve().parent / "data"
 DEFAULT_FREQ_FILE = DATA_DIR / "es_50k.txt"
 
-# Malformed small-caps OCR variants of "Capítulo" / "CAPÍTULO"
-_BAD_CAP_RE = re.compile(r"\b(C[aá][pr][iíft][rtu][uú][lL][oó]|CAP[IÍ\{f][rRtTuU]?[lL][O0]|CAP[IÍ\{]TUL[O0]|Ca[pr][fíi][Tt]u[Ll][Oo])\b", re.I)
+# Malformed small-caps OCR variants of "Capítulo" / "CAPÍTULO" (incl. RapidOCR `CAPíruLo`, `CaPftuLo`)
+_BAD_CAP_RE = re.compile(
+    r"\b(C[aá][pr][iíft][rtu][uú][lL][oó]|CAP[IÍ\{f][rRtTuU]?[lL][O0]|CAP[IÍ\{]TUL[O0]|Ca[pr][fíi][Tt]u[Ll][Oo]|C[aá]p[iíft][rRtT][uú][lL][oó])\b",
+    re.I,
+)
 
 
 def _fix_bad_capitulo(m: re.Match[str]) -> str:

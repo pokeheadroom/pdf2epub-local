@@ -81,6 +81,8 @@ class HybridPageResult:
     figures: list[ExtractedFigure] = field(default_factory=list)
     raw_caption_boxes: list[list[float]] = field(default_factory=list)
     lines: list[LineBox] = field(default_factory=list)
+    layer_mode: str = "flattened_raster"
+    recovery_event: dict[str, Any] | None = None
 
 
 def expand_to_enclosing_frame(rgb: np.ndarray, box: list[float]) -> list[float]:
@@ -395,14 +397,42 @@ def can_stitch_panoramic_pair(even_res: HybridPageResult, odd_res: HybridPageRes
     return bool(touches_right and touches_left and ev_h_frac >= 0.72 and od_h_frac >= 0.72 and of.is_full_bleed)
 
 
+def equalize_panorama_seam(left_bgr: np.ndarray, right_bgr: np.ndarray, blend_px: int = 48) -> tuple[np.ndarray, np.ndarray]:
+    """Soften physical scanner exposure jump across the center fold of a facing spread (KI-05).
+
+    Matches mean luminance/color mildly in a narrow border strip next to the gutter and
+    feathers the gain adjustment smoothly back to 1.0 over `blend_px` pixels so outer
+    archival tones remain faithful.
+    """
+    h, wl = left_bgr.shape[:2]
+    wr = right_bgr.shape[1]
+    sample_w = max(8, min(28, wl // 12, wr // 12))
+    blend = max(16, min(blend_px, wl // 3, wr // 3))
+    lf = left_bgr.astype(np.float32)
+    rf = right_bgr.astype(np.float32)
+    l_mean = lf[:, -sample_w:, :].mean(axis=(0, 1))
+    r_mean = rf[:, :sample_w, :].mean(axis=(0, 1))
+    target = 0.5 * (l_mean + r_mean)
+    # Clamp gain strictly to [0.85, 1.18] to avoid artifacts on bright-sky / dark-shadow folds
+    l_gain = np.clip(target / np.maximum(l_mean, 8.0), 0.85, 1.18)
+    r_gain = np.clip(target / np.maximum(r_mean, 8.0), 0.85, 1.18)
+
+    l_ramp = np.linspace(0.0, 1.0, blend, dtype=np.float32)[None, :, None]
+    r_ramp = np.linspace(1.0, 0.0, blend, dtype=np.float32)[None, :, None]
+    lf[:, -blend:, :] *= 1.0 + (l_gain[None, None, :] - 1.0) * l_ramp
+    rf[:, :blend, :] *= 1.0 + (r_gain[None, None, :] - 1.0) * r_ramp
+    return np.clip(lf, 0, 255).astype(np.uint8), np.clip(rf, 0, 255).astype(np.uint8)
+
+
 def stitch_panoramic_pair(
     even_fig: ExtractedFigure,
     odd_fig: ExtractedFigure,
     fig_dir: Path,
     *,
     jpeg_quality: int = 84,
+    feather_seam: bool = True,
 ) -> ExtractedFigure | None:
-    """Horizontally join two facing panoramic crop images into one wide figure asset."""
+    """Horizontally join two facing panoramic crop images with optional feathered seam matching."""
     p_l = fig_dir / even_fig.filename
     p_r = fig_dir / odd_fig.filename
     if not p_l.exists() or not p_r.exists():
@@ -414,6 +444,8 @@ def stitch_panoramic_pair(
     target_h = min(l_arr.shape[0], r_arr.shape[0])
     l_res = cv2.resize(l_arr, (int(round(l_arr.shape[1] * target_h / l_arr.shape[0])), target_h), interpolation=cv2.INTER_AREA)
     r_res = cv2.resize(r_arr, (int(round(r_arr.shape[1] * target_h / r_arr.shape[0])), target_h), interpolation=cv2.INTER_AREA)
+    if feather_seam:
+        l_res, r_res = equalize_panorama_seam(l_res, r_res, blend_px=56)
     pano_bgr = np.hstack([l_res, r_res])
     # Cap max panoramic width so EPUB remains responsive on e-ink / mobile readers
     if pano_bgr.shape[1] > 2000:
@@ -464,6 +496,8 @@ def load_hybrid_cache(cache_path: Path) -> dict[int, HybridPageResult]:
                 figures=[ExtractedFigure(**f) for f in rec.get("figures", [])],
                 raw_caption_boxes=rec.get("raw_caption_boxes", []),
                 lines=[LineBox(**l) for l in rec.get("lines", [])],
+                layer_mode=rec.get("layer_mode", "flattened_raster"),
+                recovery_event=rec.get("recovery_event"),
             )
         except Exception:
             continue

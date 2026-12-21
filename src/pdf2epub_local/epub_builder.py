@@ -141,6 +141,11 @@ section.footnotes {
 section.footnotes h2 { text-align: left; font-size: 1em; font-style: normal; font-weight: bold; margin: 0 0 0.5em 0; }
 aside.footnote { margin: 0.3em 0; }
 aside.footnote p { text-indent: 0; }
+a.noteref { text-decoration: none; font-size: 0.78em; vertical-align: super; line-height: 0; color: inherit; }
+a.fn-back { text-decoration: none; margin-left: 0.35em; font-size: 0.85em; }
+.plate-figure.inset { max-width: 82%; margin: 1em auto; }
+.toc-list a { text-decoration: none; color: inherit; }
+.toc-list a:hover { text-decoration: underline; }
 .toc-list { list-style: none; padding-left: 0; }
 .toc-list li { margin: 0.3em 0; text-align: left; }
 .toc-list li.lvl2 { padding-left: 1.4em; font-size: 0.94em; }

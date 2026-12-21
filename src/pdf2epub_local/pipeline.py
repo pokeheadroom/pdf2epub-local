@@ -51,6 +51,8 @@ from .layout_onnx import (
     get_optional_layout_engine,
     is_layout_engine_available,
     load_hybrid_cache,
+    merge_nested_photo_plate,
+    ocr_masked_canvas,
     save_hybrid_cache_line,
     segment_and_ocr_hybrid_page,
     stitch_panoramic_pair,
@@ -64,7 +66,12 @@ from .normalize import (
     strip_leader_noise,
 )
 from .ocr import LineBox, load_or_run_ocr, ocr_toc_margin_hints
-from .pdf_backend import open_pdf
+from .pdf_backend import extract_native_page_images, open_pdf
+from .recovery import (
+    escalate_masked_lines_with_rapidocr,
+    recover_toc_page_lines,
+    resolve_plate_orientation_dual_angle,
+)
 from .structure import (
     BookMetadata,
     TocEntry,
@@ -94,6 +101,23 @@ def _worker_render_fxl_plate(args: tuple[str, int, str, int, int, int]) -> int:
     finally:
         doc.close()
     return page_idx + 1
+
+
+def _worker_hybrid_masked_ocr(
+    args: tuple[str, int, list[list[float]], int, int, float, float, str, bool]
+) -> tuple[int, list[dict[str, Any]]]:
+    """Parallel Phase-B worker: render 240 DPI, mask figures white, run Tesseract 5 TSV."""
+    os.environ["OMP_THREAD_LIMIT"] = "1"
+    pdf_path, pno, used_boxes, ref_w, ref_h, pw_pt, ph_pt, lang, is_narrow = args
+    doc = open_pdf(pdf_path)
+    try:
+        rgb240 = render_page_rgb(doc, pno - 1, dpi=240)
+    finally:
+        doc.close()
+    lines = ocr_masked_canvas(
+        rgb240, used_boxes, ref_w, ref_h, pw_pt, ph_pt, lang=lang, is_narrow_side_col=is_narrow
+    )
+    return pno, [asdict(l) for l in lines]
 
 
 def _enrich_metadata_from_title_and_colophon(
@@ -241,11 +265,38 @@ def _detect_chapter_heading(text: str) -> tuple[bool, str, str | None]:
     return False, "", None
 
 
+def _link_inline_footnotes(
+    text: str,
+    pdf_page: int,
+    available_labels: set[str],
+    linked_keys: set[tuple[int, str]],
+) -> str:
+    """Escape text and safely link matching inline footnote callout digits to `<aside>` IDs."""
+    if not available_labels:
+        return _esc(text)
+    out_parts: list[str] = []
+    pos = 0
+    pat = re.compile(r"(?<=[.,;:»”\"')a-záéíóúüñ])(\d{1,2})(?=[\s.,;:»”\"')])")
+    for m in pat.finditer(text):
+        lbl = m.group(1)
+        key = (pdf_page, lbl)
+        if lbl in available_labels and key not in linked_keys:
+            out_parts.append(_esc(text[pos : m.start()]))
+            out_parts.append(
+                f'<a class="noteref" id="fnref-{pdf_page}-{_esc(lbl)}" epub:type="noteref" '
+                f'href="#fn-{pdf_page}-{_esc(lbl)}"><sup>{_esc(lbl)}</sup></a>'
+            )
+            linked_keys.add(key)
+            pos = m.end()
+    out_parts.append(_esc(text[pos:]))
+    return "".join(out_parts)
+
+
 def _render_paragraphs_html(
     paras: list[CleanParagraph],
     footnotes: list[CleanParagraph],
     inserted_plates: list[tuple[str, str]] | None = None,
-) -> str:
+) -> tuple[str, int]:
     parts: list[str] = []
     if inserted_plates:
         for img_href, cap in inserted_plates:
@@ -255,6 +306,12 @@ def _render_paragraphs_html(
                 f'      <figcaption class="caption">{_esc(cap)}</figcaption>\n'
                 f'    </figure>'
             )
+    fn_labels_by_page: dict[int, set[str]] = {}
+    for idx, fn in enumerate(footnotes, start=1):
+        lbl = fn.footnote_num or str(idx)
+        fn_labels_by_page.setdefault(fn.pdf_page, set()).add(lbl)
+    linked_keys: set[tuple[int, str]] = set()
+
     first_after_heading = True
     seen_pbreaks: set[int] = set()
     for cp in paras:
@@ -270,7 +327,8 @@ def _render_paragraphs_html(
             first_after_heading = True
         else:
             cls = ' class="first"' if first_after_heading else ""
-            parts.append(f"    <p{cls}>{pb}{_esc(cp.text)}</p>")
+            rendered_txt = _link_inline_footnotes(cp.text, cp.pdf_page, fn_labels_by_page.get(cp.pdf_page, set()), linked_keys)
+            parts.append(f"    <p{cls}>{pb}{rendered_txt}</p>")
             first_after_heading = False
 
     if footnotes:
@@ -278,12 +336,15 @@ def _render_paragraphs_html(
         parts.append("      <h2>Notas</h2>")
         for idx, fn in enumerate(footnotes, start=1):
             label = fn.footnote_num or str(idx)
+            back = ""
+            if (fn.pdf_page, label) in linked_keys:
+                back = f' <a class="fn-back" href="#fnref-{fn.pdf_page}-{_esc(label)}" aria-label="Volver">↩</a>'
             parts.append(
                 f'      <aside class="footnote" id="fn-{fn.pdf_page}-{_esc(label)}" epub:type="footnote">'
-                f'<p><strong>{_esc(label)}.</strong> {_esc(fn.text)}</p></aside>'
+                f'<p><strong>{_esc(label)}.</strong> {_esc(fn.text)}{back}</p></aside>'
             )
         parts.append("    </section>")
-    return "\n".join(parts)
+    return "\n".join(parts), len(linked_keys)
 
 
 def convert_visual_photo_book(
@@ -585,11 +646,46 @@ def convert_reflowable_book(
                 toc_pages_info.append((p.pdf_page, ocr_pages[p.pdf_page].lines, ocr_pages[p.pdf_page].width))
                 toc_heights[p.pdf_page] = ocr_pages[p.pdf_page].height
 
-        # Targeted bleed-suppressed margin digit/Roman OCR on compact TOCs (1-3 pages)
+        recovery_events: list[dict[str, Any]] = []
         margin_hints: dict[int, dict[str, list[tuple[float, str]]]] = {}
         if 1 <= len(toc_pages_info) <= 3:
             for pno, _lns, _pw in toc_pages_info:
                 margin_hints[pno] = ocr_toc_margin_hints(pdf_path, pno - 1, dpi=300, lang="spa")
+        elif 4 <= len(toc_pages_info) <= 24:
+            toc_rec_cache = work_dir / "toc_recovery_cache.jsonl"
+            toc_rec_map: dict[int, dict[str, Any]] = {}
+            if toc_rec_cache.exists():
+                for raw_ln in toc_rec_cache.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if not raw_ln.strip():
+                        continue
+                    try:
+                        rec = json.loads(raw_ln)
+                        toc_rec_map[int(rec["pdf_page"])] = rec
+                    except Exception:
+                        continue
+            updated_toc_info: list[tuple[int, list[LineBox], float]] = []
+            for pno, lns, pw in toc_pages_info:
+                if pno in toc_rec_map:
+                    rec = toc_rec_map[pno]
+                    win_lns = [LineBox(**x) for x in rec["lines"]]
+                    updated_toc_info.append((pno, win_lns, pw))
+                    if rec.get("event"):
+                        recovery_events.append(rec["event"])
+                    continue
+                rgb_toc = render_page_rgb(doc, pno - 1, dpi=220)
+                win_lns, ev = recover_toc_page_lines(
+                    rgb_toc, pw, toc_heights[pno], lns, normalizer, lang="spa", pdf_page=pno
+                )
+                updated_toc_info.append((pno, win_lns, pw))
+                if ev:
+                    recovery_events.append(ev)
+                with toc_rec_cache.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "pdf_page": pno,
+                        "lines": [asdict(x) for x in win_lns],
+                        "event": ev,
+                    }, ensure_ascii=False) + "\n")
+            toc_pages_info = updated_toc_info
 
         toc_entries = parse_printed_toc(
             toc_pages_info,
@@ -604,8 +700,6 @@ def convert_reflowable_book(
         )
 
         # Preserve illustration/map/photo plates using dual-angle 90/270 caption scoring (fixes KI-01!)
-        from .recovery import resolve_plate_orientation_dual_angle
-
         plate_assets_by_pdf_page: dict[int, tuple[str, str]] = {}
         for p in forensics.pages:
             if p.role in ("illustration_map", "photo_plate") and p.pdf_page not in (1, n):
@@ -660,6 +754,9 @@ def convert_reflowable_book(
 
         toc_by_pdf_page: dict[int, TocEntry] = {}
         for te in toc_entries:
+            # Guard against front-matter Roman numerals misread as Arabic (e.g. `INTRODUCCIÓN VII` -> body p.7!)
+            if te.printed_page is not None and te.printed_page <= 15 and re.match(r"^(?:introducci|pr[oó]logo|presentaci)", te.title.strip(), re.I):
+                continue
             if te.pdf_page and te.pdf_page not in toc_by_pdf_page:
                 toc_by_pdf_page[te.pdf_page] = te
 
@@ -774,11 +871,15 @@ def convert_reflowable_book(
                 merged_secs.append(s)
 
         seen_pl: set[int] = set()
+        footnote_links_created = 0
+        emitted_chapters_meta: list[tuple[str, str]] = []
         for idx, s in enumerate(merged_secs, start=1):
             fname = f"ch_{idx:03d}.xhtml"
             cid = f"ch-{idx:03d}"
-            body_html = _render_paragraphs_html(s["paras"], s["footnotes"], s.get("plates"))
+            body_html, n_fn_links = _render_paragraphs_html(s["paras"], s["footnotes"], s.get("plates"))
+            footnote_links_created += n_fn_links
             chapters.append(EpubChapter(id=cid, filename=fname, title=s["title"], body_html=body_html))
+            emitted_chapters_meta.append((fname, s["title"]))
             nav_entries.append((strip_leader_noise(s["title"])[:120], fname, 1))
             for pg in s["printed_pages"]:
                 if pg not in seen_pl and f'id="pg_{pg}"' in body_html:
@@ -786,12 +887,44 @@ def convert_reflowable_book(
                     page_list.append((str(pg), f"{fname}#pg_{pg}"))
 
         toc_landmark_href = "synopsis.xhtml"
+        toc_links_created = 0
         if toc_entries:
+            from rapidfuzz import fuzz
+
+            chap_by_num: dict[str, tuple[int, str]] = {}
+            for ch_idx, (fn_ch, ch_t) in enumerate(emitted_chapters_meta, start=1):
+                mc = re.match(r"^CAP[IÍ]TULO\s+(PRIMERO|[IVXLCDM]+)\b", ch_t.strip(), re.I)
+                if mc:
+                    key_c = "I" if mc.group(1).upper() == "PRIMERO" else mc.group(1).upper()
+                    # Reject obvious OCR numeral collisions (e.g. `CAPÍTULO II` appearing at ch_051 instead of near start!)
+                    r_val = roman_to_int(key_c)
+                    if r_val is not None and abs(r_val - ch_idx) > 20 and ch_idx > 25:
+                        continue
+                    chap_by_num.setdefault(key_c, (ch_idx, fn_ch))
+
             orig_toc_html = ['    <section><h1>Índice original de la edición</h1><ul class="toc-list">']
             for te in toc_entries:
                 cls = ' class="lvl2"' if te.level == 2 else ""
                 pg_str = f'<span class="toc-pg">{te.printed_page}</span>' if te.printed_page else ""
-                orig_toc_html.append(f'      <li{cls}>{_esc(te.title)}{pg_str}</li>')
+                target_href = ""
+                mt = re.match(r"^CAP[IÍ]TULO\s+(PRIMERO|[IVXLCDM]+)\b", te.title.strip(), re.I)
+                if mt:
+                    kc = "I" if mt.group(1).upper() == "PRIMERO" else mt.group(1).upper()
+                    pair = chap_by_num.get(kc)
+                    target_href = pair[1] if pair else ""
+                if not target_href and len(te.title) >= 12:
+                    best_sc, best_fn = 0.0, ""
+                    for fn_ch, ch_t in emitted_chapters_meta:
+                        sc = float(fuzz.token_set_ratio(te.title.lower(), ch_t.lower()))
+                        if sc > best_sc:
+                            best_sc, best_fn = sc, fn_ch
+                    if best_sc >= 82.0:
+                        target_href = best_fn
+                if target_href:
+                    toc_links_created += 1
+                    orig_toc_html.append(f'      <li{cls}><a href="{_esc(target_href)}">{_esc(te.title)}</a>{pg_str}</li>')
+                else:
+                    orig_toc_html.append(f'      <li{cls}>{_esc(te.title)}{pg_str}</li>')
             orig_toc_html.append("    </ul></section>")
             chapters.append(EpubChapter(id="orig-toc", filename="original_index.xhtml", title="Índice original", body_html="\n".join(orig_toc_html)))
             nav_entries.append(("Índice original", "original_index.xhtml", 1))
@@ -841,6 +974,10 @@ def convert_reflowable_book(
         "ocr_avg_score_tesseract": tess_avg,
         "ocr_score_gain": round(tess_avg - emb_avg, 4),
         "footnotes_isolated": total_fn,
+        "footnote_links_created": footnote_links_created,
+        "toc_links_created": toc_links_created,
+        "recovery_events_count": len(recovery_events),
+        "recovery_events": recovery_events[:50],
         "plates_preserved": len(plate_assets_by_pdf_page),
         "name_index_pages_excluded": len(name_index_pnos),
         "total_body_words": total_words,
@@ -951,11 +1088,14 @@ def convert_hybrid_illustrated_book(
         offset = max(set(offset_votes), key=offset_votes.count) if offset_votes else 2
         toc_entries = parse_printed_toc(toc_pages_info, normalizer, offset=offset, page_heights_by_page=toc_heights)
 
-        # Run or load resumable PP_DOC_LAYOUTV3 figure-separation + image-masked OCR across body pages
+        # Phase A: fast layout detection (or lossless native XObject extraction on `native_separated` pages!)
+        # Phase B: parallel 240-DPI masked Tesseract 5 OCR (KI-08!)
         fig_dir = work_dir / "figures"
         fig_dir.mkdir(parents=True, exist_ok=True)
         hybrid_cache_path = work_dir / "hybrid_cache.jsonl"
         hybrid_pages = load_hybrid_cache(hybrid_cache_path)
+        recovery_events: list[dict[str, Any]] = []
+        native_extracted_pages = 0
 
         skip_roles = {"cover", "back_cover", "ia_boilerplate", "blank", "colophon"}
         target_pnos = [
@@ -966,32 +1106,137 @@ def convert_hybrid_illustrated_book(
             and p.pdf_page not in toc_pnos
             and p.pdf_page >= 4
         ]
-        # Skip front-matter title/credits/copyright pages that are already in front_texts (keep from p.6 panoramic or first TOC)
         todo_pnos = [pno for pno in target_pnos if pno not in hybrid_pages]
         if todo_pnos:
             print(
-                f"  [Hybrid] Segmenting & mask-OCRing {len(todo_pnos)} pages (PP_DOC_LAYOUTV3 + Tesseract 5)...",
+                f"  [Hybrid] Phase A: layout/figure extraction on {len(todo_pnos)} pages (PP_DOC_LAYOUTV3 + native XObjects)...",
                 flush=True,
             )
+            ocr_jobs: list[tuple[str, int, list[list[float]], int, int, float, float, str, bool]] = []
+            meta_by_pno: dict[int, tuple[float, float, int, int, bool, list[ExtractedFigure], list[list[float]], str]] = {}
             for idx_done, pno in enumerate(todo_pnos, start=1):
+                page_prof = forensics.pages[pno - 1]
                 page_obj = doc[pno - 1]
                 try:
                     pw_pt, ph_pt = page_obj.get_size()
                 finally:
                     page_obj.close()
-                rgb_ocr = render_page_rgb(doc, pno - 1, dpi=240)
-                rgb = rgb_ocr
+
+                if page_prof.layer_mode == "native_separated":
+                    nat_imgs = extract_native_page_images(pdf_path, pno - 1, fig_dir, min_px=80)
+                    figures = [
+                        ExtractedFigure(
+                            fig_id=f"nat-{pno:03d}-{i}",
+                            filename=ni["filename"],
+                            bbox_px=[int(v) for v in ni["bbox_pt"]],
+                            width=int(ni["width"]),
+                            height=int(ni["height"]),
+                            is_full_bleed=False,
+                            pdf_pages=[pno],
+                        )
+                        for i, ni in enumerate(nat_imgs, start=1)
+                    ]
+                    from .ocr import extract_embedded_lines
+
+                    _pw2, _ph2, emb_lines = extract_embedded_lines(doc, pno - 1)
+                    hres = HybridPageResult(
+                        pdf_page=pno, width_pt=round(float(pw_pt), 1), height_pt=round(float(ph_pt), 1),
+                        img_w=int(round(float(pw_pt))), img_h=int(round(float(ph_pt))),
+                        is_two_col=(page_prof.cols_est >= 2), figures=figures, lines=emb_lines,
+                        layer_mode="native_separated",
+                    )
+                    hybrid_pages[pno] = hres
+                    save_hybrid_cache_line(hybrid_cache_path, hres)
+                    native_extracted_pages += 1
+                    continue
+
+                rgb = render_page_rgb(doc, pno - 1, dpi=150)
                 if rgb.shape[1] > max_page_width:
                     scale = max_page_width / float(rgb.shape[1])
                     rgb = cv2.resize(rgb, (max_page_width, int(round(rgb.shape[0] * scale))), interpolation=cv2.INTER_AREA)
-                hres = segment_and_ocr_hybrid_page(
-                    rgb, pno, float(pw_pt), float(ph_pt), fig_dir, layout_engine,
-                    rgb_ocr=rgb_ocr, lang="spa", jpeg_quality=jpeg_quality,
-                )
-                hybrid_pages[pno] = hres
-                save_hybrid_cache_line(hybrid_cache_path, hres)
-                if idx_done % 25 == 0 or idx_done == len(todo_pnos):
-                    print(f"    [Hybrid] {idx_done}/{len(todo_pnos)} pages processed (last=p.{pno}, figs={len(hres.figures)})", flush=True)
+                lh, lw = rgb.shape[:2]
+                lres = layout_engine(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+                fig_boxes = merge_nested_photo_plate(rgb, lres.boxes, lres.class_names, lres.scores)
+                cap_boxes = [
+                    [float(v) for v in b] for b, c, s in zip(lres.boxes, lres.class_names, lres.scores)
+                    if c in ("figure_title", "vision_footnote") and float(s) >= 0.45
+                ]
+                text_boxes = [
+                    [float(v) for v in b] for b, c, s in zip(lres.boxes, lres.class_names, lres.scores)
+                    if c == "text" and float(s) >= 0.45
+                ]
+                left_t = sum(1 for b in text_boxes if 0.5 * (b[0] + b[2]) < lw * 0.48 and (b[2] - b[0]) < lw * 0.52)
+                right_t = sum(1 for b in text_boxes if 0.5 * (b[0] + b[2]) > lw * 0.52 and (b[2] - b[0]) < lw * 0.52)
+                is_two_col = (left_t >= 1 and right_t >= 1 and not fig_boxes) or (left_t >= 2 and right_t >= 1)
+                is_narrow = bool(fig_boxes) and bool(text_boxes) and max((b[2] - b[0]) / max(1.0, lw) for b in text_boxes) < 0.36
+
+                from PIL import Image as _PILImage
+
+                figures = []
+                used_boxes: list[list[float]] = []
+                for f_i, fb in enumerate(fig_boxes, start=1):
+                    x0, y0 = max(0, int(round(fb[0]))), max(0, int(round(fb[1])))
+                    x1, y1 = min(lw, int(round(fb[2]))), min(lh, int(round(fb[3])))
+                    if x1 - x0 < 60 or y1 - y0 < 60:
+                        continue
+                    area_frac = ((x1 - x0) * (y1 - y0)) / max(1.0, float(lw * lh))
+                    if area_frac < 0.02:
+                        continue
+                    fname = f"fig_{pno:03d}_{f_i}.jpg"
+                    _PILImage.fromarray(rgb[y0:y1, x0:x1]).save(str(fig_dir / fname), format="JPEG", quality=jpeg_quality, optimize=True, progressive=True)
+                    figures.append(ExtractedFigure(
+                        fig_id=f"fig-{pno:03d}-{f_i}", filename=fname, bbox_px=[x0, y0, x1, y1],
+                        width=x1 - x0, height=y1 - y0, is_full_bleed=(area_frac >= 0.72), pdf_pages=[pno],
+                    ))
+                    used_boxes.append([float(x0), float(y0), float(x1), float(y1)])
+
+                meta_by_pno[pno] = (float(pw_pt), float(ph_pt), lw, lh, is_two_col, figures, cap_boxes, "flattened_raster")
+                ocr_jobs.append((str(pdf_path), pno, used_boxes, lw, lh, float(pw_pt), float(ph_pt), "spa", is_narrow))
+                if idx_done % 50 == 0 or idx_done == len(todo_pnos):
+                    print(f"    [Hybrid Phase A] {idx_done}/{len(todo_pnos)} laid out", flush=True)
+
+            if ocr_jobs:
+                print(f"  [Hybrid] Phase B: parallel 240-DPI masked OCR on {len(ocr_jobs)} pages (workers={workers})...", flush=True)
+                ocr_out: dict[int, list[LineBox]] = {}
+                with ProcessPoolExecutor(max_workers=max(1, min(workers, len(ocr_jobs)))) as pool:
+                    futs = [pool.submit(_worker_hybrid_masked_ocr, j) for j in ocr_jobs]
+                    for done_b, fut in enumerate(as_completed(futs), start=1):
+                        p_k, l_dicts = fut.result()
+                        ocr_out[p_k] = [LineBox(**ld) for ld in l_dicts]
+                        if done_b % 50 == 0 or done_b == len(ocr_jobs):
+                            print(f"    [Hybrid Phase B] {done_b}/{len(ocr_jobs)} OCR'd", flush=True)
+
+                for pno, m_info in sorted(meta_by_pno.items()):
+                    pw_pt, ph_pt, lw, lh, is_two_col, figures, cap_boxes, lmode = m_info
+                    lines = ocr_out.get(pno, [])
+                    rec_ev = None
+                    if lines:
+                        t_txt = "\n".join(l.text for l in lines)
+                        t_cf = sum(l.conf for l in lines) / len(lines)
+                        if t_cf < 89.0 or normalizer.dict_hit_rate(t_txt) < 0.84:
+                            rgb_esc = render_page_rgb(doc, pno - 1, dpi=220)
+                            eh, ew = rgb_esc.shape[:2]
+                            sx_e, sy_e = ew / max(1.0, float(lw)), eh / max(1.0, float(lh))
+                            masked_esc = rgb_esc.copy()
+                            for fg in figures:
+                                x0, y0, x1, y1 = fg.bbox_px
+                                masked_esc[max(0, int(y0 * sy_e)) : min(eh, int(y1 * sy_e)), max(0, int(x0 * sx_e)) : min(ew, int(x1 * sx_e))] = 255
+                            lines, rec_ev = escalate_masked_lines_with_rapidocr(
+                                masked_esc, pw_pt, ph_pt, lines, normalizer, pdf_page=pno
+                            )
+                    hres = HybridPageResult(
+                        pdf_page=pno, width_pt=round(pw_pt, 1), height_pt=round(ph_pt, 1),
+                        img_w=lw, img_h=lh, is_two_col=is_two_col, figures=figures,
+                        raw_caption_boxes=cap_boxes, lines=lines, layer_mode=lmode,
+                        recovery_event=rec_ev,
+                    )
+                    hybrid_pages[pno] = hres
+                    save_hybrid_cache_line(hybrid_cache_path, hres)
+
+        for pno in sorted(hybrid_pages):
+            ev = hybrid_pages[pno].recovery_event
+            if ev:
+                recovery_events.append(ev)
 
         # Convert HybridPageResults into PageTextResult map for unified layout/column cleaning
         from .ocr import PageTextResult
@@ -1140,8 +1385,17 @@ def convert_hybrid_illustrated_book(
                 body_text = " ".join(p.text for p in paras).strip()
                 is_short_caption_only = bool(page_figs) and len(body_text) <= 260 and len(paras) <= 2
 
-                # Emit prose paragraphs first (with `[Figura N]` reference when large image follows)
                 emitted_pb = False
+                inset_split_idx: int | None = None
+                if (
+                    not is_short_caption_only
+                    and len(page_figs) == 1
+                    and not page_figs[0].is_panorama
+                    and len(paras) >= 2
+                    and (page_figs[0].width / max(1.0, float(hres.img_w))) < 0.62
+                ):
+                    inset_split_idx = max(1, len(paras) // 2)
+
                 if paras and not is_short_caption_only:
                     for p_i, para in enumerate(paras):
                         tag_pb = pb if not emitted_pb else ""
@@ -1149,8 +1403,23 @@ def convert_hybrid_illustrated_book(
                         cls = ' class="first"' if p_i == 0 else ""
                         parts.append(f"    <p{cls}>{tag_pb}{_esc(para.text)}</p>")
                         total_body_words += len(para.text.split())
+                        if inset_split_idx is not None and (p_i + 1) == inset_split_idx:
+                            fg = page_figs[0]
+                            fig_counter += 1
+                            fpath = fig_dir / fg.filename
+                            if fpath.exists():
+                                aid = f"hyb-fig-{fig_counter:03d}"
+                                href = f"images/{fg.filename}"
+                                assets.append(EpubAsset(id=aid, href=href, media_type="image/jpeg", data=fpath.read_bytes()))
+                                cap = f"Figura {fig_counter} (p. {printed_pg})."
+                                parts.append(f'    <p class="plate-ref">[Figura {fig_counter} · p. {printed_pg}]</p>')
+                                parts.append(
+                                    f'    <figure class="plate-figure inset">'
+                                    f'<img src="{_esc(href)}" alt="{_esc(cap)}"/>'
+                                    f'<figcaption class="caption">{_esc(cap)}</figcaption></figure>'
+                                )
 
-                if page_figs:
+                if page_figs and inset_split_idx is None:
                     if not is_short_caption_only and paras:
                         label_range = (
                             f"pp. {page_figs[0].pdf_pages[0]}–{page_figs[0].pdf_pages[1]}"
@@ -1229,6 +1498,9 @@ def convert_hybrid_illustrated_book(
         "panoramas_stitched": pano_counter,
         "essay_pages_reflowed": essay_pages_reflowed,
         "mixed_pages_separated": mixed_pages_separated,
+        "native_separated_pages": native_extracted_pages,
+        "recovery_events_count": len(recovery_events),
+        "recovery_events": recovery_events[:50],
         "total_body_words": total_body_words,
         "cover": cover_info,
         "metadata": asdict(meta),

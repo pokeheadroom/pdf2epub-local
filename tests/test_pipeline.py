@@ -436,8 +436,71 @@ class TestLayerCheckAndHybridLayout(unittest.TestCase):
 
         is_hf1, f1 = _is_header_or_folio_line(LineBox(20, 710, 220, 720, "26 México: fotografía y revolución"), 600, 750)
         is_hf2, f2 = _is_header_or_folio_line(LineBox(450, 710, 580, 720, "Introducción 25"), 600, 750)
-        self.assertEqual((is_hf1, f1), (True, 26))
+        # Leading-digit non-repeating footer is handled by Pass-0 repeated_footers (protects footnotes!)
+        is_fn, _ffn = _is_header_or_folio_line(LineBox(30, 700, 350, 712, "1 D. Cecilio A. Robelo, en su diccionario, p. 376."), 600, 750)
+        self.assertEqual((is_hf1, f1), (False, None))
         self.assertEqual((is_hf2, f2), (True, 25))
+        self.assertFalse(is_fn)
+
+    def test_panorama_seam_equalization(self) -> None:
+        from pdf2epub_local.layout_onnx import equalize_panorama_seam
+
+        left = np.full((200, 300, 3), 180, dtype=np.uint8)
+        right = np.full((200, 300, 3), 210, dtype=np.uint8)
+        l_out, r_out = equalize_panorama_seam(left, right, blend_px=48)
+        diff_before = abs(float(left[:, -1, :].mean()) - float(right[:, 0, :].mean()))
+        diff_after = abs(float(l_out[:, -1, :].mean()) - float(r_out[:, 0, :].mean()))
+        self.assertLess(diff_after, diff_before * 0.5)
+
+    def test_inline_footnote_linking(self) -> None:
+        from pdf2epub_local.pipeline import _render_paragraphs_html
+
+        paras = [CleanParagraph(text="Llegamos a la ciudad,1 donde descansamos.", pdf_page=10, printed_page=1)]
+        fns = [CleanParagraph(text="Nota aclaratoria.", kind="footnote", pdf_page=10, printed_page=1, footnote_num="1")]
+        html_out, n_links = _render_paragraphs_html(paras, fns)
+        self.assertEqual(n_links, 1)
+        self.assertIn('href="#fn-10-1"', html_out)
+        self.assertIn('href="#fnref-10-1"', html_out)
+
+    def test_native_separated_xobject_extraction(self) -> None:
+        """Build a minimal born-digital PDF containing text + an embedded RGB image and extract it losslessly."""
+        from pdf2epub_local.pdf_backend import extract_native_page_images
+
+        w, h = 100, 100
+        img_bytes = bytes([180, 90, 60] * (w * h))
+        objects = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /XObject << /Im1 4 0 R >> /Font << /F1 5 0 R >> >> /Contents 6 0 R >>\nendobj\n",
+            f"4 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {len(img_bytes)} >>\nstream\n".encode("ascii")
+            + img_bytes
+            + b"\nendstream\nendobj\n",
+            b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        ]
+        stream = b"BT /F1 12 Tf 40 360 Td (Hello native PDF) Tj ET\nq 120 0 0 120 40 200 cm /Im1 Do Q\n"
+        objects.append(f"6 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream\nendobj\n")
+        pdf = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for o in objects:
+            offsets.append(len(pdf))
+            pdf.extend(o)
+        xref_pos = len(pdf)
+        pdf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+        for off in offsets[1:]:
+            pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        pdf.extend(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "native.pdf"
+            p.write_bytes(bytes(pdf))
+            extracted = extract_native_page_images(p, 0, Path(td) / "imgs", min_px=80)
+            self.assertEqual(len(extracted), 1)
+            self.assertEqual((extracted[0]["width"], extracted[0]["height"]), (100, 100))
+
+    def test_rapidocr_mixed_case_capitulo_repair(self) -> None:
+        norm = SpanishNormalizer(enable_symspell=False)
+        self.assertEqual(norm.normalize_line("CAPíruLo I"), "CAPÍTULO I")
+        self.assertEqual(norm.normalize_line("CaPftuLo IV"), "Capítulo IV")
 
 
 if __name__ == "__main__":

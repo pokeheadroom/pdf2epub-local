@@ -1,0 +1,331 @@
+"""Comprehensive stdlib unit tests for pdf2epub-local v0.2.0."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+import numpy as np
+
+from pdf2epub_local.epub_builder import EpubAsset, EpubChapter, _safe_oebps_href, write_epub3
+from pdf2epub_local.forensics import (
+    PageProfile,
+    _classify_page_role,
+    audit_metadata_value,
+    compute_image_metrics_from_rgb,
+    estimate_column_layout_from_words,
+)
+from pdf2epub_local.layout import (
+    CleanParagraph,
+    CleanedPage,
+    _stitch_two_paragraphs,
+    clean_pages_and_infer_offset,
+    merge_cross_page_paragraphs,
+    roman_to_int,
+)
+from pdf2epub_local.normalize import (
+    SpanishNormalizer,
+    clean_catalog_title,
+    is_plausible_caption,
+    resolve_accented_name,
+    strip_leader_noise,
+)
+from pdf2epub_local.ocr import LineBox, PageTextResult
+from pdf2epub_local.pdf_backend import RawWordBox, group_words_into_lines
+from pdf2epub_local.pipeline import _enrich_metadata_from_title_and_colophon, _redact_report_paths
+from pdf2epub_local.structure import (
+    BookMetadata,
+    extract_back_cover_blurb,
+    extract_isbns_from_text,
+    is_alphabetical_name_index_page,
+    isbn10_valid,
+    isbn13_valid,
+    normalize_author_name,
+    parse_printed_toc,
+    textrank_summary,
+)
+from pdf2epub_local.validator import discover_epubcheck
+from pdf2epub_local.vision import (
+    auto_trim_scanner_borders,
+    dewarp_polynomial_baselines,
+    normalize_background_gray,
+)
+
+
+class TestNormalizationAndOCRFixes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.norm = SpanishNormalizer(enable_symspell=True)
+
+    def test_de_bang_and_punct_lookahead(self) -> None:
+        self.assertEqual(self.norm.normalize_line("a la luz de! propio curso"), "a la luz del propio curso")
+        self.assertEqual(self.norm.normalize_line("fue a! norte y e! sur"), "fue al norte y el sur")
+
+    def test_missing_space_after_period_not_abbrev(self) -> None:
+        self.assertEqual(
+            self.norm.normalize_line("Luis N. Morones.Político característico"),
+            "Luis N. Morones. Político característico",
+        )
+        self.assertEqual(self.norm.normalize_line("Editorial Porrúa, S.A. de C.V."), "Editorial Porrúa, S.A. de C.V.")
+        self.assertEqual(self.norm.normalize_line("https://archive.org/details/example"), "https://archive.org/details/example")
+
+    def test_capitulo_no_double_counting_pingpong(self) -> None:
+        self.norm.stats.clear()
+        self.assertEqual(self.norm.normalize_line("CAPÍTULO III"), "CAPÍTULO III")
+        self.assertEqual(self.norm.normalize_line("Capítulo IV"), "Capítulo IV")
+        self.assertEqual(self.norm.stats.get("rule:cap_smallcaps_fix", 0), 0)
+        # Malformed variants DO get fixed once
+        self.assertEqual(self.norm.normalize_line("CAP{TUL0 IM"), "CAPÍTULO III")
+        self.assertEqual(self.norm.normalize_line("CAPÍTULO Il"), "CAPÍTULO II")
+        self.assertEqual(self.norm.stats.get("rule:cap_smallcaps_fix", 0), 1)
+        self.assertEqual(self.norm.stats.get("rule:roman_im_to_iii", 0), 1)
+
+    def test_leading_digit_repair_dict_verified(self) -> None:
+        self.assertEqual(self.norm.repair_leading_digit_tokens("los 0idores y el 1estigo dijeron 1an pronto"), "los oidores y el testigo dijeron tan pronto")
+        # Keep genuine codes/unknown alphanumeric strings intact
+        self.assertEqual(self.norm.repair_leading_digit_tokens("1abcxyz 0zxy"), "1abcxyz 0zxy")
+
+    def test_leader_noise_and_catalog_title(self) -> None:
+        self.assertEqual(strip_leader_noise("Índice 0oococccoocoooooooa 12"), "Índice 12")
+        self.assertEqual(strip_leader_noise("arrecifes oooooconoonnncoco 5"), "arrecifes 5")
+        self.assertEqual(clean_catalog_title("México : fotografía y revolución"), "México: fotografía y revolución")
+
+    def test_colonial_whitelist_preserved(self) -> None:
+        out = self.norm.clean_paragraph("desta mesma manera hizimos en Tenochtitlan con los teules")
+        self.assertIn("desta", out)
+        self.assertIn("mesma", out)
+        self.assertIn("hizimos", out)
+        self.assertIn("teules", out)
+
+    def test_plate_caption_gating(self) -> None:
+        self.assertFalse(is_plausible_caption("he S Lo MÉXICO E A e 1] > . e : IÑ L A lr 2 parlar = ¡ao E y E y 5", self.norm))
+        self.assertTrue(
+            is_plausible_caption(
+                "Mapa de Orozco y Berra, que marca el movimiento militar de Cortés en torno a Tenochtitlan",
+                self.norm,
+            )
+        )
+
+    def test_resolve_accented_name(self) -> None:
+        self.assertEqual(
+            resolve_accented_name("Miguel Angel Berumen", ["Texto: Miguel Ángel Berumen", "Texto: Laura González"]),
+            "Miguel Ángel Berumen",
+        )
+
+
+class TestForensicsAndVision(unittest.TestCase):
+    def test_metadata_mojibake_and_nfd(self) -> None:
+        clean, issues = audit_metadata_value("subject", "bad\x00\x01ƒ†‡ˆ‰Š‹ŒŽ")
+        self.assertEqual(clean, "")
+        self.assertTrue(issues)
+
+        nfc, issues2 = audit_metadata_value("title", "Me\u0301xico : fotografi\u0301a")
+        self.assertEqual(nfc, "México : fotografía")
+        self.assertTrue(any("NFD" in i for i in issues2))
+
+    def test_cream_paper_not_photo(self) -> None:
+        # Cream paper ~205 with crisp dark ink strokes every 16 px
+        img = np.full((300, 220, 3), (208, 200, 185), dtype=np.uint8)
+        for y in range(25, 275, 14):
+            img[y : y + 3, 25:195] = (30, 28, 25)
+        metrics = compute_image_metrics_from_rgb(img)
+        self.assertLess(metrics["photo_score"], 0.15)
+
+    def test_bleed_suppression_modes(self) -> None:
+        gray = np.full((240, 200), 215, dtype=np.uint8)
+        gray[60:80, 30:170] = 190  # faint verso bleed
+        gray[100:115, 30:170] = 45  # real ink
+        soft = normalize_background_gray(gray, bleed_strength="soft")
+        strong = normalize_background_gray(gray, bleed_strength="strong")
+        # Strong bleed suppression pushes faint bleed closer to white than soft mode
+        self.assertGreaterEqual(float(strong[65:75, 50:150].mean()), float(soft[65:75, 50:150].mean()))
+        self.assertLess(float(strong[105:110, 50:150].mean()), 60.0)
+
+    def test_dewarp_and_border_trim_shapes(self) -> None:
+        canvas = np.full((300, 260, 3), 240, dtype=np.uint8)
+        canvas[:, :6] = 10
+        canvas[:, -6:] = 10
+        trimmed, px = auto_trim_scanner_borders(canvas, max_trim_frac=0.05)
+        self.assertEqual(px["left"], 6)
+        self.assertEqual(px["right"], 6)
+        gray = np.full((300, 300), 255, dtype=np.uint8)
+        out, amp = dewarp_polynomial_baselines(gray)
+        self.assertEqual(out.shape, gray.shape)
+        self.assertEqual(amp, 0.0)
+
+    def test_column_detection_and_line_grouping(self) -> None:
+        words = []
+        for row in range(20):
+            y0 = 80 + row * 18
+            words.append(RawWordBox(30, y0, 140, y0 + 10, "izquierda"))
+            words.append(RawWordBox(220, y0, 340, y0 + 10, "derecha"))
+        cols, gutter = estimate_column_layout_from_words(words, 370, 580)
+        self.assertEqual(cols, 2)
+        self.assertIsNotNone(gutter)
+        lines = group_words_into_lines(words[:4])
+        self.assertEqual(len(lines), 4)
+
+    def test_name_index_role_detection(self) -> None:
+        pp = PageProfile(
+            pdf_page=700, width=360, height=590, rotation=0, chars=1200, words=200,
+            images=3, has_smask=True, born_digital_text=False, mean_gray=225, std_gray=40,
+            mean_sat=4, midtone_ratio=0.04, photo_score=0.01, blur_laplacian=300, cols_est=2, gutter_x_frac=0.5,
+        )
+        self.assertEqual(
+            _classify_page_role(pp, 699, 748, "ÍNDICE DE NOMBRES PROPIOS\nCortés, Hernán, 12, 45"),
+            "name_index",
+        )
+
+
+class TestStructureAndLayout(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.norm = SpanishNormalizer(enable_symspell=True)
+
+    def test_isbn_checksums(self) -> None:
+        self.assertTrue(isbn13_valid("9789700774763"))
+        self.assertTrue(isbn13_valid("9786074552935"))
+        self.assertFalse(isbn13_valid("9789700773310"))  # publisher typo example
+        self.assertTrue(isbn10_valid("0-306-40615-2"))
+        found = extract_isbns_from_text("ISBN 978-970-07-7331-0 / ISBN 978-970-07-7476-3", "colophon")
+        self.assertEqual([r["isbn"] for r in found], ["9789700774763"])
+
+    def test_author_normalization_and_title_typo(self) -> None:
+        self.assertEqual(normalize_author_name("León, Luis L., 1890-1981"), "Luis L. León")
+        from pdf2epub_local.forensics import BookForensics
+        bf = BookForensics(
+            path="book.pdf", filename="book.pdf", size_mb=1.0, n_pages=10, is_mrc_pdf=True,
+            source_creator="", source_archive_url=None, metadata_raw={}, metadata_clean={},
+            metadata_issues=[], embedded_toc=[], median_width=360, median_height=590,
+            archetype="text_reflowable_2col",
+        )
+        meta = BookMetadata(title="historia verdadera de la conquista de la neuva espana")
+        _enrich_metadata_from_title_and_colophon(meta, "CONQUISTA DE LA NUEVA\nESPAÑA", "2007", bf)
+        self.assertEqual(meta.title, "Historia verdadera de la conquista de la Nueva España")
+
+    def test_alphabetical_index_filter_and_toc_margin_hints(self) -> None:
+        self.assertTrue(is_alphabetical_name_index_page("ÍNDICE DE NOMBRES PROPIOS\nAguilar, Jerónimo de, 12, 34"))
+        self.assertFalse(is_alphabetical_name_index_page("ÍNDICE\nPrólogo .... 7\nCapítulo I .... 15"))
+
+        lines = [
+            LineBox(30, 120, 260, 132, "Prólogo", conf=90),
+            LineBox(30, 160, 320, 172, "Las maniobras y los actos", conf=90),
+            LineBox(30, 200, 320, 212, '"...el bloque incondicional..." 13', conf=90),
+            LineBox(30, 240, 320, 252, '"...el lodo de la calumnia..." 377', conf=90),
+        ]
+        hints = {
+            479: {
+                "right_digits": [(126 / 600.0, "7"), (166 / 600.0, "7")],
+                "left_roman": [(206 / 600.0, "I."), (246 / 600.0, "IV.")],
+            }
+        }
+        entries = parse_printed_toc([(479, lines, 400.0)], self.norm, offset=0, margin_hints_by_page=hints, page_heights_by_page={479: 600.0})
+        self.assertEqual(len(entries), 4)
+        self.assertEqual(entries[0].printed_page, 7)
+        self.assertTrue(entries[2].title.startswith("I. "))
+        self.assertTrue(entries[3].title.startswith("IV. "))
+
+    def test_sumario_top_numbered_toc(self) -> None:
+        lines = [
+            LineBox(30, 100, 300, 112, "Presentación", conf=95),
+            LineBox(360, 100, 390, 112, "15", conf=95),
+            LineBox(55, 118, 250, 128, "Claudio X. González", conf=95),
+            LineBox(30, 145, 300, 157, "Introducción", conf=95),
+            LineBox(360, 145, 390, 157, "19", conf=95),
+            LineBox(55, 163, 250, 173, "Miguel Ángel Berumen", conf=95),
+        ]
+        entries = parse_printed_toc([(13, lines, 420.0)], self.norm, offset=2)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0].printed_page, 15)
+        self.assertEqual(entries[0].pdf_page, 17)
+        self.assertIn("Claudio X. González", entries[0].title)
+
+    def test_blurb_extraction_and_textrank(self) -> None:
+        lines = [
+            LineBox(60, 180, 340, 192, "Esta crónica histórica reúne testimonios fundamentales del siglo pasado.", conf=95),
+            LineBox(60, 196, 340, 208, "A lo largo de sus páginas el autor analiza las reformas agrarias y los", conf=95),
+            LineBox(60, 212, 340, 224, "debates políticos que moldearon a las instituciones modernas de México.", conf=95),
+            LineBox(60, 228, 340, 240, "Esta edición incluye el prólogo original y el aparato crítico completo.", conf=95),
+            LineBox(365, 180, 370, 360, "Diseño: Vertical Credit", conf=90),
+        ]
+        blurb = extract_back_cover_blurb(lines, 400, 600, self.norm)
+        self.assertIn("reformas agrarias", blurb)
+        self.assertNotIn("Vertical Credit", blurb)
+        tr = textrank_summary(blurb + " " + blurb, max_sentences=2)
+        self.assertTrue(len(tr) >= 50)
+
+    def test_cross_column_and_page_stitch(self) -> None:
+        p1 = CleanParagraph(text="entonces comen-", pdf_page=1, printed_page=1)
+        p2 = CleanParagraph(text="zamos a caminar.", pdf_page=1, printed_page=1)
+        self.assertTrue(_stitch_two_paragraphs(p1, p2, self.norm))
+        self.assertEqual(p1.text, "entonces comenzamos a caminar.")
+
+        cp1 = CleanedPage(pdf_page=1, printed_page=1, running_header="", cols=1, body_paragraphs=[CleanParagraph(text="una frase incompleta", pdf_page=1, printed_page=1)])
+        cp2 = CleanedPage(pdf_page=2, printed_page=2, running_header="", cols=1, body_paragraphs=[CleanParagraph(text="que termina aquí.", pdf_page=2, printed_page=2)])
+        merged = merge_cross_page_paragraphs([cp1, cp2], self.norm)
+        self.assertEqual(merged[0].body_paragraphs[0].text, "una frase incompleta que termina aquí.")
+        self.assertEqual(len(merged[1].body_paragraphs), 0)
+
+    def test_roman_and_header_offset(self) -> None:
+        self.assertEqual(roman_to_int("CLXXXIV"), 184)
+        pages = {}
+        for pno in range(10, 18):
+            pages[pno] = PageTextResult(
+                pdf_page=pno, width=400, height=600, source="tesseract_bgnorm",
+                score_selected=0.95, score_embedded=0.9, score_tesseract=0.95,
+                deskew_angle=0.0, rotated_cw=0,
+                lines=[
+                    LineBox(180, 20, 220, 32, str(pno - 5), conf=95),
+                    LineBox(40, 100, 360, 114, "Texto de ejemplo en español moderno.", conf=95),
+                ],
+            )
+        _cleaned, offset = clean_pages_and_infer_offset(pages, self.norm)
+        self.assertEqual(offset, 5)
+
+
+class TestEpubBuilderAndSecurity(unittest.TestCase):
+    def test_safe_oebps_href_rejects_traversal(self) -> None:
+        self.assertEqual(_safe_oebps_href("images/cover.jpg"), "images/cover.jpg")
+        with self.assertRaises(ValueError):
+            _safe_oebps_href("../../etc/passwd")
+        with self.assertRaises(ValueError):
+            _safe_oebps_href("../META-INF/evil.xml")
+
+    def test_write_epub3_structure_and_xml(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "sample.epub"
+            meta = BookMetadata(title="Libro de prueba", authors=["Autor Ejemplo"], isbn_primary="9786074552935", description="Resumen de prueba.")
+            chapters = [EpubChapter(id="ch1", filename="ch_001.xhtml", title="Capítulo I", body_html='    <p id="pg_1">Hola mundo.</p>')]
+            assets = [EpubAsset(id="cover-img", href="images/cover.jpg", media_type="image/jpeg", data=b"\xff\xd8\xff\xd9", properties="cover-image")]
+            info = write_epub3(
+                out, meta=meta, chapters=chapters, assets=assets,
+                nav_entries=[("Capítulo I", "ch_001.xhtml", 1)],
+                landmarks=[("bodymatter", "Texto", "ch_001.xhtml")],
+                page_list=[("1", "ch_001.xhtml#pg_1")],
+            )
+            self.assertEqual(info["uid"], "urn:isbn:9786074552935")
+            with zipfile.ZipFile(out, "r") as zf:
+                infos = zf.infolist()
+                self.assertEqual(infos[0].filename, "mimetype")
+                self.assertEqual(infos[0].compress_type, zipfile.ZIP_STORED)
+                self.assertEqual(zf.read("mimetype"), b"application/epub+zip")
+                for nm in ("META-INF/container.xml", "OEBPS/content.opf", "OEBPS/nav.xhtml", "OEBPS/toc.ncx", "OEBPS/ch_001.xhtml"):
+                    ET.fromstring(zf.read(nm))
+
+    def test_redact_report_paths(self) -> None:
+        raw = {"cover": {"path": r"C:\secret\folder\cover.jpg"}, "epubcheck": {"json_report": "/home/user/out.epubcheck.json"}}
+        red = _redact_report_paths(raw)
+        self.assertEqual(red["cover"]["path"], "cover.jpg")
+        self.assertEqual(red["epubcheck"]["json_report"], "out.epubcheck.json")
+
+    def test_discover_epubcheck_missing(self) -> None:
+        res = discover_epubcheck(Path("/nonexistent/epubcheck.jar"))
+        # Either None or found via env/PATH — never raises
+        self.assertTrue(res is None or isinstance(res, tuple))
+
+
+if __name__ == "__main__":
+    unittest.main()

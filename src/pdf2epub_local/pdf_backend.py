@@ -1,0 +1,280 @@
+"""Permissive PDF inspection and rendering backend (pypdfium2 + pdfminer.six).
+
+Replaces AGPL-licensed PDF bindings so the core package stays MIT-licensed:
+- pypdfium2 (Apache-2.0 / BSD-3-Clause): fast page rendering, metadata, text & bbox extraction
+- pdfminer.six (MIT): raw XObject SMask, BaseFont (GlyphLessFont), invisible text
+  render mode (`3 Tr`), and outline inspection without running expensive layout analysis
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pypdfium2 as pdfium
+from pdfminer.pdfdocument import PDFDocument
+from pdfminer.pdfpage import PDFPage
+from pdfminer.pdfparser import PDFParser
+from pdfminer.pdftypes import resolve1
+
+
+@dataclass
+class RawWordBox:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    text: str
+
+
+@dataclass
+class RawLineBox:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    text: str
+    block_id: int = 0
+    par_id: int = 0
+    font_size: float = 10.0
+
+
+@dataclass
+class PdfStructureProbe:
+    pages_with_smask: set[int]
+    pages_with_glyphless: set[int]
+    pages_with_invisible_text: set[int]
+    pages_image_count: dict[int, int]
+    has_outlines: bool
+    outline_titles: list[tuple[int, str]]
+
+
+def probe_pdf_structure(pdf_path: Path) -> PdfStructureProbe:
+    """Fast raw-object scan via pdfminer.six (no layout tree evaluation)."""
+    smask_pages: set[int] = set()
+    glyphless_pages: set[int] = set()
+    invisible_pages: set[int] = set()
+    img_counts: dict[int, int] = {}
+    has_outlines = False
+    outline_titles: list[tuple[int, str]] = []
+
+    with Path(pdf_path).open("rb") as fh:
+        parser = PDFParser(fh)
+        pdoc = PDFDocument(parser)
+        try:
+            for item in pdoc.get_outlines():
+                has_outlines = True
+                lvl, title = item[0], item[1]
+                if title:
+                    outline_titles.append((int(lvl), str(title)))
+                if len(outline_titles) >= 500:
+                    break
+        except Exception:
+            pass
+
+        for idx, page in enumerate(PDFPage.create_pages(pdoc)):
+            pno = idx + 1
+            try:
+                res = resolve1(page.resources) or {}
+                xobjs = resolve1(res.get("XObject")) or {}
+                n_img = 0
+                has_sm = False
+                for val in xobjs.values():
+                    xv = resolve1(val)
+                    attrs = getattr(xv, "attrs", None)
+                    if isinstance(attrs, dict):
+                        subtype = str(attrs.get("Subtype", ""))
+                        if "Image" in subtype:
+                            n_img += 1
+                            if attrs.get("SMask"):
+                                has_sm = True
+                img_counts[pno] = n_img
+                if has_sm:
+                    smask_pages.add(pno)
+
+                fonts = resolve1(res.get("Font")) or {}
+                for fv in fonts.values():
+                    fobj = resolve1(fv)
+                    if isinstance(fobj, dict):
+                        bf = str(fobj.get("BaseFont", ""))
+                        if "glyphless" in bf.lower():
+                            glyphless_pages.add(pno)
+                            break
+
+                # Sample raw content stream for `3 Tr` (invisible OCR layer)
+                if n_img > 0 and pno not in glyphless_pages:
+                    cnt = resolve1(page.contents)
+                    streams = cnt if isinstance(cnt, list) else ([cnt] if cnt is not None else [])
+                    for st in streams[:2]:
+                        st_obj = resolve1(st)
+                        if hasattr(st_obj, "get_data"):
+                            try:
+                                raw = st_obj.get_data()
+                                if b"3 Tr" in raw:
+                                    invisible_pages.add(pno)
+                                    break
+                            except Exception:
+                                continue
+            except Exception:
+                img_counts.setdefault(pno, 0)
+
+    return PdfStructureProbe(
+        pages_with_smask=smask_pages,
+        pages_with_glyphless=glyphless_pages,
+        pages_with_invisible_text=invisible_pages,
+        pages_image_count=img_counts,
+        has_outlines=has_outlines,
+        outline_titles=outline_titles,
+    )
+
+
+def get_pdf_metadata(doc: pdfium.PdfDocument) -> dict[str, str]:
+    keys = ("Title", "Author", "Subject", "Keywords", "Creator", "Producer", "CreationDate", "ModDate")
+    out: dict[str, str] = {}
+    for k in keys:
+        try:
+            out[k.lower()] = str(doc.get_metadata_value(k) or "")
+        except Exception:
+            out[k.lower()] = ""
+    return out
+
+
+def render_page_rgb_from_doc(doc: pdfium.PdfDocument, page_index: int, dpi: int = 200) -> np.ndarray:
+    """Render a PDF page to an HxWx3 uint8 RGB numpy array via PDFium."""
+    page = doc[page_index]
+    try:
+        scale = float(dpi) / 72.0
+        bitmap = page.render(scale=scale)
+        try:
+            arr = bitmap.to_numpy()
+            mode = getattr(bitmap, "mode", "BGR")
+            if mode == "BGR":
+                return arr[:, :, ::-1].copy()
+            if mode == "BGRA":
+                return arr[:, :, 2::-1].copy()
+            if mode == "RGB":
+                return arr[:, :, :3].copy()
+            if mode == "RGBA":
+                return arr[:, :, :3].copy()
+            if arr.ndim == 2:
+                return np.repeat(arr[:, :, None], 3, axis=2)
+            return arr[:, :, :3].copy()
+        finally:
+            bitmap.close()
+    finally:
+        page.close()
+
+
+def extract_page_words_and_text(doc: pdfium.PdfDocument, page_index: int) -> tuple[float, float, int, str, list[RawWordBox]]:
+    """Return `(width_pt, height_pt, rotation_deg, plain_text, word_boxes)` with top-left origin."""
+    page = doc[page_index]
+    try:
+        w, h = page.get_size()
+        rot = int(page.get_rotation() or 0) % 360
+        tp = page.get_textpage()
+        try:
+            txt = tp.get_text_range() or ""
+            n_rects = int(tp.count_rects() or 0)
+            words: list[RawWordBox] = []
+            for i in range(n_rects):
+                left, bottom, right, top = tp.get_rect(i)
+                piece = (tp.get_text_bounded(left, bottom, right, top) or "").strip()
+                if not piece:
+                    continue
+                # Convert PDF bottom-left origin -> standard top-left origin
+                y0 = max(0.0, float(h) - float(top))
+                y1 = max(y0, float(h) - float(bottom))
+                x0 = max(0.0, float(left))
+                x1 = max(x0, float(right))
+                words.append(RawWordBox(x0=x0, y0=y0, x1=x1, y1=y1, text=re.sub(r"\s+", " ", piece)))
+            return float(w), float(h), rot, txt, words
+        finally:
+            tp.close()
+    finally:
+        page.close()
+
+
+def group_words_into_lines(words: list[RawWordBox]) -> list[RawLineBox]:
+    """Cluster top-left-origin word boxes into reading-order horizontal lines."""
+    if not words:
+        return []
+    ordered = sorted(words, key=lambda wd: (0.5 * (wd.y0 + wd.y1), wd.x0))
+    rows: list[list[RawWordBox]] = []
+    for wd in ordered:
+        yc = 0.5 * (wd.y0 + wd.y1)
+        if not rows:
+            rows.append([wd])
+            continue
+        prev_row = rows[-1]
+        prev_yc = sum(0.5 * (x.y0 + x.y1) for x in prev_row) / len(prev_row)
+        ref_h = max(4.0, sum(max(2.0, x.y1 - x.y0) for x in prev_row) / len(prev_row))
+        if abs(yc - prev_yc) <= ref_h * 0.55:
+            prev_row.append(wd)
+        else:
+            rows.append([wd])
+
+    lines: list[RawLineBox] = []
+    for row_idx, row in enumerate(rows):
+        row.sort(key=lambda wd: wd.x0)
+        # Split clearly separated horizontal columns on the same baseline (gutter >= 18pt or 2.8x line height)
+        avg_h = max(4.0, sum(max(2.0, wd.y1 - wd.y0) for wd in row) / len(row))
+        gap_thr = max(16.0, avg_h * 2.4)
+        segments: list[list[RawWordBox]] = [[row[0]]]
+        for wd in row[1:]:
+            if wd.x0 - segments[-1][-1].x1 > gap_thr:
+                segments.append([wd])
+            else:
+                segments[-1].append(wd)
+        for seg_idx, seg in enumerate(segments):
+            txt = " ".join(wd.text for wd in seg).strip()
+            if not txt:
+                continue
+            x0 = min(wd.x0 for wd in seg)
+            y0 = min(wd.y0 for wd in seg)
+            x1 = max(wd.x1 for wd in seg)
+            y1 = max(wd.y1 for wd in seg)
+            lines.append(
+                RawLineBox(
+                    x0=round(x0, 1),
+                    y0=round(y0, 1),
+                    x1=round(x1, 1),
+                    y1=round(y1, 1),
+                    text=txt,
+                    block_id=row_idx,
+                    par_id=seg_idx,
+                    font_size=round(max(4.0, (y1 - y0) * 0.80), 1),
+                )
+            )
+    return lines
+
+
+def extract_page_lines_from_doc(doc: pdfium.PdfDocument, page_index: int) -> tuple[float, float, list[RawLineBox]]:
+    w, h, _rot, _txt, words = extract_page_words_and_text(doc, page_index)
+    return w, h, group_words_into_lines(words)
+
+
+def open_pdf(pdf_path: Path | str) -> pdfium.PdfDocument:
+    return pdfium.PdfDocument(str(pdf_path))
+
+
+def page_has_full_image(doc: pdfium.PdfDocument, page_index: int) -> bool:
+    """Check if a page carries a raster image covering >= 85% of the page area."""
+    page = doc[page_index]
+    try:
+        pw, ph = page.get_size()
+        parea = max(1.0, pw * ph)
+        for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE]):
+            left, bottom, right, top = obj.get_bounds()
+            area = max(0.0, right - left) * max(0.0, top - bottom)
+            if area / parea >= 0.85:
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def get_page_image_bounds_ok(res: Any) -> bool:
+    return bool(res)

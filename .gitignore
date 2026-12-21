@@ -1,0 +1,38 @@
+# Python / build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local conversion inputs, outputs, caches, and tools
+*.pdf
+*.epub
+*.epubcheck.json
+*.report.json
+*.jsonl
+forensics.json
+work/
+_work/
+output/
+samples/
+logs/
+tools/
+research/
+*.jpg
+*.jpeg
+*.png
+!docs/*.png
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*

@@ -1,0 +1,355 @@
+"""Geometric layout analysis & reading-order reconstruction (non-LLM).
+
+Rebuilds clean linear prose from geometry-preserving `LineBox` lists:
+1. Detects & strips running headers and printed folios (top/bottom margin bands)
+2. Fits robust printed-page -> pdf-page offset via median voting (immune to OCR digit typos)
+3. Segments 2-column layouts via vertical whitespace-gutter histogram (left col then right col)
+4. Isolates footnote zones at bottom of each column so footnotes NEVER interleave body prose
+5. Reconstructs paragraphs and de-hyphenates soft line breaks across lines, columns, and pages.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .normalize import SpanishNormalizer, strip_leader_noise
+from .ocr import LineBox, PageTextResult
+
+ROMAN_RE = re.compile(r"^[IVXLCDMivxlcdm]+$")
+
+
+def roman_to_int(s: str) -> int | None:
+    s = s.strip().upper()
+    if not s or not re.match(r"^[IVXLCDM]+$", s):
+        return None
+    vals = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+    total = 0
+    prev = 0
+    for ch in reversed(s):
+        v = vals[ch]
+        total += -v if v < prev else v
+        prev = max(prev, v)
+    return total if 1 <= total <= 400 else None
+
+
+@dataclass
+class CleanParagraph:
+    text: str
+    kind: str = "p"  # "p" | "h1" | "h2" | "footnote" | "pagebreak" | "caption"
+    pdf_page: int = 0
+    printed_page: int | None = None
+    footnote_num: str | None = None
+
+
+@dataclass
+class CleanedPage:
+    pdf_page: int
+    printed_page: int | None
+    running_header: str
+    cols: int
+    body_paragraphs: list[CleanParagraph] = field(default_factory=list)
+    footnotes: list[CleanParagraph] = field(default_factory=list)
+
+
+def _extract_folio_from_line(txt: str) -> int | None:
+    t = txt.strip()
+    m = re.match(r"^(\d{1,4})$", t)
+    if m:
+        return int(m.group(1))
+    m2 = re.match(r"^(\d{1,4})\s+[A-ZÁÉÍÓÚÜÑ“\"'.]", t)
+    if m2:
+        return int(m2.group(1))
+    m3 = re.search(r"[A-ZÁÉÍÓÚÜÑ.\"'”…]\s+(\d{1,4})$", t)
+    if m3:
+        return int(m3.group(1))
+    return None
+
+
+def _is_header_or_folio_line(ln: LineBox, pw: float, ph: float) -> tuple[bool, int | None]:
+    t = ln.text.strip()
+    yc = 0.5 * (ln.y0 + ln.y1)
+    if yc < 0.088 * ph:
+        folio = _extract_folio_from_line(t)
+        if re.match(r"^\d{1,4}$", t) or ROMAN_RE.match(t):
+            return True, folio
+        alpha = [c for c in t if c.isalpha()]
+        upper_share = sum(1 for c in alpha if c.isupper()) / max(1, len(alpha))
+        if (
+            (upper_share >= 0.62 and len(t) <= 95)
+            or ("..." in t and len(t) <= 95)
+            or (". . ." in t and len(t) <= 95)
+            or (folio is not None and len(t) <= 85 and upper_share >= 0.45)
+        ):
+            return True, folio
+    if yc > 0.905 * ph:
+        if re.match(r"^[\[\(]?\s*(\d{1,4}|[ivxlcdmIVXLCDM]{1,6})\s*[\]\)]?$", t):
+            f = int(re.sub(r"\D", "", t)) if re.search(r"\d", t) else None
+            return True, f
+        if (ln.x1 - ln.x0) < 0.20 * pw and re.match(r"^\d{1,4}$", t):
+            return True, int(t)
+    return False, None
+
+
+def detect_column_gutter(lines: list[LineBox], pw: float, ph: float) -> float | None:
+    body = [ln for ln in lines if 0.10 * ph < ln.y0 and ln.y1 < 0.90 * ph and len(ln.text.strip()) >= 3]
+    if len(body) < 12:
+        return None
+    narrow = [ln for ln in body if (ln.x1 - ln.x0) < 0.55 * pw]
+    if len(narrow) < 12:
+        return None
+    bins = np.zeros(100, dtype=np.int32)
+    for ln in narrow:
+        b0 = max(0, min(99, int(ln.x0 / pw * 100)))
+        b1 = max(b0 + 1, min(100, int(np.ceil(ln.x1 / pw * 100))))
+        bins[b0:b1] += 1
+    left = float(bins[10:42].mean())
+    right = float(bins[58:90].mean())
+    mid = bins[43:57]
+    mid_min = int(mid.min())
+    if left >= 4.0 and right >= 4.0 and mid_min <= max(1, int(0.12 * min(left, right))):
+        gutter_bin = int(43 + np.argmin(mid))
+        return (gutter_bin + 0.5) / 100.0 * pw
+    return None
+
+
+def _join_lines_into_paragraphs(
+    col_lines: list[LineBox],
+    normalizer: SpanishNormalizer,
+    pdf_page: int,
+    printed_page: int | None,
+) -> list[CleanParagraph]:
+    if not col_lines:
+        return []
+    ordered = sorted(col_lines, key=lambda l: (l.y0, l.x0))
+    heights = [max(4.0, l.y1 - l.y0) for l in ordered]
+    med_h = float(np.median(heights))
+    left_xs = [l.x0 for l in ordered]
+    base_left = float(np.percentile(left_xs, 15))
+    right_xs = [l.x1 for l in ordered]
+    col_right = float(np.percentile(right_xs, 90))
+    col_w = max(40.0, col_right - base_left)
+
+    pitches = [
+        ordered[i + 1].y0 - ordered[i].y0
+        for i in range(len(ordered) - 1)
+        if 0.5 * med_h < (ordered[i + 1].y0 - ordered[i].y0) < 3.0 * med_h
+    ]
+    med_pitch = float(np.median(pitches)) if pitches else med_h * 1.25
+
+    paras: list[CleanParagraph] = []
+    cur_text = ""
+
+    def _flush() -> None:
+        nonlocal cur_text
+        if cur_text.strip():
+            cleaned = normalizer.clean_paragraph(strip_leader_noise(cur_text))
+            if cleaned:
+                paras.append(CleanParagraph(text=cleaned, kind="p", pdf_page=pdf_page, printed_page=printed_page))
+        cur_text = ""
+
+    prev: LineBox | None = None
+    for ln in ordered:
+        txt = normalizer.normalize_line(strip_leader_noise(ln.text))
+        if not txt:
+            continue
+        if prev is None:
+            cur_text = txt
+            prev = ln
+            continue
+
+        dy = ln.y0 - prev.y0
+        indented = (ln.x0 - base_left) > max(6.0, med_h * 0.65)
+        prev_short = (prev.x1 - base_left) < 0.80 * col_w
+        prev_term = bool(re.search(r"[.!?…»\"”:]\s*$", prev.text.strip()))
+        big_gap = dy > med_pitch * 1.55
+
+        new_para = (
+            big_gap
+            or (indented and (prev_short or prev_term))
+            or (prev_short and prev_term and not re.match(r"^[a-záéíóúñ]", txt))
+        )
+
+        if new_para:
+            _flush()
+            cur_text = txt
+        else:
+            if cur_text.endswith("-") and not cur_text.endswith("--") and txt and txt[0].isalpha():
+                m_left = re.search(r"([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+)-$", cur_text)
+                m_right = re.match(r"^([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+)", txt)
+                if m_left and m_right and normalizer.can_dehyphenate(m_left.group(1), m_right.group(1)):
+                    cur_text = cur_text[:-1] + txt
+                else:
+                    cur_text = cur_text + txt
+            else:
+                cur_text = cur_text + " " + txt
+        prev = ln
+    _flush()
+    return paras
+
+
+def _split_column_footnotes(col_lines: list[LineBox], ph: float) -> tuple[list[LineBox], list[LineBox]]:
+    if len(col_lines) < 6:
+        return col_lines, []
+    ordered = sorted(col_lines, key=lambda l: l.y0)
+    heights = [max(4.0, l.y1 - l.y0) for l in ordered]
+    body_h = float(np.median(heights))
+    med_fs = float(np.median([x.font_size for x in ordered]))
+    split_idx = None
+    for i in range(max(2, int(len(ordered) * 0.55)), len(ordered)):
+        ln = ordered[i]
+        prev = ordered[i - 1]
+        if ln.y0 < 0.62 * ph:
+            continue
+        gap = ln.y0 - prev.y1
+        smaller = (ln.y1 - ln.y0) <= body_h * 0.88 or ln.font_size <= (med_fs * 0.89)
+        starts_fn = bool(re.match(r"^[\*\^]?(\d{1,2})\s+[A-ZÁÉÍÓÚÑ“\"'(¿¡]", ln.text.strip()))
+        if starts_fn and (gap > body_h * 0.45 or smaller):
+            tail = ordered[i:]
+            tail_h = float(np.median([max(4.0, x.y1 - x.y0) for x in tail]))
+            if tail_h <= body_h * 0.95:
+                split_idx = i
+                break
+    if split_idx is None:
+        return ordered, []
+    return ordered[:split_idx], ordered[split_idx:]
+
+
+def _stitch_two_paragraphs(last: CleanParagraph, first: CleanParagraph, normalizer: SpanishNormalizer) -> bool:
+    """Merge `first` into `last` when `last` ends mid-word (soft hyphen) or mid-sentence."""
+    if last.kind != "p" or first.kind != "p":
+        return False
+    lt = last.text.rstrip()
+    ft = first.text.lstrip()
+    if not lt or not ft:
+        return False
+    ends_open = not re.search(r"[.!?…\"”»]\s*$", lt)
+    starts_cont = ft[0].islower() or lt.endswith("-")
+    if not (ends_open and starts_cont):
+        return False
+    if lt.endswith("-") and not lt.endswith("--") and ft[0].isalpha():
+        m_l = re.search(r"([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+)-$", lt)
+        m_r = re.match(r"^([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+)", ft)
+        if m_l and m_r and normalizer.can_dehyphenate(m_l.group(1), m_r.group(1)):
+            last.text = lt[:-1] + ft
+        else:
+            last.text = lt + ft
+    else:
+        last.text = lt + " " + ft
+    return True
+
+
+def clean_pages_and_infer_offset(
+    ocr_pages: dict[int, PageTextResult],
+    normalizer: SpanishNormalizer,
+    is_two_col_book: bool = False,
+) -> tuple[list[CleanedPage], int | None]:
+    """Process all OCR pages: strip headers/folios, infer PDF->printed offset, rebuild paragraphs."""
+    raw_cleaned: list[tuple[PageTextResult, str, int | None, list[LineBox]]] = []
+    offset_votes: Counter[int] = Counter()
+
+    for pno in sorted(ocr_pages):
+        res = ocr_pages[pno]
+        if not res.lines or res.width <= 0:
+            raw_cleaned.append((res, "", None, []))
+            continue
+        body_lines: list[LineBox] = []
+        hdr_parts: list[str] = []
+        folio: int | None = None
+        for ln in res.lines:
+            is_hf, f = _is_header_or_folio_line(ln, res.width, res.height)
+            if is_hf:
+                if f is not None and 1 <= f <= 2000 and folio is None:
+                    folio = f
+                hdr_parts.append(ln.text.strip())
+            else:
+                body_lines.append(ln)
+        if folio is not None:
+            diff = pno - folio
+            if -5 <= diff <= 120:
+                offset_votes[diff] += 1
+        raw_cleaned.append((res, " ".join(hdr_parts), folio, body_lines))
+
+    offset: int | None = None
+    if offset_votes:
+        best_diff, best_cnt = offset_votes.most_common(1)[0]
+        if best_cnt >= 5:
+            offset = best_diff
+
+    cleaned_pages: list[CleanedPage] = []
+    for res, hdr, folio, body_lines in raw_cleaned:
+        pno = res.pdf_page
+        printed = folio
+        if offset is not None and (printed is None or abs((pno - printed) - offset) > 1):
+            inferred = pno - offset
+            if inferred >= 1:
+                printed = inferred
+
+        gutter = detect_column_gutter(body_lines, res.width, res.height) if (is_two_col_book or len(body_lines) >= 24) else None
+        all_paras: list[CleanParagraph] = []
+        all_fns: list[CleanParagraph] = []
+
+        if gutter is not None:
+            cols = 2
+            top_full = [
+                ln for ln in body_lines
+                if (ln.x1 - ln.x0) >= 0.42 * res.width and ln.x0 < gutter < ln.x1 and ln.y0 < 0.30 * res.height
+            ]
+            rest = [ln for ln in body_lines if ln not in top_full]
+            if top_full:
+                all_paras.extend(_join_lines_into_paragraphs(top_full, normalizer, pno, printed))
+            left_col = [ln for ln in rest if 0.5 * (ln.x0 + ln.x1) < gutter]
+            right_col = [ln for ln in rest if 0.5 * (ln.x0 + ln.x1) >= gutter]
+            col_bodies: list[list[CleanParagraph]] = []
+            for col in (left_col, right_col):
+                c_body, c_fn = _split_column_footnotes(col, res.height)
+                col_bodies.append(_join_lines_into_paragraphs(c_body, normalizer, pno, printed))
+                for fp in _join_lines_into_paragraphs(c_fn, normalizer, pno, printed):
+                    m = re.match(r"^(\d{1,2})\s+(.*)$", fp.text)
+                    fp.kind = "footnote"
+                    fp.footnote_num = m.group(1) if m else None
+                    fp.text = m.group(2) if m else fp.text
+                    all_fns.append(fp)
+            # Cross-column stitch (e.g. `comenza-` at bottom of col 1 + `mos` at top of col 2)
+            if col_bodies[0] and col_bodies[1]:
+                if _stitch_two_paragraphs(col_bodies[0][-1], col_bodies[1][0], normalizer):
+                    col_bodies[1].pop(0)
+            all_paras.extend(col_bodies[0])
+            all_paras.extend(col_bodies[1])
+        else:
+            cols = 1
+            c_body, c_fn = _split_column_footnotes(body_lines, res.height)
+            all_paras.extend(_join_lines_into_paragraphs(c_body, normalizer, pno, printed))
+            for fp in _join_lines_into_paragraphs(c_fn, normalizer, pno, printed):
+                m = re.match(r"^(\d{1,2})\s+(.*)$", fp.text)
+                fp.kind = "footnote"
+                fp.footnote_num = m.group(1) if m else None
+                fp.text = m.group(2) if m else fp.text
+                all_fns.append(fp)
+
+        cleaned_pages.append(
+            CleanedPage(
+                pdf_page=pno,
+                printed_page=printed,
+                running_header=hdr,
+                cols=cols,
+                body_paragraphs=all_paras,
+                footnotes=all_fns,
+            )
+        )
+    return cleaned_pages, offset
+
+
+def merge_cross_page_paragraphs(pages: list[CleanedPage], normalizer: SpanishNormalizer) -> list[CleanedPage]:
+    """Merge paragraphs split mid-sentence or mid-word across consecutive page boundaries."""
+    for i in range(len(pages) - 1):
+        p_cur = pages[i]
+        p_nxt = pages[i + 1]
+        if not p_cur.body_paragraphs or not p_nxt.body_paragraphs:
+            continue
+        if _stitch_two_paragraphs(p_cur.body_paragraphs[-1], p_nxt.body_paragraphs[0], normalizer):
+            p_nxt.body_paragraphs.pop(0)
+    return pages

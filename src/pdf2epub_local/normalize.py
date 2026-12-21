@@ -1,0 +1,271 @@
+"""Deterministic, non-LLM Spanish post-OCR normalization & repair engine.
+
+Combines:
+1. ftfy mojibake fixing + Unicode NFC normalization + control-char stripping
+2. Non-overlapping, context-guarded regex rules for Spanish OCR artifacts
+   (inverted punctuation, `de! propio`, `Morones.Político`, digits-in-words,
+   malformed small-caps `CarítuLo`, `{NDICE`, `CAPÍTULO IM`, etc.)
+3. Leading-digit OCR swaps validated strictly against the Spanish frequency dictionary
+4. SymSpellPy edit-distance-1 accent repair backed by hermitdave/FrequencyWords
+   `es_50k.txt` (CC BY-SA 4.0) with proper-noun and colonial/archaic Spanish guards.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections import Counter
+from pathlib import Path
+
+import ftfy
+from symspellpy import SymSpell, Verbosity
+
+DATA_DIR = Path(__file__).resolve().parent / "data"
+DEFAULT_FREQ_FILE = DATA_DIR / "es_50k.txt"
+
+# Malformed small-caps OCR variants of "Capítulo" / "CAPÍTULO"
+_BAD_CAP_RE = re.compile(r"\b(C[aá][pr][iíft][rtu][uú][lL][oó]|CAP[IÍ\{f][rRtTuU]?[lL][O0]|CAP[IÍ\{]TUL[O0]|Ca[pr][fíi][Tt]u[Ll][Oo])\b", re.I)
+
+
+def _fix_bad_capitulo(m: re.Match[str]) -> str:
+    raw = m.group(1)
+    if raw in ("CAPÍTULO", "Capítulo", "capítulo"):
+        return raw
+    upper_count = sum(1 for c in raw if c.isupper())
+    return "CAPÍTULO" if upper_count >= 4 else "Capítulo"
+
+
+# Exact word-level or pattern-level conservative OCR repairs for Spanish books.
+# Note: Rules requiring non-word boundaries (like `de!`) use explicit whitespace/punct lookarounds.
+SAFE_REGEX_RULES: list[tuple[str, re.Pattern[str], object]] = [
+    ("brace_indice", re.compile(r"(?:(?<=^)|(?<=\s))[\{\(\[]\s*NDICE\b"), "ÍNDICE"),
+    ("cap_smallcaps_fix", _BAD_CAP_RE, _fix_bad_capitulo),
+    ("de_bang_to_del", re.compile(r"(?:(?<=^)|(?<=[\s\"“«(]))de!(?=\s|$|[.,;:!?])"), "del"),
+    ("al_bang_to_al", re.compile(r"(?:(?<=^)|(?<=[\s\"“«(]))a!(?=\s|$|[.,;:!?])"), "al"),
+    ("el_bang_to_el", re.compile(r"(?:(?<=^)|(?<=[\s\"“«(]))e!(?=\s|$|[.,;:!?])"), "el"),
+    ("roman_il_to_ii", re.compile(r"\b(CAP[IÍ]TULO)\s+(?:Il|1I|1l|lI|11)\b", re.I), r"\1 II"),
+    ("roman_im_to_iii", re.compile(r"\b(CAP[IÍ]TULO)\s+(?:IM|IIl|Ill|111|IIIl|TII)\b", re.I), r"\1 III"),
+    ("roman_l_to_i", re.compile(r"\b(CAP[IÍ]TULO)\s+[l1]\b", re.I), r"\1 I"),
+    ("l_as_i_bang", re.compile(r"(?:(?<=^)|(?<=[\s\"“«(]))j([A-ZÁÉÍÓÚÑ][a-záéíóúñ]{2,})"), r"¡\1"),
+    ("semi_as_i_bang", re.compile(r"(?:(?<=^)|(?<=[\s\"“«(]));([A-ZÁÉÍÓÚÑ][a-záéíóúñ]{2,})"), r"¡\1"),
+    ("digit6_to_o_acute", re.compile(r"(?<=[bcdfghjklmnñpqrstvwxyzBCDFGHJKLMNÑPQRSTVWXYZ])6(?=[bcdfghjklmnñpqrstvwxyzBCDFGHJKLMNÑPQRSTVWXYZaeiouáéíóú])"), "ó"),
+    ("digit0_to_o_in_word", re.compile(r"(?<=[a-záéíóúñA-ZÁÉÍÓÚÑ]{2})0(?=[a-záéíóúñA-ZÁÉÍÓÚÑ])"), "o"),
+    ("pound_g_error", re.compile(r"£([a-záéíóúñ]{3,})"), r"g\1"),
+    ("curly_apostrophe_noise", re.compile(r"(?<=[a-záéíóúñ])['’`´](?=\s|[,.;:!?]|$)"), ""),
+    ("stray_pipe_edge", re.compile(r"(?:^|\s)\|(?=\s|$)"), " "),
+    ("double_quote_dup", re.compile(r'""+'), '"'),
+    ("double_period_typo", re.compile(r"(?<!\.)\.\.(?!\.)"), "."),
+    ("space_before_punct", re.compile(r"\s+([,.;:!?])"), r"\1"),
+    # Fix missing space after sentence-ending period before capitalized word (e.g. `Morones.Político`),
+    # avoiding short abbreviations (`S.A.`, `D.F.`) and lowercase domain extensions (`.org`).
+    ("missing_space_after_period", re.compile(r"(?<=[a-záéíóúüñ]{3})\.(?=[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]{2,})"), ". "),
+]
+
+# Detect dotted-leader OCR noise strings such as `0oococccoocoooooooa` or `oooooconoonnncoco`
+LEADER_NOISE_RE = re.compile(r"(?i)\b[o0cn]{7,}[a-z0-9]{0,4}\b")
+
+# Archaic/colonial Spanish forms common in early-modern chronicles.
+# Never "correct" these with a modern frequency dictionary!
+HISTORICAL_WHITELIST = {
+    "desta", "deste", "destos", "destas", "dello", "dellos", "dellas", "della",
+    "mesmo", "mesma", "mesmos", "mesmas", "agora", "ansí", "ansimesmo", "assí",
+    "asimesmo", "cuasi", "vuestra", "merced", "semanera", "hiziere", "hizimos",
+    "truxo", "truximos", "trujeron", "vido", "vide", "ovieron", "hubimos",
+    "avino", "avinieron", "jagueyes", "jagüeyes", "papas", "teules", "uichilobos",
+    "tenuztitlán", "tenustitlan", "tenochtitlan", "tatelulco", "tlaltelulco",
+    "potonchan", "potonchán", "champotón", "cotoche", "ulúa", "zempoala", "cempoala",
+    "tlaxcala", "tlaxcaltecas", "guatemuz", "guatemoc", "cuauhtémoc", "montezuma",
+    "moctezuma", "malinche", "malintzin", "aguilar", "grijalva", "alvarado", "sandoval",
+    "narváez", "velázquez", "pedrarias", "olíd", "olid", "tapia", "dávila", "garay",
+    "callista", "callismo", "callistas", "obregonista", "obregonistas", "carrancista",
+    "carrancistas", "villista", "villistas", "zapatista", "zapatistas", "huertista",
+    "maderista", "maderistas", "reyista", "reyistas", "orozquista", "orozquistas",
+    "porfirista", "porfiriato", "cardenismo", "cardenista", "constitucionalista",
+    "constitucionalistas", "agrarismo", "agrarista", "magonismo", "magonista",
+    "nahuatl", "náhuatl", "huitzilopochtli", "quetzalcóatl", "mexica", "mexicas",
+    "oidor", "oidores", "potosí", "chihuahua", "coahuila", "sonora", "veracruz",
+    "zacatecas", "guanajuato", "morelos", "guerrero", "oaxaca", "tabasco", "yucatán",
+    "campeche", "jalisco", "michoacán", "tamaulipas", "durango", "sinaloa", "chapultepec",
+}
+
+
+def strip_accents(s: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFD", s) if not unicodedata.combining(c))
+
+
+def clean_catalog_title(title: str) -> str:
+    """Normalize library-catalog spacing such as `'Title : subtitle'` -> `'Title: subtitle'`."""
+    s = unicodedata.normalize("NFC", title or "").strip()
+    s = re.sub(r"\s+([:;])", r"\1", s)
+    s = re.sub(r"\s{2,}", " ", s)
+    return s
+
+
+def strip_leader_noise(text: str) -> str:
+    """Remove OCR'd dotted-leader runs such as `0oococccoocoooooooa` from headings/TOC lines."""
+    return re.sub(r"\s{2,}", " ", LEADER_NOISE_RE.sub(" ", text)).strip()
+
+
+class SpanishNormalizer:
+    """Fast, auditable, non-LLM Spanish post-OCR normalizer."""
+
+    def __init__(self, freq_file: Path | None = DEFAULT_FREQ_FILE, enable_symspell: bool = True):
+        self.words: dict[str, int] = {}
+        self.sym: SymSpell | None = None
+        if freq_file and Path(freq_file).exists():
+            sym = SymSpell(max_dictionary_edit_distance=1, prefix_length=7)
+            for line in Path(freq_file).read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    w = parts[0].lower()
+                    freq = int(parts[1])
+                    self.words[w] = freq
+                    if enable_symspell and len(w) >= 2:
+                        sym.create_dictionary_entry(w, freq)
+            if enable_symspell:
+                self.sym = sym
+        self.stats: Counter[str] = Counter()
+
+    def is_known_word(self, token: str) -> bool:
+        tl = token.lower()
+        return tl in self.words or tl in HISTORICAL_WHITELIST
+
+    def dict_hit_rate(self, text: str) -> float:
+        toks = re.findall(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,}", text)
+        if not toks:
+            return 0.0
+        hits = sum(1 for t in toks if self.is_known_word(t))
+        return hits / len(toks)
+
+    def normalize_line(self, text: str) -> str:
+        if not text:
+            return ""
+        s = ftfy.fix_text(text)
+        s = unicodedata.normalize("NFC", s)
+        s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufeff\ufffd]", "", s)
+        s = s.replace("\u00ad", "")
+        s = s.replace("\u00a0", " ")
+        for name, pat, repl in SAFE_REGEX_RULES:
+            if callable(repl):
+                changed = 0
+
+                def _wrap(m: re.Match[str], _fn=repl) -> str:
+                    nonlocal changed
+                    out = _fn(m)
+                    if out != m.group(0):
+                        changed += 1
+                    return out
+
+                s = pat.sub(_wrap, s)
+                if changed:
+                    self.stats[f"rule:{name}"] += changed
+            else:
+                s_new, count = pat.subn(repl, s)
+                if count:
+                    self.stats[f"rule:{name}"] += count
+                    s = s_new
+        s = re.sub(r"[ \t]{2,}", " ", s).strip()
+        return s
+
+    def repair_leading_digit_tokens(self, text: str) -> str:
+        """Repair OCR tokens like `0idores`, `1estigo`, `1an` strictly when dictionary-verified."""
+        if not self.words:
+            return text
+
+        def _fix_ld(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            lead, rest = tok[0], tok[1:]
+            if len(rest) < 2 or not rest.islower():
+                return tok
+            cands = ("o", "O") if lead == "0" else ("t", "l", "i") if lead == "1" else ()
+            for ch in cands:
+                cand = ch + rest
+                cl = cand.lower()
+                if (cl in self.words and self.words[cl] >= 200) or cl in HISTORICAL_WHITELIST:
+                    self.stats["swap:leading_digit"] += 1
+                    return cand
+            return tok
+
+        return re.sub(r"\b[01][a-záéíóúüñ]{2,}\b", _fix_ld, text)
+
+    def repair_obvious_tokens(self, text: str) -> str:
+        """Conservative SymSpell + classic glyph-swap correction (edit-dist 1 only)."""
+        text = self.repair_leading_digit_tokens(text)
+        if not self.sym:
+            return text
+
+        def _fix_tok(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            if len(tok) < 5 or tok[0].isupper() or tok.isupper():
+                return tok
+            tl = tok.lower()
+            if self.is_known_word(tl):
+                return tok
+            for bad, good in [("rn", "m"), ("I", "l"), ("1", "l"), ("cl", "d"), ("vv", "w"), ("ii", "u")]:
+                if bad in tok:
+                    cand = tok.replace(bad, good, 1)
+                    if cand.lower() in self.words and self.words[cand.lower()] >= 500:
+                        self.stats["swap:glyph"] += 1
+                        return cand
+            sugs = self.sym.lookup(tl, Verbosity.TOP, max_edit_distance=1)
+            if sugs:
+                best = sugs[0]
+                if best.distance == 1 and best.count >= 25000 and best.term[0] == tl[0]:
+                    if not (tl.endswith(("aba", "ían", "aron", "eron", "ste", "mos", "ría")) and best.term[:-1] != tl[:-1]):
+                        if strip_accents(best.term) == strip_accents(tl):
+                            self.stats["symspell:accent"] += 1
+                            return best.term
+            return tok
+
+        return re.sub(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,}", _fix_tok, text)
+
+    def clean_paragraph(self, text: str) -> str:
+        s = self.normalize_line(text)
+        s = self.repair_obvious_tokens(s)
+        return s
+
+    def can_dehyphenate(self, left: str, right: str) -> bool:
+        """Decide whether `left-` + `right` should merge without a hyphen."""
+        if not left or not right:
+            return False
+        if not left[-1].isalpha() or not right[0].isalpha():
+            return False
+        merged = (left + right).lower()
+        if self.is_known_word(merged):
+            return True
+        if not self.is_known_word(left) or not self.is_known_word(right):
+            return True
+        if right[0].islower() and (len(left) <= 3 or len(right) <= 4):
+            return True
+        return True
+
+
+def is_plausible_caption(text: str, normalizer: SpanishNormalizer, min_dict_hit: float = 0.55) -> bool:
+    """Reject map-contour OCR gibberish while keeping real Spanish plate captions."""
+    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
+    if len(cleaned) < 12:
+        return False
+    toks = re.findall(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,}", cleaned)
+    if len(toks) < 3:
+        return False
+    # High single-letter/punctuation ratio indicates contours/hatching lines
+    raw_parts = cleaned.split()
+    single_char_frac = sum(1 for t in raw_parts if len(t) == 1 and t.lower() not in ("a", "y", "o", "e", "u")) / max(1, len(raw_parts))
+    if single_char_frac > 0.25:
+        return False
+    weird = len(re.findall(r"[\[\]\{\}\|\\=~<>^_]", cleaned))
+    if weird >= 2:
+        return False
+    return normalizer.dict_hit_rate(cleaned) >= min_dict_hit
+
+
+def resolve_accented_name(name: str, reference_names: list[str]) -> str:
+    """Prefer accented spelling (e.g. `'Miguel Ángel Berumen'`) when matched unaccented."""
+    key = strip_accents(name).lower().strip()
+    for ref in reference_names:
+        bare = re.sub(r"^[^:]{1,25}:\s*", "", ref).strip()
+        if strip_accents(bare).lower() == key and bare != name:
+            # Prefer the form containing more diacritics
+            if sum(1 for c in bare if ord(c) > 127) > sum(1 for c in name if ord(c) > 127):
+                return bare
+    return name

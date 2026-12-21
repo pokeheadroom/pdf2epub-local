@@ -1,0 +1,478 @@
+"""Multi-method text extraction & OCR quality router (beyond naive OCR).
+
+Routing priority per page:
+1. Born-digital visible vector text (PDFium word/line bounding boxes)
+2. Background-normalized grayscale Tesseract 5 (`spa`, TSV bbox output)
+   — parallelized via ProcessPoolExecutor with OMP_THREAD_LIMIT=1
+3. Optional local ONNX neural OCR hook (`RapidOCR` when installed in the environment)
+4. Embedded OCR quality auditor selecting the higher-scoring Spanish dictionary result
+5. Specialized margin-crop OCR helpers for TOC pages (right-margin digits, left-margin Roman)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytesseract
+
+from .normalize import SpanishNormalizer
+from .pdf_backend import extract_page_lines_from_doc, open_pdf
+from .vision import (
+    detect_orientation_osd,
+    dewarp_polynomial_baselines,
+    estimate_and_deskew,
+    normalize_background_gray,
+    render_page_rgb,
+    rotate_image,
+)
+
+# Optional zero-LLM local ONNX fallback (RapidOCR) — loaded lazily if installed.
+_RAPIDOCR_ENGINE: Any = None
+_RAPIDOCR_CHECKED = False
+
+
+def get_optional_rapidocr() -> Any | None:
+    global _RAPIDOCR_ENGINE, _RAPIDOCR_CHECKED
+    if _RAPIDOCR_CHECKED:
+        return _RAPIDOCR_ENGINE
+    _RAPIDOCR_CHECKED = True
+    try:
+        from rapidocr import RapidOCR  # type: ignore
+
+        _RAPIDOCR_ENGINE = RapidOCR()
+    except Exception:
+        _RAPIDOCR_ENGINE = None
+    return _RAPIDOCR_ENGINE
+
+
+@dataclass
+class LineBox:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    text: str
+    conf: float = 100.0
+    block_id: int = 0
+    par_id: int = 0
+    is_italic: bool = False
+    is_bold: bool = False
+    font_size: float = 10.0
+
+
+@dataclass
+class PageTextResult:
+    pdf_page: int
+    width: float
+    height: float
+    source: str  # "born_digital" | "tesseract_bgnorm" | "ia_embedded" | "skipped" | "rapidocr_onnx"
+    score_selected: float
+    score_embedded: float
+    score_tesseract: float | None
+    deskew_angle: float
+    rotated_cw: int
+    lines: list[LineBox] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    def plain_text(self) -> str:
+        return "\n".join(ln.text for ln in self.lines)
+
+
+def _score_quality(text: str, normalizer: SpanishNormalizer) -> float:
+    toks = re.findall(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,}", text)
+    if not toks:
+        return 0.0
+    dict_hit = normalizer.dict_hit_rate(text)
+    repl = text.count("\ufffd")
+    diw = len(
+        re.findall(
+            r"[A-Za-záéíóúñÁÉÍÓÚÑ][0-9][A-Za-záéíóúñÁÉÍÓÚÑ]|[A-Za-záéíóúñÁÉÍÓÚÑ]{2,}[0-9]+",
+            text,
+        )
+    )
+    weird_punct = len(re.findall(r"[\{\}\|~`^]", text))
+    accented = len(re.findall(r"[áéíóúüñÁÉÍÓÚÜÑ¡¿]", text))
+    accent_ratio = min(0.06, accented / max(1, len(toks)) * 0.4)
+
+    penalty = (repl * 0.03) + (diw / max(1, len(toks)) * 1.8) + (weird_punct / max(1, len(toks)) * 0.6)
+    return round(max(0.0, dict_hit + accent_ratio - penalty), 4)
+
+
+def extract_embedded_lines(doc: Any, page_index: int) -> tuple[float, float, list[LineBox]]:
+    pw, ph, raw_lines = extract_page_lines_from_doc(doc, page_index)
+    lines = [
+        LineBox(
+            x0=rl.x0,
+            y0=rl.y0,
+            x1=rl.x1,
+            y1=rl.y1,
+            text=rl.text,
+            conf=100.0,
+            block_id=rl.block_id,
+            par_id=rl.par_id,
+            font_size=rl.font_size,
+        )
+        for rl in raw_lines
+    ]
+    return pw, ph, lines
+
+
+def _tesseract_tsv_to_lines(gray_img: Any, scale_to_pt_x: float, scale_to_pt_y: float, lang: str = "spa", psm: int = 3) -> list[LineBox]:
+    config = f"--psm {psm} --oem 1 -c preserve_interword_spaces=0"
+    tsv = pytesseract.image_to_data(gray_img, lang=lang, config=config, output_type=pytesseract.Output.DICT)
+    grouped: dict[tuple[int, int, int], list[int]] = {}
+    n = len(tsv["text"])
+    for i in range(n):
+        if int(tsv["level"][i]) != 5:
+            continue
+        word = (tsv["text"][i] or "").strip()
+        if not word:
+            continue
+        conf = float(tsv["conf"][i])
+        if conf < 0:
+            continue
+        key = (int(tsv["block_num"][i]), int(tsv["par_num"][i]), int(tsv["line_num"][i]))
+        grouped.setdefault(key, []).append(i)
+
+    lines: list[LineBox] = []
+    for (blk, par, _ln), idxs in grouped.items():
+        words = [tsv["text"][i].strip() for i in idxs]
+        confs = [float(tsv["conf"][i]) for i in idxs]
+        avg_conf = sum(confs) / max(1, len(confs))
+        if avg_conf < 18.0 and len("".join(words)) <= 4:
+            continue
+        x0 = min(int(tsv["left"][i]) for i in idxs) * scale_to_pt_x
+        y0 = min(int(tsv["top"][i]) for i in idxs) * scale_to_pt_y
+        x1 = max(int(tsv["left"][i]) + int(tsv["width"][i]) for i in idxs) * scale_to_pt_x
+        y1 = max(int(tsv["top"][i]) + int(tsv["height"][i]) for i in idxs) * scale_to_pt_y
+        lines.append(
+            LineBox(
+                x0=round(x0, 1),
+                y0=round(y0, 1),
+                x1=round(x1, 1),
+                y1=round(y1, 1),
+                text=" ".join(words),
+                conf=round(avg_conf, 1),
+                block_id=blk,
+                par_id=par,
+                font_size=round(max(4.0, (y1 - y0) * 0.78), 1),
+            )
+        )
+    return lines
+
+
+def ocr_toc_margin_hints(
+    pdf_path: Path,
+    page_index: int,
+    dpi: int = 300,
+    lang: str = "spa",
+) -> dict[str, list[tuple[float, str]]]:
+    """Run targeted bleed-suppressed margin OCR on a TOC page.
+
+    Returns `{"right_digits": [(y_frac, digits), ...], "left_roman": [(y_frac, roman), ...]}`
+    to recover faint single-digit folios and Roman prefixes masked by verso bleed-through.
+    """
+    doc = open_pdf(pdf_path)
+    try:
+        rgb = render_page_rgb(doc, page_index, dpi=dpi)
+    finally:
+        doc.close()
+    gray_soft = normalize_background_gray(rgb, sigma=31.0, suppress_bleed=True, bleed_strength="soft")
+    gray_strong = normalize_background_gray(rgb, sigma=31.0, suppress_bleed=True, bleed_strength="strong")
+    h, w = gray_soft.shape[:2]
+
+    right_x0 = int(w * 0.76)
+    right_crop = gray_soft[:, right_x0:]
+    left_x1 = int(w * 0.11)
+    left_crop = gray_strong[:, :left_x1]
+
+    right_digits: list[tuple[float, str]] = []
+    try:
+        r_tsv = pytesseract.image_to_data(
+            right_crop,
+            lang=lang,
+            config="--psm 6 --oem 1 -c tessedit_char_whitelist=0123456789",
+            output_type=pytesseract.Output.DICT,
+        )
+        for i in range(len(r_tsv["text"])):
+            txt = (r_tsv["text"][i] or "").strip()
+            conf = float(r_tsv["conf"][i])
+            if txt.isdigit() and 1 <= int(txt) <= 999 and conf >= 35.0:
+                yc = (int(r_tsv["top"][i]) + 0.5 * int(r_tsv["height"][i])) / max(1, h)
+                right_digits.append((round(yc, 4), txt))
+    except Exception:
+        pass
+
+    left_roman: list[tuple[float, str]] = []
+    try:
+        l_tsv = pytesseract.image_to_data(
+            left_crop,
+            lang=lang,
+            config="--psm 6 --oem 1 -c tessedit_char_whitelist=IVXL.",
+            output_type=pytesseract.Output.DICT,
+        )
+        for i in range(len(l_tsv["text"])):
+            txt = (l_tsv["text"][i] or "").strip()
+            conf = float(l_tsv["conf"][i])
+            norm_r = txt.upper().replace("IL", "II").replace("L", "I").rstrip(".")
+            if norm_r in {"I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"} and conf >= 35.0:
+                yc = (int(l_tsv["top"][i]) + 0.5 * int(l_tsv["height"][i])) / max(1, h)
+                left_roman.append((round(yc, 4), f"{norm_r}."))
+    except Exception:
+        pass
+
+    return {"right_digits": right_digits, "left_roman": left_roman}
+
+
+def _worker_ocr_page(args: tuple[str, int, int, str, int, bool, bool, bool, str, str | None]) -> dict[str, Any]:
+    """Worker process function: renders via PDFium, normalizes bg, optionally dewarps, deskews, runs Tesseract TSV."""
+    os.environ["OMP_THREAD_LIMIT"] = "1"
+    pdf_path, page_idx, dpi, lang, psm, do_deskew, check_osd, do_dewarp, bleed_strength, tessdata_str = args
+    doc = open_pdf(pdf_path)
+    try:
+        pw, ph, emb_lines = extract_embedded_lines(doc, page_idx)
+        rgb = render_page_rgb(doc, page_idx, dpi=dpi)
+    finally:
+        doc.close()
+
+    gray = normalize_background_gray(rgb, sigma=31.0, target_white=245.0, suppress_bleed=True, bleed_strength=bleed_strength)
+    rot_cw = 0
+    if check_osd:
+        td_path = Path(tessdata_str) if tessdata_str else None
+        rot_cw = detect_orientation_osd(gray, tessdata_dir=td_path)
+        if rot_cw in (90, 180, 270):
+            gray = rotate_image(gray, rot_cw)
+            if rot_cw in (90, 270):
+                pw, ph = ph, pw
+
+    if do_dewarp:
+        gray, _amp = dewarp_polynomial_baselines(gray)
+
+    deskew_angle = 0.0
+    if do_deskew:
+        gray, deskew_angle = estimate_and_deskew(gray, max_angle=3.0, step=0.25)
+
+    gh, gw = gray.shape[:2]
+    lines = _tesseract_tsv_to_lines(gray, pw / max(1, gw), ph / max(1, gh), lang=lang, psm=psm)
+
+    # Optional cross-engine local ONNX fallback if RapidOCR is installed & confidence is very low
+    avg_conf = sum(ln.conf for ln in lines) / max(1, len(lines)) if lines else 0.0
+    used_rapid = False
+    if lines and avg_conf < 68.0:
+        engine = get_optional_rapidocr()
+        if engine is not None:
+            try:
+                res_ro = engine(gray)
+                txts = getattr(res_ro, "txts", None)
+                boxes = getattr(res_ro, "boxes", None)
+                scores = getattr(res_ro, "scores", None)
+                if txts and boxes is not None and scores is not None:
+                    sx, sy = pw / max(1, gw), ph / max(1, gh)
+                    alt_lines = []
+                    for txt, box, sc in zip(txts, boxes, scores):
+                        xs = [float(p[0]) for p in box]
+                        ys = [float(p[1]) for p in box]
+                        alt_lines.append(
+                            LineBox(
+                                x0=round(min(xs) * sx, 1),
+                                y0=round(min(ys) * sy, 1),
+                                x1=round(max(xs) * sx, 1),
+                                y1=round(max(ys) * sy, 1),
+                                text=str(txt).strip(),
+                                conf=round(float(sc) * 100.0, 1),
+                            )
+                        )
+                    if sum(l.conf for l in alt_lines) / max(1, len(alt_lines)) > avg_conf + 6.0:
+                        lines = alt_lines
+                        used_rapid = True
+            except Exception:
+                pass
+
+    return {
+        "pdf_page": page_idx + 1,
+        "width": round(pw, 1),
+        "height": round(ph, 1),
+        "deskew_angle": deskew_angle,
+        "rotated_cw": rot_cw,
+        "used_rapidocr": used_rapid,
+        "tess_lines": [asdict(ln) for ln in lines],
+        "emb_lines": [asdict(ln) for ln in emb_lines],
+    }
+
+
+def load_or_run_ocr(
+    pdf_path: Path,
+    page_indices: list[int],
+    cache_path: Path,
+    normalizer: SpanishNormalizer,
+    mode: str = "always",  # "always" | "auto" | "embedded"
+    dpi: int = 280,
+    lang: str = "spa",
+    workers: int | None = None,
+    check_osd_pages: set[int] | None = None,
+    do_deskew: bool = True,
+    do_dewarp: bool = False,
+    bleed_strength: str = "soft",
+    psm_overrides: dict[int, int] | None = None,
+    tessdata_dir: Path | None = None,
+) -> dict[int, PageTextResult]:
+    """Run (or resume from JSONL cache) geometry-preserving OCR across requested pages."""
+    check_osd_pages = check_osd_pages or set()
+    psm_overrides = psm_overrides or {}
+    if workers is None:
+        workers = max(1, min(8, (os.cpu_count() or 4) - 2))
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cached: dict[int, dict[str, Any]] = {}
+    if cache_path.exists():
+        for raw_line in cache_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                rec = json.loads(raw_line)
+                cached[int(rec["pdf_page"])] = rec
+            except Exception:
+                continue
+
+    results: dict[int, PageTextResult] = {}
+    todo_args: list[tuple[str, int, int, str, int, bool, bool, bool, str, str | None]] = []
+    td_str = str(tessdata_dir) if tessdata_dir else None
+
+    doc = open_pdf(pdf_path)
+    try:
+        for idx in page_indices:
+            pno = idx + 1
+            if pno in cached:
+                rec = cached[pno]
+                results[pno] = PageTextResult(
+                    pdf_page=pno,
+                    width=rec["width"],
+                    height=rec["height"],
+                    source=rec["source"],
+                    score_selected=rec["score_selected"],
+                    score_embedded=rec["score_embedded"],
+                    score_tesseract=rec.get("score_tesseract"),
+                    deskew_angle=rec.get("deskew_angle", 0.0),
+                    rotated_cw=rec.get("rotated_cw", 0),
+                    lines=[LineBox(**x) for x in rec["lines"]],
+                    notes=rec.get("notes", []),
+                )
+                continue
+
+            pw, ph, emb_lines = extract_embedded_lines(doc, idx)
+            emb_text = "\n".join(ln.text for ln in emb_lines)
+            emb_score = _score_quality(emb_text, normalizer)
+            if mode == "embedded":
+                res = PageTextResult(
+                    pdf_page=pno,
+                    width=round(pw, 1),
+                    height=round(ph, 1),
+                    source="ia_embedded",
+                    score_selected=emb_score,
+                    score_embedded=emb_score,
+                    score_tesseract=None,
+                    deskew_angle=0.0,
+                    rotated_cw=0,
+                    lines=emb_lines,
+                )
+                results[pno] = res
+                with cache_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(asdict(res), ensure_ascii=False) + "\n")
+                continue
+
+            if mode == "auto" and emb_score >= 0.905 and len(emb_text) >= 350 and "\ufffd" not in emb_text:
+                res = PageTextResult(
+                    pdf_page=pno,
+                    width=round(pw, 1),
+                    height=round(ph, 1),
+                    source="ia_embedded_highconf",
+                    score_selected=emb_score,
+                    score_embedded=emb_score,
+                    score_tesseract=None,
+                    deskew_angle=0.0,
+                    rotated_cw=0,
+                    lines=emb_lines,
+                    notes=["Skipped re-OCR: embedded score >= 0.905"],
+                )
+                results[pno] = res
+                with cache_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(asdict(res), ensure_ascii=False) + "\n")
+                continue
+
+            psm = psm_overrides.get(pno, 3)
+            todo_args.append(
+                (str(pdf_path), idx, dpi, lang, psm, do_deskew, pno in check_osd_pages, do_dewarp, bleed_strength, td_str)
+            )
+    finally:
+        doc.close()
+
+    if todo_args:
+        n_workers = max(1, min(workers, len(todo_args)))
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            futs = {pool.submit(_worker_ocr_page, a): a[1] + 1 for a in todo_args}
+            done = 0
+            total = len(futs)
+            with cache_path.open("a", encoding="utf-8") as fh:
+                for fut in as_completed(futs):
+                    pno = futs[fut]
+                    done += 1
+                    try:
+                        raw = fut.result()
+                        tess_lines = [LineBox(**x) for x in raw["tess_lines"]]
+                        emb_lines = [LineBox(**x) for x in raw["emb_lines"]]
+                        tess_text = "\n".join(l.text for l in tess_lines)
+                        emb_text = "\n".join(l.text for l in emb_lines)
+                        t_score = _score_quality(tess_text, normalizer)
+                        e_score = _score_quality(emb_text, normalizer)
+                        notes: list[str] = []
+                        if raw.get("used_rapidocr"):
+                            chosen, src, sel_score = tess_lines, "rapidocr_onnx", t_score
+                            notes.append("RapidOCR ONNX beat low-confidence Tesseract output")
+                        elif t_score >= e_score - 0.015 or (len(tess_text) >= 0.85 * len(emb_text) and t_score >= 0.72):
+                            chosen, src, sel_score = tess_lines, "tesseract_bgnorm", t_score
+                        else:
+                            chosen, src, sel_score = emb_lines, "ia_embedded_fallback", e_score
+                            notes.append(f"Embedded won ({e_score:.3f} vs {t_score:.3f})")
+                        if raw["rotated_cw"]:
+                            notes.append(f"OSD rotated {raw['rotated_cw']}° CW")
+                        res = PageTextResult(
+                            pdf_page=pno,
+                            width=raw["width"],
+                            height=raw["height"],
+                            source=src,
+                            score_selected=sel_score,
+                            score_embedded=e_score,
+                            score_tesseract=t_score,
+                            deskew_angle=raw["deskew_angle"],
+                            rotated_cw=raw["rotated_cw"],
+                            lines=chosen,
+                            notes=notes,
+                        )
+                    except Exception as exc:
+                        res = PageTextResult(
+                            pdf_page=pno,
+                            width=0.0,
+                            height=0.0,
+                            source="error",
+                            score_selected=0.0,
+                            score_embedded=0.0,
+                            score_tesseract=None,
+                            deskew_angle=0.0,
+                            rotated_cw=0,
+                            notes=[f"OCR error: {exc}"],
+                        )
+                    results[pno] = res
+                    fh.write(json.dumps(asdict(res), ensure_ascii=False) + "\n")
+                    if done % 50 == 0 or done == total:
+                        fh.flush()
+                        print(
+                            f"  [OCR] {done}/{total} pages processed (last=p{pno}, src={res.source}, score={res.score_selected:.3f})",
+                            flush=True,
+                        )
+
+    return results

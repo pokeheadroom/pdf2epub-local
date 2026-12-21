@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdf2epub-local"
+version = "0.2.0"
+description = "Zero-LLM local PDF/scan-to-EPUB3 converter combining permissive PDFium/pdfminer forensics, OpenCV preprocessing, Tesseract 5 OCR, geometric layout reconstruction, Spanish dictionary repair, TextRank description fallback, and EPUBCheck validation."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE.md"]
+requires-python = ">=3.11"
+authors = [{ name = "pokeheadroom" }]
+keywords = ["pdf", "epub", "epub3", "ocr", "tesseract", "scanned-books", "layout-analysis", "spanish", "offline"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Text Processing :: Markup :: XML",
+]
+dependencies = [
+    "pypdfium2>=4.30",
+    "pdfminer.six>=20231228",
+    "pillow>=10.0",
+    "opencv-python-headless>=4.9",
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "scikit-image>=0.22",
+    "lxml>=5.0",
+    "beautifulsoup4>=4.12",
+    "ftfy>=6.2",
+    "rapidfuzz>=3.6",
+    "symspellpy>=6.7",
+    "pytesseract>=0.3.10",
+    "zxing-cpp>=2.2",
+    "networkx>=3.2",
+    "regex>=2024.0",
+    "click>=8.1",
+    "pyyaml>=6.0",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+neural-ocr = ["rapidocr>=3.0", "onnxruntime>=1.18"]
+build = ["build>=1.2", "pyinstaller>=6.10"]
+
+[project.urls]
+Homepage = "https://github.com/pokeheadroom/pdf2epub-local"
+Issues = "https://github.com/pokeheadroom/pdf2epub-local/issues"
+
+[project.scripts]
+pdf2epub-local = "pdf2epub_local.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pdf2epub_local = ["data/es_50k.txt"]

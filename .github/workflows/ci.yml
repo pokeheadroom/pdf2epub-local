@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Tesseract (optional integration)
+        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-spa
+      - name: Install package and build tools
+        run: |
+          python -m pip install --upgrade pip build
+          python -m pip install -e .
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Build wheel and sdist
+        run: python -m build
+      - name: Verify no AGPL PyMuPDF import or leaked Windows user paths
+        run: |
+          python -c "
+          import pathlib, re, sys
+          bad = []
+          for p in pathlib.Path('src').rglob('*.py'):
+              txt = p.read_text(encoding='utf-8')
+              if re.search(r'\b(import|from)\s+(fitz|pymupdf)\b', txt):
+                  bad.append(f'{p}: pymupdf import')
+              if re.search(r'[cCdD]:[/\\\\]{1,2}Users[/\\\\]{1,2}', txt):
+                  bad.append(f'{p}: hardcoded Windows user path')
+              if 'shell=True' in txt:
+                  bad.append(f'{p}: shell=True')
+          if bad:
+              print('\n'.join(bad))
+              sys.exit(1)
+          print('Static hygiene check passed.')
+          "

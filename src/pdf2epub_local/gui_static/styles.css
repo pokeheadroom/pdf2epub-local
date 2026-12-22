@@ -42,10 +42,7 @@ body {
 
 .brand { display: flex; align-items: center; gap: 10px; }
 .logo-mark {
-  width: 34px; height: 34px; border-radius: 8px;
-  background: linear-gradient(135deg, #0ea5e9, #10b981);
-  color: #062118; font-weight: 800; font-size: 14px;
-  display: grid; place-items: center;
+  width: 34px; height: 34px; border-radius: 8px; display: block; flex-shrink: 0;
 }
 .brand-name { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
 .brand-sub { color: var(--muted); font-size: 11px; }

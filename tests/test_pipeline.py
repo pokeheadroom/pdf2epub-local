@@ -1108,5 +1108,210 @@ class TestV05KnownIssuesFixes(unittest.TestCase):
             self.assertGreater(pf["typography_sample"]["bold_lines"], 0)
 
 
+    def test_v061_curly_apostrophe_and_compound_hyphen_polish(self) -> None:
+        """Upper-zone curly apostrophes stay on their word/line and compound hyphens are preserved."""
+        from pdf2epub_local.layout import _join_lines_into_paragraphs
+        from pdf2epub_local.normalize import SpanishNormalizer
+        from pdf2epub_local.ocr import LineBox
+        from pdf2epub_local.pdf_backend import RawWordBox, group_words_into_lines
+
+        words = [
+            RawWordBox(x0=50.0, y0=485.3, x1=250.0, y1=498.6, text="Royal Historical Society"),
+            RawWordBox(x0=250.5, y0=485.8, x1=252.8, y1=489.6, text="’"),
+            RawWordBox(x0=253.2, y0=489.0, x1=258.5, y1=498.6, text="s"),
+            RawWordBox(x0=263.0, y0=485.3, x1=420.0, y1=498.6, text="Gladstone Prize."),
+        ]
+        grouped = group_words_into_lines(words)
+        self.assertEqual(len(grouped), 1)
+        self.assertIn("Society", grouped[0].text)
+        self.assertIn("’", grouped[0].text)
+
+        norm = SpanishNormalizer(enable_symspell=True)
+        self.assertFalse(norm.can_dehyphenate("zaristas", "estalinistas"))
+        self.assertFalse(norm.can_dehyphenate("político", "militar"))
+        self.assertTrue(norm.can_dehyphenate("comenza", "mos"))
+        self.assertTrue(norm.can_dehyphenate("inter", "nacional"))
+
+        lines = [
+            LineBox(
+                x0=50.0, y0=100.0, x1=540.0, y1=114.0,
+                text="de estrategias zaristas-",
+                style_runs=[["de estrategias zaristas-", False, False]],
+            ),
+            LineBox(
+                x0=50.0, y0=118.0, x1=520.0, y1=132.0,
+                text="estalinistas en la política",
+                style_runs=[["estalinistas ", False, False], ["en la política", False, True]],
+            ),
+        ]
+        paras = _join_lines_into_paragraphs(lines, norm, pdf_page=2, printed_page=190)
+        self.assertEqual(len(paras), 1)
+        self.assertIn("zaristas-estalinistas", paras[0].text)
+        self.assertIsNotNone(paras[0].style_runs)
+        joined_runs = "".join(r[0] for r in (paras[0].style_runs or []))
+        self.assertIn("zaristas-estalinistas", joined_runs)
+
+    def test_v061_final_endnote_page_not_back_cover(self) -> None:
+        """Final digital page holding endnote content is kept in body flow rather than skipped as back_cover."""
+        from pdf2epub_local.forensics import PageProfile, _classify_page_role
+
+        note_text = "[42] Doug Henwood, Wall Street: How It Works and for Whom, Verso, Londres, 1997, p. 114. <<"
+        p_endnote = PageProfile(
+            pdf_page=1689, width=595.0, height=842.0, rotation=0,
+            chars=len(note_text), words=16, images=0, has_smask=False,
+            born_digital_text=True, mean_gray=250.0, std_gray=18.0,
+            mean_sat=0.0, midtone_ratio=0.0, photo_score=0.0, blur_laplacian=200.0,
+            cols_est=1, gutter_x_frac=None,
+        )
+        self.assertNotEqual(_classify_page_role(p_endnote, 1688, 1689, note_text), "back_cover")
+
+        p_cover = PageProfile(
+            pdf_page=100, width=595.0, height=842.0, rotation=0,
+            chars=12, words=2, images=1, has_smask=False,
+            born_digital_text=False, mean_gray=120.0, std_gray=40.0,
+            mean_sat=15.0, midtone_ratio=0.4, photo_score=0.65, blur_laplacian=150.0,
+            cols_est=1, gutter_x_frac=None,
+        )
+        self.assertEqual(_classify_page_role(p_cover, 99, 100, "ISBN 123"), "back_cover")
+
+    def test_v061_gui_diff_summary_live_links_without_preflight(self) -> None:
+        """Synthetic 2-page PDF internal link is mapped to dest_page=2 and counted in GUI diff-summary before preflight."""
+        from pdf2epub_local.gui_server import GuiAppState
+        from pdf2epub_local.pdf_backend import extract_page_links, open_pdf
+
+        objs = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 500] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R /Annots [7 0 R] >>\nendobj\n",
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 500] /Resources << /Font << /F1 5 0 R >> >> /Contents 8 0 R >>\nendobj\n",
+            b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+            b"6 0 obj\n<< /Length 44 >>\nstream\nBT /F1 12 Tf 50 400 Td (Ver nota [1]) Tj ET\nendstream\nendobj\n",
+            b"7 0 obj\n<< /Type /Annot /Subtype /Link /Rect [100 395 140 415] /Dest [4 0 R /Fit] >>\nendobj\n",
+            b"8 0 obj\n<< /Length 44 >>\nstream\nBT /F1 12 Tf 50 400 Td ([1] Endnote.) Tj ET\nendstream\nendobj\n",
+        ]
+        pdf = bytearray(b"%PDF-1.4\n")
+        offs = [0]
+        for o in objs:
+            offs.append(len(pdf))
+            pdf.extend(o)
+        xref_pos = len(pdf)
+        pdf.extend(f"xref\n0 {len(offs)}\n0000000000 65535 f \n".encode("ascii"))
+        for off in offs[1:]:
+            pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        pdf.extend(f"trailer\n<< /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "links_2p.pdf"
+            p.write_bytes(bytes(pdf))
+            doc = open_pdf(p)
+            try:
+                links = extract_page_links(doc, 0)
+            finally:
+                doc.close()
+            self.assertEqual(len(links), 1)
+            self.assertEqual(links[0]["dest_page"], 2)
+
+            st = GuiAppState()
+            job = st._register_pdf(p)
+            self.assertIsNotNone(job)
+            assert job is not None
+            st._ocr_cache_mem[job.job_id] = {1: {"lines": [{"text": "Ver nota [1]", "conf": 100.0}]}}
+            self.assertFalse(job.preflight)
+            dsum = st.get_page_diff_summary(job.job_id, 1)
+            self.assertEqual(dsum.get("pdf_links"), 1)
+
+
+    def test_v061_spacing_style_runs_centered_caption_and_para_gap(self) -> None:
+        """Guillemets/brackets/punct normalize across style_runs, centered captions stay unified, and 1.39x gaps split."""
+        from pdf2epub_local.layout import _join_lines_into_paragraphs, clean_pages_and_infer_offset
+        from pdf2epub_local.normalize import SpanishNormalizer
+        from pdf2epub_local.ocr import LineBox, PageTextResult
+
+        norm = SpanishNormalizer(enable_symspell=True)
+        # 1. Style-run boundary + guillemet/bracket/punctuation spacing
+        l_runs = [
+            LineBox(
+                x0=50.0, y0=100.0, x1=540.0, y1=114.0,
+                text="la revista Ramparts [*] : « ¡Vaya por Dios! , caso [3]» .",
+                style_runs=[
+                    ["la revista ", False, False],
+                    ["Ramparts ", False, True],
+                    ["[*] : « ¡Vaya por Dios! , caso [3]» .", False, False],
+                ],
+            ),
+        ]
+        p_runs = _join_lines_into_paragraphs(l_runs, norm, pdf_page=326, printed_page=326)
+        self.assertEqual(len(p_runs), 1)
+        joined = "".join(r[0] for r in (p_runs[0].style_runs or []))
+        self.assertEqual(joined, "la revista Ramparts[*]: «¡Vaya por Dios!, caso[3]».")
+        self.assertEqual(p_runs[0].text, "la revista Ramparts[*]: «¡Vaya por Dios!, caso[3]».")
+
+        # 2. Centered caption below full-width prose stays unified (p.190 geometry)
+        l_cap = [
+            LineBox(x0=50.5, y0=100.0, x1=544.5, y1=113.0, text="Primera línea de cuerpo completa."),
+            LineBox(x0=50.5, y0=118.0, x1=544.2, y1=131.0, text="Segunda línea de cuerpo completa."),
+            LineBox(x0=138.2, y0=640.9, x1=457.3, y1=653.2, text="El teniente Michael Josselson, Berlín, 1948, cuando era"),
+            LineBox(x0=153.1, y0=658.7, x1=442.6, y1=669.2, text="oficial de Asuntos Culturales del Gobierno Militar"),
+            LineBox(x0=142.1, y0=676.9, x1=452.3, y1=690.1, text="Americano. Poco después sería reclutado para la CIA."),
+        ]
+        p_cap = _join_lines_into_paragraphs(l_cap, norm, pdf_page=190, printed_page=190)
+        self.assertEqual(len(p_cap), 2)
+        self.assertIn("Gobierno Militar Americano.", p_cap[1].text)
+
+        # 3. Block-paragraph gap (1.39x pitch) after terminal period splits cleanly (p.372 geometry)
+        l_bio = [
+            LineBox(x0=50.6, y0=449.2, x1=544.4, y1=462.6, text="Modernism, le llevó a escribir su primer libro, un"),
+            LineBox(x0=50.6, y0=467.2, x1=544.9, y1=479.7, text="éxito internacional traducido a más de diez idiomas,"),
+            LineBox(x0=50.1, y0=485.3, x1=482.6, y1=498.6, text="ganador del Royal Historical Society’s Prize."),
+            LineBox(x0=50.6, y0=510.4, x1=544.4, y1=523.8, text="Otros de sus libros son Hawkwood y La mujer que"),
+            LineBox(x0=50.2, y0=528.5, x1=544.5, y1=541.8, text="mató a Mussolini, una biografía muy celebrada."),
+        ]
+        p_bio = _join_lines_into_paragraphs(l_bio, norm, pdf_page=372, printed_page=372)
+        self.assertEqual(len(p_bio), 2)
+        self.assertTrue(p_bio[1].text.startswith("Otros de sus libros"))
+
+        # 4. Short bold all-caps chapter title at top margin (e.g. "PEN") is preserved as h2
+        res_pen = PageTextResult(
+            pdf_page=308, width=595, height=842,
+            lines=[
+                LineBox(x0=277.5, y0=54.3, x1=317.2, y1=67.7, text="PEN", is_bold=True, font_size=28.0),
+                LineBox(x0=51.3, y0=201.4, x1=544.3, y1=214.8, text="1964 fue mal año para los combatientes.", font_size=20.0),
+                LineBox(x0=50.5, y0=219.4, x1=544.5, y1=232.8, text="Los mitos en los que confiaban cayeron.", font_size=20.0),
+            ],
+            source="embedded", score_selected=1.0, score_embedded=1.0, score_tesseract=0.0,
+            deskew_angle=0.0, rotated_cw=0,
+        )
+        cp_list, _ = clean_pages_and_infer_offset({308: res_pen}, norm, is_two_col_book=False)
+        self.assertEqual(cp_list[0].body_paragraphs[0].text, "PEN")
+        self.assertEqual(cp_list[0].body_paragraphs[0].kind, "h2")
+
+    def test_v061_native_image_gap_anchor_single_col(self) -> None:
+        """Single-column pages anchor top portraits at 0 and mid-page photos cleanly between body and caption."""
+        from pdf2epub_local.layout import CleanParagraph
+        from pdf2epub_local.layout_onnx import ExtractedFigure
+        from pdf2epub_local.pipeline import compute_inset_anchor_index
+
+        paras_190 = [
+            CleanParagraph(text="Body 1", kind="p", pdf_page=190, x0=50.3, y0=53.2, x1=544.8, y1=155.0),
+            CleanParagraph(text="Body 2", kind="p", pdf_page=190, x0=50.2, y0=162.7, x1=545.0, y1=286.8),
+            CleanParagraph(text="Caption", kind="p", pdf_page=190, x0=138.2, y0=640.9, x1=457.3, y1=690.1),
+        ]
+        fig_190 = ExtractedFigure(
+            fig_id="nat-190-1", filename="native_190_1.jpg",
+            bbox_px=[92, 302, 503, 607], width=570, height=423, is_full_bleed=False, pdf_pages=[190],
+        )
+        self.assertEqual(compute_inset_anchor_index(fig_190, paras_190, 595, 842, 595.3, 841.9), 2)
+
+        paras_372 = [
+            CleanParagraph(text="Bio 1", kind="p", pdf_page=372, x0=50.1, y0=385.7, x1=544.7, y1=419.4),
+            CleanParagraph(text="Bio 2", kind="p", pdf_page=372, x0=49.8, y0=431.2, x1=546.9, y1=498.6),
+        ]
+        fig_372 = ExtractedFigure(
+            fig_id="nat-372-1", filename="native_372_1.jpg",
+            bbox_px=[198, 64, 398, 363], width=200, height=300, is_full_bleed=False, pdf_pages=[372],
+        )
+        self.assertEqual(compute_inset_anchor_index(fig_372, paras_372, 595, 842, 595.3, 841.9), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

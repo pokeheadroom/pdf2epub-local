@@ -1,4 +1,14 @@
-# Known Issues, v0.6.0 Verification & Remaining Roadmap
+# Known Issues, v0.6.1 Verification & Remaining Roadmap
+
+## v0.6.1 Verified Polish & Post-Handoff Features
+
+- **`v0.6.1` polish patch verified (`66/66` unit tests + `7/7` `verify_v060_polish.py`):**
+  - *La CIA y la guerra fría cultural* (1,689 pp., fresh `mode="auto"`): `text_reflowable_1col`, **`50.8s`**, **`34` bookmark chapters**, **`2,623` bidirectional `[N]`/`[*]`/`[**]` ↔ `«` links** (`+51` vs `v0.6.0`), **`17` exact-`y` native figures**, refined `sumario.xhtml` page numbers (`Agradecimientos` → `6`), `p. 190` `zaristas-estalinistas` preserved, `p. 326` clean guillemet/bracket/italic spacing (`<em>Ramparts</em>[*]`, `caso[3]»`), `p. 372` portrait at top + `Royal Historical Society's` + 3 clean bio paragraphs, `p. 1689` `[42]` endnote preserved & backlinked, **`audit` = `0/0`**, W3C EPUBCheck `5.4.0` **`F=0, E=0, W=0`**.
+  - Archival regression checks (cached OCR/layout): *Historia verdadera* (`436,610` w, `190/201` TOC links, `57/57` footnotes, `13/57` `noteref`, `E=0, W=0`), *Crónica del poder* (`249,268` w, `7/7` TOC links, `2/2` `noteref`, `audit` `0/0`, `E=0, W=0`), *México: fotografía y revolución* (`50,437` w, `193` figures, `7` panoramas, `E=0, W=0`).
+- **Minor scanned-corpus `audit` observations (non-regressing):** On the two scanned archival books, the new spacing-anomaly auditor flags minor pre-existing OCR noise: *Historia verdadera* `pg_7` (`"a a"`) & `original_index.xhtml` (`"A O A E"`), and *México* `pg_82` (`"o o"`, sparse 30-token photo-plate text).
+- **One-click `fetch_deps.bat` + `--setup-download-all` + monochrome eye-on-page `.ico`/`.svg` icon:** Integrated into the GUI, `/favicon.svg`, PyInstaller spec, and portable Windows release zip (zero bundled ONNX weights).
+
+---
 
 ## v0.6.0 Verified Improvements (Digital PDF Fidelity, GUI, Bootstrapper & Audit Tools)
 

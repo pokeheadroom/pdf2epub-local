@@ -285,7 +285,16 @@ def _assemble_words_from_charboxes(
         yc = 0.5 * (y0 + y1)
         ch_h = max(4.0, y1 - y0)
         if cur_chars:
-            line_break = abs(yc - prev_yc) > max(4.0, max(prev_h, ch_h) * 0.55)
+            cur_yc = 0.5 * (cur_y0 + cur_y1)
+            cur_h = max(4.0, cur_y1 - cur_y0, prev_h, ch_h)
+            vert_inside = (y0 >= cur_y0 - 3.0 and y1 <= cur_y1 + 3.0)
+            # Small upper/lower punctuation (e.g. curly apostrophe `’` after descender `y`) stays in word band
+            is_tiny_punct = (ch in ("'", "’", "‘", '"', "“", "”", "-", "–", "—", ".", ",", ";", ":", "°", "ª", "º")) or (
+                prev_ch in ("'", "’", "‘", '"', "“", "”")
+            )
+            line_break = (not vert_inside) and (
+                abs(yc - cur_yc) > max(4.5, cur_h * (0.75 if is_tiny_punct else 0.58))
+            )
             gap_x = x0 - prev_x1
             word_gap = gap_x > max(1.6, min(prev_h, ch_h) * 0.30)
             if line_break or word_gap:
@@ -452,7 +461,16 @@ def group_words_into_lines(words: list[RawWordBox]) -> list[RawLineBox]:
         prev_row = rows[-1]
         prev_yc = sum(0.5 * (x.y0 + x.y1) for x in prev_row) / len(prev_row)
         ref_h = max(4.0, sum(max(2.0, x.y1 - x.y0) for x in prev_row) / len(prev_row))
-        if abs(yc - prev_yc) <= ref_h * 0.55:
+        row_y0 = min(x.y0 for x in prev_row)
+        row_y1 = max(x.y1 for x in prev_row)
+        inside_row_band = (
+            (wd.y0 >= row_y0 - 2.0 and wd.y1 <= row_y1 + 2.0)
+            and (len(wd.text.strip()) <= 2 or (wd.y1 - wd.y0) < ref_h * 0.6)
+        ) or (
+            (row_y0 >= wd.y0 - 2.0 and row_y1 <= wd.y1 + 2.0)
+            and all(len(x.text.strip()) <= 2 for x in prev_row)
+        )
+        if abs(yc - prev_yc) <= ref_h * 0.55 or inside_row_band:
             prev_row.append(wd)
         else:
             rows.append([wd])

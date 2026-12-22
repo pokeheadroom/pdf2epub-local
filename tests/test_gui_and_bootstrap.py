@@ -183,6 +183,9 @@ class TestBootstrapAndGuiServer(unittest.TestCase):
 
                 html_doc = urllib.request.urlopen(f"{base}/", timeout=5).read().decode("utf-8")
                 self.assertIn(state.token, html_doc)
+                self.assertIn("/favicon.svg", html_doc)
+                fav_b = urllib.request.urlopen(f"{base}/favicon.svg", timeout=5).read()
+                self.assertIn(b"<svg", fav_b)
                 with self.assertRaises(urllib.error.HTTPError) as ctx2:
                     urllib.request.urlopen(f"{base}/static/..%2fcli.py", timeout=5)
                 self.assertIn(ctx2.exception.code, (400, 404))

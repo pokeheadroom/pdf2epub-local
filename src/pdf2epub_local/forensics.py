@@ -189,7 +189,16 @@ def _classify_page_role(p: PageProfile, idx: int, n_pages: int, text: str) -> st
     if pno == 1:
         return "cover"
     if pno == n_pages:
-        return "back_cover"
+        has_endnote_body = (
+            p.chars >= 60
+            and p.photo_score < 0.14
+            and (
+                bool(re.search(r"(?:^|\n)\s*\[\d{1,4}\]\s+\S", text))
+                or (p.born_digital_text and p.chars >= 120)
+            )
+        )
+        if not has_endnote_body:
+            return "back_cover"
     t_strip = text.strip()
     if pno <= 8 and IA_BOILERPLATE_RE.search(t_strip):
         return "ia_boilerplate"

@@ -819,7 +819,7 @@ def download_asset(
                 extra={"url": src_entry.url},
             )
             opener = urllib.request.build_opener(_AllowlistedRedirectHandler())
-            req = urllib.request.Request(src_entry.url, headers={"User-Agent": "pdf2epub-local/0.6.0"})
+            req = urllib.request.Request(src_entry.url, headers={"User-Agent": "pdf2epub-local/0.6.1"})
             downloaded = 0
             with opener.open(req, timeout=60) as resp, open(part, "wb") as out:
                 total = int(resp.headers.get("Content-Length") or 0)

@@ -127,6 +127,7 @@ class GuiAppState:
         self._hybrid_cache_mem: dict[str, dict[int, dict[str, Any]]] = {}
         self._ocr_cache_mem: dict[str, dict[int, dict[str, Any]]] = {}
         self._rgb_lru: OrderedDict[tuple[str, int, int], np.ndarray] = OrderedDict()
+        self._page_links_cache: dict[tuple[str, int], int] = {}
         self._normalizer: SpanishNormalizer | None = None
 
     def _get_normalizer(self) -> SpanishNormalizer:
@@ -724,8 +725,10 @@ class GuiAppState:
                     rec_ev = ev
                     break
         lines = (hyb or ocr or {}).get("lines", [])
-        live_links_cnt = 0
-        if not lines or job.preflight:
+        cache_key = (job_id, pdf_page)
+        cached_links = self._page_links_cache.get(cache_key)
+        live_links_cnt = cached_links if cached_links is not None else 0
+        if not lines or cached_links is None:
             try:
                 with _PDFIUM_LOCK:
                     doc_d = open_pdf(job.pdf_path)
@@ -735,6 +738,7 @@ class GuiAppState:
                             _pw, _ph, emb_d = extract_embedded_lines(doc_d, idx_d)
                             lines = [asdict(ln) for ln in emb_d]
                         live_links_cnt = len(extract_page_links(doc_d, idx_d))
+                        self._page_links_cache[cache_key] = live_links_cnt
                     finally:
                         doc_d.close()
             except Exception:
@@ -814,6 +818,14 @@ def make_handler(state: GuiAppState, native_api: Any | None = None) -> type[Base
                         "Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data: blob: about:;"
                     },
                 )
+                return
+
+            if path == "/favicon.svg":
+                fp = (sdir / "favicon.svg").resolve()
+                if fp.is_file() and sdir.resolve() in fp.parents:
+                    self._send_bytes(fp.read_bytes(), "image/svg+xml")
+                    return
+                self._send_json({"error": "not found"}, 404)
                 return
 
             if path.startswith("/static/"):

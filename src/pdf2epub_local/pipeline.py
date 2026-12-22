@@ -656,13 +656,21 @@ def compute_inset_anchor_index(
     f_xc = 0.5 * (fx0 + fx1)
     f_yc = 0.5 * (fy0 + fy1)
 
-    # Check if paragraphs are organized into two distinct columns (left col followed by right col)
+    # Check if paragraphs are organized into two distinct non-overlapping columns
     mid_x = 0.5 * width_pt
     para_cols = [
         (0 if (p.x0 is not None and p.x1 is not None and 0.5 * (p.x0 + p.x1) < mid_x) else 1)
         for p in paras
     ]
-    has_two_cols = (0 in para_cols) and (1 in para_cols)
+    has_left_narrow = any(
+        p.x0 is not None and p.x1 is not None and (p.x1 - p.x0) < 0.58 * width_pt and p.x1 <= mid_x + 18.0
+        for p in paras
+    )
+    has_right_narrow = any(
+        p.x0 is not None and p.x1 is not None and (p.x1 - p.x0) < 0.58 * width_pt and p.x0 >= mid_x - 18.0
+        for p in paras
+    )
+    has_two_cols = has_left_narrow and has_right_narrow and (0 in para_cols) and (1 in para_cols)
     fig_col = 0 if f_xc < mid_x else 1
 
     # If figure sits strictly above the first paragraph in its column, place before it (index 0 for col 0)
@@ -1192,7 +1200,14 @@ def convert_reflowable_book(
             if p.pdf_page >= 8 and p.role in ("body_1col", "body_2col") and p.pdf_page not in toc_pnos:
                 first_body_pno = p.pdf_page
                 break
-        last_body_pno = n - 1
+        has_endnote_last_reflow = bool(
+            forensics.pages
+            and forensics.pages[-1].born_digital_text
+            and forensics.pages[-1].chars >= 60
+            and forensics.pages[-1].photo_score < 0.14
+            and forensics.pages[-1].role != "back_cover"
+        )
+        last_body_pno = n if has_endnote_last_reflow else (n - 1)
         for pno in range(n - 1, max(1, n - 10), -1):
             if pno in toc_pnos or pno in name_index_pnos:
                 last_body_pno = pno - 1
@@ -1554,11 +1569,17 @@ def convert_hybrid_illustrated_book(
         native_extracted_pages = 0
 
         skip_roles = {"cover", "back_cover", "ia_boilerplate", "blank", "colophon"}
+        has_endnote_last = bool(
+            forensics.pages
+            and forensics.pages[-1].born_digital_text
+            and forensics.pages[-1].chars >= 60
+            and forensics.pages[-1].photo_score < 0.14
+        )
         target_pnos = [
             p.pdf_page
             for p in forensics.pages
-            if 2 <= p.pdf_page <= n - 1
-            and p.role not in skip_roles
+            if (2 <= p.pdf_page <= (n if has_endnote_last else n - 1))
+            and (p.role not in skip_roles or (p.pdf_page == n and has_endnote_last))
             and p.pdf_page not in toc_pnos
             and p.pdf_page >= 4
         ]
@@ -1855,6 +1876,8 @@ def convert_hybrid_illustrated_book(
         if toc_entries:
             s_html = ['    <section><h1>Sumario</h1><ul class="toc-list">']
             for te in toc_entries:
+                if te.pdf_page is not None and te.pdf_page in pdf_to_printed:
+                    te.printed_page = pdf_to_printed.get(te.pdf_page, te.printed_page)
                 pg_str = f'<span class="toc-pg">{te.printed_page}</span>' if te.printed_page else ""
                 cls_li = ' class="lvl2"' if te.level == 2 else ""
                 t_file = None
@@ -1902,7 +1925,7 @@ def convert_hybrid_illustrated_book(
                 if not dp:
                     continue
                 lt = re.sub(r"\s+", "", str(lk.get("text") or ""))
-                m_br = re.fullmatch(r"\[(\d{1,4}|\*)\]", lt)
+                m_br = re.fullmatch(r"\[(\d{1,4}|\*+)\]", lt)
                 if m_br:
                     bracket_dest.setdefault(m_br.group(1), int(dp))
                 elif lt in ("<<", "«", "<"):
@@ -1916,7 +1939,7 @@ def convert_hybrid_illustrated_book(
                         return m.group(0)
                     d_file = pdf_to_file[dp]
                     d_pg = pdf_to_printed[dp]
-                    safe_tok = "star" if tok == "*" else tok
+                    safe_tok = f"star{len(tok)}" if tok.startswith("*") else tok
                     nr_id = f"nr-{pno}-{safe_tok}"
                     id_attr = ""
                     if nr_id not in used_noteref_ids:
@@ -1925,7 +1948,7 @@ def convert_hybrid_illustrated_book(
                         backlink_anchors.setdefault(dp, (cur_file, nr_id))
                     pdf_links_created += 1
                     return f'<a{id_attr} class="noteref" epub:type="noteref" role="doc-noteref" href="{_esc(d_file)}#pg_{d_pg}">[{tok}]</a>'
-                esc_txt = re.sub(r"\[(\d{1,4}|\*)\]", _sub_br, esc_txt)
+                esc_txt = re.sub(r"\[(\d{1,4}|\*+)\]", _sub_br, esc_txt)
             if back_dest is not None and ("&lt;&lt;" in esc_txt or "«" in esc_txt):
                 tgt = backlink_anchors.get(pno)
                 if tgt:
@@ -1987,7 +2010,14 @@ def convert_hybrid_illustrated_book(
                 remaining_figs: list[ExtractedFigure] = []
                 if not is_short_caption_only and paras:
                     for fg in page_figs:
-                        if (not fg.is_panorama) and (fg.width / max(1.0, float(hres.img_w))) < 0.62:
+                        is_native_bbox = (
+                            hres.layer_mode == "native_separated"
+                            and len(fg.bbox_px) == 4
+                            and (fg.bbox_px[3] > fg.bbox_px[1])
+                        )
+                        if (not fg.is_panorama) and (
+                            is_native_bbox or (fg.width / max(1.0, float(hres.img_w))) < 0.62
+                        ):
                             anchor_idx = compute_inset_anchor_index(
                                 fg, paras, hres.img_w, hres.img_h, hres.width_pt, hres.height_pt
                             )
@@ -2010,9 +2040,12 @@ def convert_hybrid_illustrated_book(
                             tag_pb_in = pb if not emitted_pb else ""
                             if tag_pb_in:
                                 emitted_pb = True
+                            bbox_w = (fg.bbox_px[2] - fg.bbox_px[0]) if len(fg.bbox_px) == 4 else fg.width
+                            is_narrow = (bbox_w / max(1.0, float(hres.img_w))) < 0.62
+                            cls_in = "plate-figure inset" if is_narrow else "plate-figure"
                             parts.append(f'    <p class="plate-ref">{tag_pb_in}[Figura {fig_counter} · p. {printed_pg}]</p>')
                             parts.append(
-                                f'    <figure class="plate-figure inset">'
+                                f'    <figure class="{cls_in}">'
                                 f'<img src="{_esc(href)}" alt="{_esc(cap)}"/>'
                                 f'<figcaption class="caption">{_esc(cap)}</figcaption></figure>'
                             )

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.1 — Born-Digital Typography, Sumario Offset, Final Endnote Leaf & Live GUI Links Polish
+
+### Fixed
+- **Curly apostrophe charbox grouping (`pdf_backend.py`):** Evaluates character vertical alignment against the running word span (with an upper/lower punctuation band guard) so curly apostrophes after descenders (e.g. `Royal Historical Society’s`) stay attached to their word instead of splitting into a stray line.
+- **Compound line-wrap hyphen preservation (`normalize.py`, `layout.py`):** Updates `can_dehyphenate()` (and `style_runs` line joining) to preserve hyphens between two independently valid Spanish words/stems (e.g. `zaristas-estalinistas`, `político-militar`) while continuing to dehyphenate syllable-broken words.
+- **`sumario.xhtml` refined page-number display (`pipeline.py`):** Refreshes `te.printed_page` from `pdf_to_printed` after `clean_pages_and_infer_offset()` so bookmark-generated Sumario entries display final printed page numbers.
+- **Final endnote leaf preservation (`forensics.py`, `pipeline.py`):** Keeps the final PDF page in body flow when it carries substantial embedded text or `[N]` endnote markers without a cover image instead of dropping it as `back_cover`.
+- **Live GUI `diff-summary` `pdf_links` count (`gui_server.py`):** Caches per-page `extract_page_links()` counts in `get_page_diff_summary()` so link counts display accurately even before running Pre-flight.
+- **Punctuation, guillemet & footnote-marker spacing across style runs (`normalize.py`, `layout.py`):** Normalized spacing around `«`/`»`, `¿`/`¡`, `( )`, `…`, and `[N]`/`[*]`/`[**]` markers in both paragraph text and mixed-style `style_runs` boundaries, kept centered photo captions unified, split `1.28×+` block-paragraph gaps after terminal punctuation, and preserved bold display chapter titles at the top margin (e.g., `PEN`).
+- **Inline `y`-coordinate placement for `native_separated` images (`pipeline.py`):** Anchored born-digital embedded figures at their exact vertical paragraph gap via `compute_inset_anchor_index()` (fixing single-column `has_two_cols` false positives and supporting `[**]` footnote links).
+- **5 new regression unit tests** (`66/66` passing).
+
+### Added
+- **One-click Windows dependency fetcher (`scripts/fetch_deps.bat`, `packaging/gui_entry.py`):** Automatically detects portable release vs source checkout mode, invokes `pdf2epub-local-gui.exe --setup-download-all` (with Windows console attach) or creates `.venv` and installs `[inspect,layout,neural-ocr,gui]`, performs non-blocking `tesseract` / `java` checks, and keeps the window open (`pause`) on exit.
+- **Monochromatic eye-on-page logo & executable icon (`packaging/assets/`, `gui_static/favicon.svg`):** Wired multi-resolution `.ico` into PyInstaller `EXE(icon=...)` and shared SVG favicon/topbar mark in the desktop GUI (`/favicon.svg` and `/static/favicon.svg`).
+
 ## 0.6.0 — Desktop GUI, Multi-Source Toolset Fetcher, Born-Digital Fidelity, Pre-flight & Spacing Audit
 
 ### Added

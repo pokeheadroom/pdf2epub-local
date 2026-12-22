@@ -1,34 +1,41 @@
-# `pdf2epub-local` (v0.6.0)
+# `pdf2epub-local` (v0.6.1)
 
 Zero-LLM, 100% local PDF/scan-to-EPUB3 converter engineered from real-world tests on archival scanned books (dense two-column chronicles with footnotes, single-column memoirs with corrupted PDF metadata and bleed-through, large-format photography books with essays, inset ads, reproduced newspaper pages, and panoramic spreads) and born-digital illustrated books with embedded bookmarks, typography, and bidirectional notes.
 
 - **License:** MIT (source code) — uses permissive `pypdfium2` (Apache-2.0/BSD-3) + `pdfminer.six` (MIT) + optional `pdf-inspector` (MIT) + optional `rapid-layout` `PP_DOC_LAYOUTV3` ONNX (Apache-2.0) + optional `rapidocr` Latin `PP-OCRv5` ONNX (Apache-2.0) + optional `pywebview` (BSD-3), with **zero AGPL dependencies**. The bundled Spanish frequency list `es_50k.txt` is redistributed under **CC BY-SA 4.0** (see [`NOTICE.md`](NOTICE.md)).
 - **Privacy & Offline First:** No cloud APIs, no telemetry, no LLM calls, no `shell=True`, and `report.json` redacts absolute local filesystem paths to basenames by default.
-- **Empirical results, failures & next steps:** See [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) for verified `v0.6.0` outcomes and remaining minor polish items.
+- **Empirical results, failures & next steps:** See [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) for verified `v0.6.1` outcomes and archival audit notes.
 
-## Release Downloads (`v0.6.0`)
+## Release Downloads (`v0.6.1`)
 
-- `pdf2epub-local-v0.6.0-win-x64-portable.zip` — standalone Windows desktop GUI executable (zero ONNX weights bundled; multi-source toolset fetcher + local file import included)
-- `pdf2epub_local-0.6.0-py3-none-any.whl` — installable Python wheel
-- `pdf2epub_local-0.6.0.tar.gz` — source distribution
+- `pdf2epub-local-v0.6.1-win-x64-portable.zip` — standalone Windows desktop GUI executable with monochrome eye-on-page icon and `fetch_deps.bat` (zero ONNX weights bundled; multi-source toolset fetcher + local file import included)
+- `pdf2epub_local-0.6.1-py3-none-any.whl` — installable Python wheel
+- `pdf2epub_local-0.6.1.tar.gz` — source distribution
 - `SHA256SUMS.txt` — SHA-256 checksums
 
 ## Benchmark Results on Reference Corpus (All 4 Pass W3C EPUBCheck v5.4.0)
 
-| Reference Book | Mode | Pages | Source → EPUB3 | Key `v0.6.0` Outcomes | EPUBCheck v5.4.0 |
+| Reference Book | Mode | Pages | Source → EPUB3 | Key `v0.6.1` Outcomes | EPUBCheck v5.4.0 |
 |---|---|---:|---:|---|---|
-| *La CIA y la guerra fría cultural* | **Digital `native_separated` fast path** (`mode="auto"`) | 1,689 | 5.10 MB → **1.86 MB** | Classified `text_reflowable_1col` (**99.9% born-digital**), **`31.9s`** *(was `2,659.2s` / 44.3 min!)*, **`34` chapters from PDF bookmarks**, **`2,572` bidirectional `[N]` ↔ `«` links**, **`17` native figures**, bold headings + inline italics (`<em>`), **`audit`: `0` flagged pages / `0` flagged files** *(was `17` pp. + `2` files + OPF)* | **PASS** (F=0, E=0, W=0) |
-| *Historia verdadera de la conquista de la Nueva España* | Reflowable 2-col + footnotes + 2 upright map plates | 748 | 53.42 MB → **1.62 MB** | **201 chapter-TOC entries**, **190/201 spine cross-links (0 local-median outliers)**, **57/57 footnotes preserved**, **13/57 live inline `noteref` links** (`16` dropped superscripts recovered), `436,544` words *(verified `v0.5.0`)* | **PASS** (F=0, E=0, W=0) |
-| *Crónica del poder* | Reflowable 1-col | 482 | 34.28 MB → **1.02 MB** | **7/7 TOC entries**, **7/7 spine cross-links**, **2/2 live inline `noteref` links**, `249,208` words *(verified `v0.5.0`)* | **PASS** (F=0, E=0, W=0) |
-| *México: fotografía y revolución* | Hybrid reflow + figure extraction | 246 | 28.39 MB → **22.01 MB** *(was 33.96 MB FXL)* | **193 cropped figures**, **7 stitched panoramas** (halo-free seam blending), **49 exact-`y` inset placements**, **87 Stage-2 flagged pages** (`p. 6` & `p. 9` fixed), **50,429 selectable words**, `537.4s` fresh *(verified `v0.5.0`)* | **PASS** (F=0, E=0, W=0) |
+| *La CIA y la guerra fría cultural* | **Digital `native_separated` fast path** (`mode="auto"`) | 1,689 | 5.10 MB → **1.86 MB** | Classified `text_reflowable_1col` (**99.9% born-digital**), **`50.8s`** *(was `2,659.2s` / 44.3 min!)*, **`34` chapters from PDF bookmarks**, **`2,623` bidirectional `[N]`/`[*]`/`[**]` ↔ `«` links** (`+51` vs v0.6.0), **`17` exact-`y` native figures**, refined `sumario.xhtml` page numbers, `p. 1689` `[42]` preserved, `Society's` + `zaristas-estalinistas` clean, **`audit`: `0` flagged pages / `0` files** | **PASS** (F=0, E=0, W=0) |
+| *Historia verdadera de la conquista de la Nueva España* | Reflowable 2-col + footnotes + 2 upright map plates | 748 | 53.42 MB → **1.63 MB** | **201 chapter-TOC entries**, **190/201 spine cross-links (0 local-median outliers)**, **57/57 footnotes preserved**, **13/57 live inline `noteref` links**, `436,610` words *(cached OCR regression check)* | **PASS** (F=0, E=0, W=0) |
+| *Crónica del poder* | Reflowable 1-col | 482 | 34.28 MB → **1.02 MB** | **7/7 TOC entries**, **7/7 spine cross-links**, **2/2 live inline `noteref` links**, `249,268` words, **`audit`: `0/0`** *(cached OCR regression check)* | **PASS** (F=0, E=0, W=0) |
+| *México: fotografía y revolución* | Hybrid reflow + figure extraction | 246 | 28.39 MB → **22.01 MB** *(was 33.96 MB FXL)* | **193 cropped figures**, **7 stitched panoramas** (halo-free seam blending), `50,437` selectable words *(cached OCR/layout regression check)* | **PASS** (F=0, E=0, W=0) |
 
 > No copyrighted PDFs, generated EPUBs, OCR caches, or ONNX model weights are included in this repository or release binaries.
+
+## Quickstart / Windows Portable Setup
+
+On Windows, run **`fetch_deps.bat`** (included inside the portable release zip and at [`scripts/fetch_deps.bat`](scripts/fetch_deps.bat)):
+- **Portable mode** (next to `pdf2epub-local-gui.exe` / `.portable`): calls `pdf2epub-local-gui.exe --setup-download-all` to fetch & SHA-256 verify optimal ONNX models, `tessdata_fast`, and W3C EPUBCheck `5.4.0`.
+- **Source checkout mode** (inside the repo): creates/activates `.venv`, installs `pdf2epub-local[inspect,layout,neural-ocr,gui]`, and runs `python -m pdf2epub_local setup --download-all --verify`.
+- Reports missing system runtimes (`tesseract` and `java`) without aborting, and keeps the window open (`pause`) on exit.
 
 ## Installation
 
 ```bash
 # Core install (MIT source + CC BY-SA 4.0 es_50k.txt)
-pip install pdf2epub_local-0.6.0-py3-none-any.whl
+pip install pdf2epub_local-0.6.1-py3-none-any.whl
 
 # Recommended extras: layer check + ONNX figure separation + Latin PP-OCRv5 + Desktop GUI
 pip install "pdf2epub-local[inspect,layout,neural-ocr,gui]"
@@ -73,4 +80,4 @@ pdf2epub-local gui
 python -m unittest discover -s tests -v
 ```
 
-`61/61` unit tests pass. See [`SECURITY.md`](SECURITY.md) for the offline/zero-LLM threat model and pre-release audit checklist.
+`66/66` unit tests pass. See [`SECURITY.md`](SECURITY.md) for the offline/zero-LLM threat model and pre-release audit checklist.

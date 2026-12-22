@@ -1,6 +1,6 @@
 param(
     [string]$PythonExe = "python",
-    [string]$Version = "0.6.0"
+    [string]$Version = "0.6.1"
 )
 $ErrorActionPreference = "Stop"
 
@@ -15,7 +15,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $AppDir = Join-Path $DistDir "pdf2epub-local-win-x64"
 Set-Content -Path (Join-Path $AppDir ".portable") -Value "portable" -Encoding ascii
-Copy-Item (Join-Path $Root "LICENSE"), (Join-Path $Root "NOTICE.md"), (Join-Path $Root "README.md") $AppDir -Force
+Copy-Item (Join-Path $Root "LICENSE"), (Join-Path $Root "NOTICE.md"), (Join-Path $Root "README.md"), (Join-Path $Root "scripts\fetch_deps.bat") $AppDir -Force
 
 # Sanity guard: verify zero .onnx weights slipped into the frozen bundle
 $OnnxHits = Get-ChildItem $AppDir -Recurse -Filter "*.onnx" -ErrorAction SilentlyContinue

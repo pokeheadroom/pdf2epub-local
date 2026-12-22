@@ -78,6 +78,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="pdf2epub-local-gui",
+    icon=str(root / "packaging" / "assets" / "pdf2epub-local.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

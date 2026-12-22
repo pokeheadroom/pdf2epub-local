@@ -58,7 +58,15 @@ SAFE_REGEX_RULES: list[tuple[str, re.Pattern[str], object]] = [
     ("stray_pipe_edge", re.compile(r"(?:^|\s)\|(?=\s|$)"), " "),
     ("double_quote_dup", re.compile(r'""+'), '"'),
     ("double_period_typo", re.compile(r"(?<!\.)\.\.(?!\.)"), "."),
-    ("space_before_punct", re.compile(r"\s+([,.;:!?])"), r"\1"),
+    ("space_before_punct", re.compile(r"[ \t]+([,.;:!?…])"), r"\1"),
+    ("space_after_open_guillemet", re.compile(r"«[ \t]+"), "«"),
+    ("space_before_close_guillemet", re.compile(r"[ \t]+»"), "»"),
+    ("space_after_open_inv", re.compile(r"([¿¡])[ \t]+"), r"\1"),
+    ("space_after_open_paren", re.compile(r"\([ \t]+"), "("),
+    ("space_before_close_paren", re.compile(r"[ \t]+\)"), ")"),
+    ("space_before_bracket_ref", re.compile(r"(?<=\S)[ \t]+(\[(?:\d{1,4}|\*+)\])"), r"\1"),
+    ("space_after_bracket_ref_punct", re.compile(r"(\[(?:\d{1,4}|\*+)\])[ \t]+([,.;:!?…»”\)\]])"), r"\1\2"),
+    ("missing_space_after_comma_word", re.compile(r",([a-záéíóúüñ]{2,})"), r", \1"),
     # Fix missing space after sentence-ending period before capitalized word (e.g. `Morones.Político`),
     # avoiding short abbreviations (`S.A.`, `D.F.`) and lowercase domain extensions (`.org`).
     ("missing_space_after_period", re.compile(r"(?<=[a-záéíóúüñ]{3})\.(?=[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]{2,})"), ". "),
@@ -227,6 +235,26 @@ class SpanishNormalizer:
         s = self.repair_obvious_tokens(s)
         return s
 
+    _BOUND_PREFIXES = frozenset({
+        "anti", "auto", "contra", "entre", "extra", "hiper", "infra", "inter",
+        "macro", "micro", "multi", "para", "post", "pre", "semi", "sobre",
+        "sub", "super", "tele", "trans", "ultra", "vice",
+    })
+    _COMPOUND_STEM_RE = re.compile(
+        r"(?:istas?|ismos?|icos?|icas?|anos?|anas?|enses?|ales?|ivos?|ivas?|arios?|arias?|cr[aá]t(?:as?|icos?|icas?))$",
+        re.I,
+    )
+
+    def _is_independent_word(self, tok: str) -> bool:
+        lo = tok.lower()
+        if self.is_known_word(lo):
+            return True
+        if len(lo) >= 5 and lo.endswith("s") and self.is_known_word(lo[:-1]):
+            return True
+        if len(lo) >= 6 and self._COMPOUND_STEM_RE.search(lo):
+            return True
+        return False
+
     def can_dehyphenate(self, left: str, right: str) -> bool:
         """Decide whether `left-` + `right` should merge without a hyphen."""
         if not left or not right:
@@ -236,10 +264,15 @@ class SpanishNormalizer:
         merged = (left + right).lower()
         if self.is_known_word(merged):
             return True
-        if not self.is_known_word(left) or not self.is_known_word(right):
-            return True
-        if right[0].islower() and (len(left) <= 3 or len(right) <= 4):
-            return True
+        # Preserve hyphen when joining two independently valid words/stems (e.g. zaristas-estalinistas)
+        if (
+            len(left) >= 4
+            and len(right) >= 4
+            and left.lower() not in self._BOUND_PREFIXES
+            and self._is_independent_word(left)
+            and self._is_independent_word(right)
+        ):
+            return False
         return True
 
 

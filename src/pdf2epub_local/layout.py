@@ -77,11 +77,16 @@ def _extract_folio_from_line(txt: str) -> int | None:
     return None
 
 
-def _is_header_or_folio_line(ln: LineBox, pw: float, ph: float) -> tuple[bool, int | None]:
+def _is_header_or_folio_line(
+    ln: LineBox, pw: float, ph: float, *, page_med_fs: float = 0.0
+) -> tuple[bool, int | None]:
     t = ln.text.strip()
     yc = 0.5 * (ln.y0 + ln.y1)
     if yc < 0.088 * ph:
         folio = _extract_folio_from_line(t)
+        # Never strip a bold display chapter title (e.g., short all-caps "PEN" at 28pt over 20pt body)
+        if folio is None and ln.is_bold and page_med_fs > 0 and ln.font_size >= page_med_fs * 1.20:
+            return False, None
         if re.match(r"^\d{1,4}$", t) or ROMAN_RE.match(t):
             return True, folio
         alpha = [c for c in t if c.isalpha()]
@@ -191,7 +196,10 @@ def _join_lines_into_paragraphs(
                             if b_i > 0 and r_i == 0 and acc_runs:
                                 prev_t = str(acc_runs[-1][0])
                                 if prev_t.endswith("-") and not prev_t.endswith("--") and rt[:1].isalpha():
-                                    acc_runs[-1][0] = prev_t[:-1]
+                                    m_rl = re.search(r"([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+)-$", prev_t)
+                                    m_rr = re.match(r"^([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+)", rt)
+                                    if m_rl and m_rr and normalizer.can_dehyphenate(m_rl.group(1), m_rr.group(1)):
+                                        acc_runs[-1][0] = prev_t[:-1]
                                 else:
                                     acc_runs[-1][0] = prev_t + " "
                             if acc_runs and acc_runs[-1][1] == rb and acc_runs[-1][2] == ri:
@@ -199,7 +207,35 @@ def _join_lines_into_paragraphs(
                             else:
                                 acc_runs.append([rt, rb, ri])
                     if len({(r[1], r[2]) for r in acc_runs if str(r[0]).strip()}) > 1:
-                        p_runs = [(str(r[0]), bool(r[1]), bool(r[2])) for r in acc_runs]
+                        norm_runs: list[list] = []
+                        for r_txt_raw, rb, ri in acc_runs:
+                            raw_s = str(r_txt_raw)
+                            lead_sp = " " if raw_s[:1].isspace() else ""
+                            trail_sp = " " if raw_s[-1:].isspace() else ""
+                            core = normalizer.normalize_line(strip_leader_noise(raw_s))
+                            if core:
+                                norm_runs.append([f"{lead_sp}{core}{trail_sp}", bool(rb), bool(ri)])
+                            elif lead_sp or trail_sp:
+                                if norm_runs and not norm_runs[-1][0].endswith(" "):
+                                    norm_runs[-1][0] += " "
+                        # Clean punctuation / guillemet / footnote-marker spacing across run boundaries
+                        _attach_left_re = re.compile(r"^[ \t]*(?:[,.;:!?…»\)]|\[(?:\d{1,4}|\*+)\])")
+                        _open_right_re = re.compile(r"[«¿¡\(][ \t]*$")
+                        for ri_idx in range(len(norm_runs) - 1):
+                            lt_r = norm_runs[ri_idx][0]
+                            rt_r = norm_runs[ri_idx + 1][0]
+                            if _attach_left_re.match(rt_r):
+                                norm_runs[ri_idx][0] = lt_r.rstrip(" \t")
+                                norm_runs[ri_idx + 1][0] = rt_r.lstrip(" \t")
+                            elif _open_right_re.search(lt_r):
+                                norm_runs[ri_idx][0] = lt_r.rstrip(" \t")
+                                norm_runs[ri_idx + 1][0] = rt_r.lstrip(" \t")
+                            elif lt_r.endswith(" ") and rt_r.startswith(" "):
+                                norm_runs[ri_idx + 1][0] = rt_r.lstrip(" ")
+                        if norm_runs:
+                            norm_runs[0][0] = norm_runs[0][0].lstrip(" \t")
+                            norm_runs[-1][0] = norm_runs[-1][0].rstrip(" \t")
+                            p_runs = [(str(r[0]), bool(r[1]), bool(r[2])) for r in norm_runs if r[0]]
                 paras.append(
                     CleanParagraph(
                         text=cleaned, kind="p", pdf_page=pdf_page, printed_page=printed_page,
@@ -223,10 +259,19 @@ def _join_lines_into_paragraphs(
             continue
 
         dy = ln.y0 - prev.y0
-        indented = (ln.x0 - base_left) > max(6.0, med_h * 0.65)
-        prev_short = (prev.x1 - base_left) < 0.80 * col_w
+        prev_xc = 0.5 * (prev.x0 + prev.x1)
+        ln_xc = 0.5 * (ln.x0 + ln.x1)
+        both_centered = (
+            (prev.x0 - base_left) > max(20.0, col_w * 0.08)
+            and (ln.x0 - base_left) > max(20.0, col_w * 0.08)
+            and abs(prev_xc - ln_xc) <= max(20.0, med_h * 1.4)
+            and dy <= med_pitch * 1.35
+        )
+        indented = (not both_centered) and ((ln.x0 - base_left) > max(6.0, med_h * 0.65))
+        prev_short = (not both_centered) and ((prev.x1 - base_left) < 0.80 * col_w)
         prev_term = bool(re.search(r"[.!?…»\"”:]\s*$", prev.text.strip()))
         big_gap = dy > med_pitch * 1.55
+        para_gap = (dy > med_pitch * 1.28) and prev_term and not re.match(r"^[a-záéíóúüñ]", txt)
         style_break = (
             (prev.is_bold != ln.is_bold and (prev.is_bold or len(ln.text.strip()) <= 110))
             or (abs(float(ln.font_size or 0) - float(prev.font_size or 0)) >= 3.0 and (prev.font_size or 0) > 0 and (ln.font_size or 0) > 0)
@@ -234,6 +279,7 @@ def _join_lines_into_paragraphs(
 
         new_para = (
             big_gap
+            or para_gap
             or style_break
             or (indented and (prev_short or prev_term))
             or (prev_short and prev_term and not re.match(r"^[a-záéíóúñ]", txt))
@@ -357,8 +403,13 @@ def clean_pages_and_infer_offset(
         body_lines: list[LineBox] = []
         hdr_parts: list[str] = []
         folio: int | None = None
+        body_fs_vals = [
+            ln.font_size for ln in res.lines
+            if ln.font_size > 0 and 0.10 * res.height <= 0.5 * (ln.y0 + ln.y1) <= 0.90 * res.height
+        ]
+        page_med_fs = float(np.median(body_fs_vals)) if body_fs_vals else 0.0
         for ln in res.lines:
-            is_hf, f = _is_header_or_folio_line(ln, res.width, res.height)
+            is_hf, f = _is_header_or_folio_line(ln, res.width, res.height, page_med_fs=page_med_fs)
             if not is_hf and repeated_footers and (0.5 * (ln.y0 + ln.y1)) > 0.905 * res.height:
                 nk = re.sub(r"[\d\s]+", " ", ln.text.strip().lower()).strip()
                 if nk in repeated_footers:

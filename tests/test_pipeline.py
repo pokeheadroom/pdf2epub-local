@@ -503,5 +503,403 @@ class TestLayerCheckAndHybridLayout(unittest.TestCase):
         self.assertEqual(norm.normalize_line("CaPftuLo IV"), "Capítulo IV")
 
 
+
+
+class TestV05KnownIssuesFixes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.norm = SpanishNormalizer(enable_symspell=True)
+
+    def test_cross_engine_token_consensus_p6_and_p9(self) -> None:
+        """Breaks both Tesseract faint-gray errors (p.6) and RapidOCR stray-letter artifacts (p.9)."""
+        from pdf2epub_local.recovery import fuse_cross_engine_lines
+
+        tess_lines = [
+            LineBox(40, 100, 360, 114, "Francisco |. Madero en la retónca política", conf=95.0),
+            LineBox(40, 120, 360, 134, "México: fotografía y revolución", conf=94.0),
+        ]
+        # Detector-ordered RapidOCR lines with uncalibrated 99.5% confidence and stray `r`
+        ro_lines = [
+            LineBox(40, 120, 360, 134, "México: fotografía y r revolución", conf=99.5),
+            LineBox(40, 100, 360, 114, "Francisco I. Madero en la retórica política", conf=99.2),
+        ]
+        fused, stats = fuse_cross_engine_lines(tess_lines, ro_lines, self.norm)
+        self.assertEqual(len(fused), 2)
+        self.assertEqual(fused[0].text, "Francisco I. Madero en la retórica política")
+        self.assertEqual(fused[1].text, "México: fotografía y revolución")
+        self.assertGreaterEqual(stats["tokens_repaired"], 2)
+
+    def test_toc_printed_page_proximity_and_interpolation(self) -> None:
+        """Fixes ch_003 (mis-OCR'd CAPÍTULO XXXIV on p.5) linking to CAPÍTULO II instead of misfiring to ch_005."""
+        from pdf2epub_local.pipeline import resolve_toc_chapter_links
+        from pdf2epub_local.structure import TocEntry
+
+        toc_entries = [
+            TocEntry("CAPÍTULO I. De cómo salimos de Cuba", printed_page=1, pdf_page=15, level=1),
+            TocEntry("CAPÍTULO II. De lo que nos aconteció en Yucatán", printed_page=5, pdf_page=19, level=1),
+            TocEntry("CAPÍTULO III. Cómo llegamos a Campeche", printed_page=9, pdf_page=23, level=1),
+            TocEntry("CAPÍTULO IV. De la batalla en Potonchán", printed_page=13, pdf_page=27, level=1),
+        ]
+        emitted = [
+            ("ch_001.xhtml", "Prólogo / Introducción", []),
+            ("ch_002.xhtml", "CAPÍTULO I. De cómo salimos de Cuba", [1, 2, 3, 4]),
+            ("ch_003.xhtml", "CAPÍTULO XXXIV. De lo que nos aconteció", [5, 6, 7, 8]),  # OCR typo on heading!
+            ("ch_004.xhtml", "CAPÍTULO III. Cómo llegamos a Campeche", [9, 10, 11, 12]),
+            ("ch_005.xhtml", "CAPÍTULO IV. De la batalla en Potonchán", [13, 14, 15]),
+        ]
+        hrefs = resolve_toc_chapter_links(toc_entries, emitted)
+        self.assertEqual(hrefs, ["ch_002.xhtml", "ch_003.xhtml", "ch_004.xhtml", "ch_005.xhtml"])
+
+        # Also test monotonic chapter-number interpolation when printed_page is None
+        toc_no_pg = [
+            TocEntry("CAPÍTULO I", printed_page=None, pdf_page=None, level=1),
+            TocEntry("CAPÍTULO II", printed_page=None, pdf_page=None, level=1),
+            TocEntry("CAPÍTULO III", printed_page=None, pdf_page=None, level=1),
+        ]
+        emitted_no_pg = [
+            ("ch_001.xhtml", "CAPÍTULO I", []),
+            ("ch_002.xhtml", "CAPÍTULO XXXIV", []),
+            ("ch_003.xhtml", "CAPÍTULO III", []),
+        ]
+        self.assertEqual(resolve_toc_chapter_links(toc_no_pg, emitted_no_pg), ["ch_001.xhtml", "ch_002.xhtml", "ch_003.xhtml"])
+
+    def test_superscript_callout_detection_and_unicode_linking(self) -> None:
+        """Detects upper-45% superscript CCs after words (ignoring accents above vowels) and links Unicode superscripts."""
+        from pdf2epub_local.pipeline import _render_paragraphs_html
+        from pdf2epub_local.recovery import detect_superscript_callouts_in_page
+
+        # Synthesize a 200x600 grayscale page with one body line at y=80..120 (lh=40)
+        gray = np.full((200, 600), 250, dtype=np.uint8)
+        # Main word body ink in lower 55% (x=40..180, y=98..118)
+        gray[98:118, 40:180] = 25
+        # Spanish acute accent directly above a vowel (x=95..103, y=86..92) -> should be ignored!
+        gray[86:92, 95:103] = 25
+        # Tiny superscript digit strictly in upper 45% to the right of the word (x=192..204, y=82..96)
+        gray[82:96, 192:204] = 25
+        # Second word after superscript (x=220..360, y=98..118)
+        gray[98:118, 220:360] = 25
+
+        lines = [LineBox(40.0, 80.0, 360.0, 120.0, "Tenochtitlán donde descansamos", conf=90.0)]
+        # Mock digit recognizer so test is deterministic without requiring Tesseract binary
+        new_lines, n_inj = detect_superscript_callouts_in_page(
+            gray, lines, pw_pt=600.0, ph_pt=200.0, missing_fn_nums={"1"}, digit_recognizer=lambda _crop: "1"
+        )
+        self.assertEqual(n_inj, 1)
+        self.assertIn("¹", new_lines[0].text)
+
+        paras = [CleanParagraph(text=new_lines[0].text, pdf_page=10, printed_page=1)]
+        fns = [CleanParagraph(text="Nota del cronista.", kind="footnote", pdf_page=10, printed_page=1, footnote_num="1")]
+        html_out, n_links = _render_paragraphs_html(paras, fns)
+        self.assertEqual(n_links, 1)
+        self.assertIn('href="#fn-10-1"', html_out)
+        self.assertIn('href="#fnref-10-1"', html_out)
+
+    def test_panorama_curved_gutter_shadow_equalization(self) -> None:
+        """Row-wise vertical low-pass equalization softens curved spine shadows + vertical brightness gradients."""
+        from pdf2epub_local.layout_onnx import equalize_panorama_seam
+
+        h, w = 240, 320
+        # Vertical gradient: bright sky (220) at top -> darker ground (120) at bottom
+        vert = np.linspace(220.0, 120.0, h, dtype=np.float32)[:, None, None]
+        left = np.repeat(np.repeat(vert, w, axis=1), 3, axis=2)
+        right = left * 1.12  # Right page slightly brighter overall
+
+        # Add curved scanner gutter shadow darkening the inner 90 px on both pages
+        x_l = np.linspace(0.0, 1.0, 90, dtype=np.float32)[None, :, None]
+        left[:, -90:, :] *= (1.0 - 0.25 * (x_l ** 2))
+        right[:, :90, :] *= (1.0 - 0.18 * ((1.0 - x_l) ** 2))
+
+        left_u8 = np.clip(left, 0, 255).astype(np.uint8)
+        right_u8 = np.clip(right, 0, 255).astype(np.uint8)
+
+        l_out, r_out = equalize_panorama_seam(left_u8, right_u8, blend_px=120)
+        seam_diff_before = float(np.abs(left_u8[:, -1, :].astype(np.float32) - right_u8[:, 0, :].astype(np.float32)).mean())
+        seam_diff_after = float(np.abs(l_out[:, -1, :].astype(np.float32) - r_out[:, 0, :].astype(np.float32)).mean())
+        self.assertLess(seam_diff_after, seam_diff_before * 0.45)
+        # Inner fold darkening on left page should be noticeably lifted toward outer reference
+        self.assertGreater(float(l_out[:, -5:, :].mean()), float(left_u8[:, -5:, :].mean()) + 8.0)
+
+    def test_exact_y_coordinate_inset_anchoring(self) -> None:
+        """Anchors inset figures at exact vertical y-boundary instead of naive len(paras) // 2."""
+        from pdf2epub_local.layout_onnx import ExtractedFigure
+        from pdf2epub_local.pipeline import compute_inset_anchor_index
+
+        paras = [
+            CleanParagraph(text="Párrafo uno.", x0=40, y0=80, x1=360, y1=160),
+            CleanParagraph(text="Párrafo dos.", x0=40, y0=175, x1=360, y1=260),
+            CleanParagraph(text="Párrafo tres.", x0=40, y0=275, x1=360, y1=360),
+            CleanParagraph(text="Párrafo cuatro.", x0=40, y0=480, x1=360, y1=560),
+        ]
+        # Inset figure sitting vertically at y=370..470 (between para 3 and para 4)
+        fig_low = ExtractedFigure("f1", "a.jpg", [180, 740, 420, 940], 240, 200, pdf_pages=[47])
+        idx_low = compute_inset_anchor_index(fig_low, paras, img_w=800, img_h=1200, width_pt=400.0, height_pt=600.0)
+        self.assertEqual(idx_low, 3)
+
+        # Inset figure sitting vertically at y=10..70 (strictly above para 1)
+        fig_top = ExtractedFigure("f2", "b.jpg", [180, 20, 420, 140], 240, 120, pdf_pages=[47])
+        idx_top = compute_inset_anchor_index(fig_top, paras, img_w=800, img_h=1200, width_pt=400.0, height_pt=600.0)
+        self.assertEqual(idx_top, 0)
+
+    def test_onnx_execution_provider_detection(self) -> None:
+        import os
+        from pdf2epub_local.ocr import detect_onnx_execution_providers
+
+        old = os.environ.get("PDF2EPUB_ONNX_DEVICE")
+        try:
+            os.environ["PDF2EPUB_ONNX_DEVICE"] = "cpu"
+            self.assertEqual(detect_onnx_execution_providers(), ["CPUExecutionProvider"])
+            os.environ["PDF2EPUB_ONNX_DEVICE"] = "auto"
+            provs = detect_onnx_execution_providers()
+            self.assertIn("CPUExecutionProvider", provs)
+        finally:
+            if old is None:
+                os.environ.pop("PDF2EPUB_ONNX_DEVICE", None)
+            else:
+                os.environ["PDF2EPUB_ONNX_DEVICE"] = old
+
+    def test_native_separated_flate_cmyk_and_smask_extraction(self) -> None:
+        """Validates FlateDecode + /SMask alpha compositing onto white and DeviceCMYK extraction."""
+        import zlib
+        from PIL import Image
+        from pdf2epub_local.pdf_backend import extract_native_page_images
+
+        w, h = 90, 90
+        # RGB image: pure red (220, 20, 20) Flate-compressed
+        rgb_raw = zlib.compress(bytes([220, 20, 20] * (w * h)))
+        # SMask: left half alpha=0 (transparent -> white), right half alpha=255 (opaque -> red)
+        smask_arr = np.zeros((h, w), dtype=np.uint8)
+        smask_arr[:, w // 2 :] = 255
+        smask_raw = zlib.compress(smask_arr.tobytes())
+        # CMYK image: pure cyan (255, 0, 0, 0) Flate-compressed
+        cmyk_raw = zlib.compress(bytes([255, 0, 0, 0] * (w * h)))
+
+        objects = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 500] /Resources << /XObject << /Im1 4 0 R /Im2 6 0 R >> /Font << /F1 7 0 R >> >> /Contents 8 0 R >>\nendobj\n",
+            f"4 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /SMask 5 0 R /Length {len(rgb_raw)} >>\nstream\n".encode("ascii")
+            + rgb_raw
+            + b"\nendstream\nendobj\n",
+            f"5 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {len(smask_raw)} >>\nstream\n".encode("ascii")
+            + smask_raw
+            + b"\nendstream\nendobj\n",
+            f"6 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /FlateDecode /Length {len(cmyk_raw)} >>\nstream\n".encode("ascii")
+            + cmyk_raw
+            + b"\nendstream\nendobj\n",
+            b"7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        ]
+        stream = b"BT /F1 12 Tf 40 460 Td (Born-digital mixed PDF) Tj ET\nq 120 0 0 120 40 280 cm /Im1 Do Q\nq 120 0 0 120 260 280 cm /Im2 Do Q\n"
+        objects.append(f"8 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream\nendobj\n")
+
+        pdf = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for o in objects:
+            offsets.append(len(pdf))
+            pdf.extend(o)
+        xref_pos = len(pdf)
+        pdf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+        for off in offsets[1:]:
+            pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        pdf.extend(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "native_smask_cmyk.pdf"
+            p.write_bytes(bytes(pdf))
+            out_dir = Path(td) / "imgs"
+            extracted = extract_native_page_images(p, 0, out_dir, min_px=80)
+            self.assertEqual(len(extracted), 2)
+            # First image: left half transparent -> composited to white (~255), right half red
+            im1 = np.array(Image.open(out_dir / extracted[0]["filename"]))
+            self.assertGreater(float(im1[45, 15, :].mean()), 245.0)
+            self.assertGreater(int(im1[45, 75, 0]), 200)
+            self.assertLess(int(im1[45, 75, 1]), 40)
+            # Second image: CMYK cyan -> low red, high green/blue
+            im2 = np.array(Image.open(out_dir / extracted[1]["filename"]))
+            self.assertLess(int(im2[45, 45, 0]), 40)
+            self.assertGreater(int(im2[45, 45, 2]), 200)
+
+
+    def test_panorama_sky_halo_guard(self) -> None:
+        """Seam equalization must reduce seam jump without darkening bright sky above dark foreground."""
+        from pdf2epub_local.layout_onnx import equalize_panorama_seam
+
+        h, w = 240, 200
+        left = np.full((h, w, 3), 220, dtype=np.uint8)
+        right = np.full((h, w, 3), 220, dtype=np.uint8)
+        left[h // 2 :, :] = 70
+        right[h // 2 :, :] = 70
+        for x in range(w - 50, w):
+            dist = (w - 1 - x) / 50.0
+            drop = int(38 * (1.0 - dist) ** 2)
+            left[:, x] = np.clip(left[:, x].astype(np.int32) - drop, 0, 255).astype(np.uint8)
+        for x in range(0, 50):
+            dist = x / 50.0
+            drop = int(20 * (1.0 - dist) ** 2)
+            right[:, x] = np.clip(right[:, x].astype(np.int32) - drop, 0, 255).astype(np.uint8)
+
+        eq_l, eq_r = equalize_panorama_seam(left, right)
+        raw_jump = abs(float(left[:, -4:].mean()) - float(right[:, :4].mean()))
+        eq_jump = abs(float(eq_l[:, -4:].mean()) - float(eq_r[:, :4].mean()))
+        self.assertLessEqual(eq_jump, raw_jump + 0.5)
+        sky_drop_l = float(np.max(left[: h // 2, -60:].astype(np.float32) - eq_l[: h // 2, -60:].astype(np.float32)))
+        sky_drop_r = float(np.max(right[: h // 2, :60].astype(np.float32) - eq_r[: h // 2, :60].astype(np.float32)))
+        self.assertLessEqual(max(sky_drop_l, sky_drop_r), 20.0)
+
+    def test_stage2_trigger_p9_split_reading_order_and_ort_threads(self) -> None:
+        """Tightened Stage-2 trigger, p.9 3-line split consensus, and 2-col reading order."""
+        from pdf2epub_local.normalize import SpanishNormalizer
+        from pdf2epub_local.ocr import LineBox
+        from pdf2epub_local.pipeline import should_escalate_hybrid_page
+        from pdf2epub_local.recovery import fuse_cross_engine_lines, _format_reading_order_sample
+
+        norm = SpanishNormalizer()
+
+        clean_lines = [
+            LineBox(text="La revolución mexicana transformó la sociedad y la política nacional.", x0=100, y0=100 + i * 40, x1=900, y1=130 + i * 40, conf=95.0)
+            for i in range(8)
+        ]
+        self.assertFalse(should_escalate_hybrid_page(clean_lines, norm))
+
+        pipe_lines = list(clean_lines)
+        pipe_lines[2] = LineBox(text="aparece el presidente Francisco |. Madero", x0=100, y0=180, x1=900, y1=210, conf=94.6)
+        self.assertTrue(should_escalate_hybrid_page(pipe_lines, norm))
+
+        tess_p9 = [
+            LineBox(text="México: fotografía y revolución", x0=200, y0=400, x1=700, y1=430, conf=96.0),
+            LineBox(text="Dirección de investigación", x0=200, y0=445, x1=650, y1=475, conf=95.0),
+            LineBox(text="MIGUEL ÁNGEL BERUMEN", x0=200, y0=490, x1=680, y1=520, conf=96.0),
+        ]
+        rapid_p9 = [
+            LineBox(text="México: fotografía y r revolución", x0=200, y0=402, x1=702, y1=432, conf=99.0),
+            LineBox(text="Dirección de", x0=200, y0=446, x1=410, y1=476, conf=98.0),
+            LineBox(text="investigación", x0=420, y0=447, x1=650, y1=477, conf=98.0),
+            LineBox(text="MIGUEL ÁNGEL BERUMEN", x0=200, y0=491, x1=682, y1=521, conf=99.0),
+        ]
+        fused, _ = fuse_cross_engine_lines(tess_p9, rapid_p9, norm)
+        joined = " ".join(l.text for l in fused)
+        self.assertIn("México: fotografía y revolución", joined)
+        self.assertNotIn("y r revolución", joined)
+        self.assertIn("Dirección de investigación", joined)
+
+        two_col = []
+        for idx in range(5):
+            two_col.append(LineBox(text=f"RIGHT_{idx}", x0=560, y0=100 + idx * 45, x1=950, y1=130 + idx * 45, conf=95.0))
+            two_col.append(LineBox(text=f"LEFT_{idx}", x0=50, y0=102 + idx * 45, x1=450, y1=132 + idx * 45, conf=95.0))
+        sample = _format_reading_order_sample(two_col, pw_pt=1000.0)
+        self.assertLess(sample.index("LEFT_4"), sample.index("RIGHT_0"))
+
+    def test_superscript_lookbehind_punct_and_multidigit(self) -> None:
+        """_link_inline_footnotes handles *, ?, ! lookbehind and 1-3 digit footnote IDs."""
+        from pdf2epub_local.pipeline import _link_inline_footnotes
+
+        cases = [
+            ('como los vio muchas veces".**16 No he encontrado', 17, {"16"}, "fn-17-16"),
+            ("de la cortesanía bernaldina.'*18 Todavía", 17, {"18"}, "fn-17-18"),
+            ("el cual le llamaban Tezcateptica,?12 y,", 67, {"12"}, "fn-67-12"),
+            ('los mesmos yndios".10 No era', 16, {"10"}, "fn-16-10"),
+            ("habían hablado pocos días había.20 De lo cual", 85, {"20"}, "fn-85-20"),
+        ]
+        for body, pg, avail, expected_id in cases:
+            linked_keys: set[tuple[int, str]] = set()
+            linked = _link_inline_footnotes(body, pg, avail, linked_keys)
+            self.assertIn(f'href="#{expected_id}"', linked)
+            self.assertEqual(len(linked_keys), 1)
+
+    def test_rapid_layout_gpu_engine_cfg_and_warning(self) -> None:
+        """RapidLayoutInput receives engine_cfg={'use_cuda': True} (not top-level kwargs) and warns on fallback."""
+        import os
+        import sys
+        import types
+        import warnings
+        from pdf2epub_local import layout_onnx, ocr as ocr_mod
+
+        captured = []
+
+        class FakeModelType:
+            PP_DOC_LAYOUTV3 = "pp_doc_layoutv3"
+
+        class FakeRapidLayoutInput:
+            def __init__(self, **kwargs):
+                captured.append(kwargs)
+                if "use_cuda" in kwargs or "use_dml" in kwargs:
+                    raise TypeError("top-level use_cuda/use_dml not supported")
+                self.kwargs = kwargs
+
+        class FakeRapidLayout:
+            def __init__(self, cfg=None):
+                if cfg and cfg.kwargs.get("engine_cfg"):
+                    raise RuntimeError("mock GPU init failure")
+
+        fake_mod = types.SimpleNamespace(
+            RapidLayout=FakeRapidLayout,
+            RapidLayoutInput=FakeRapidLayoutInput,
+            ModelType=FakeModelType,
+        )
+        old_mod = sys.modules.get("rapid_layout")
+        old_checked = layout_onnx._LAYOUT_CHECKED
+        old_engine = layout_onnx._LAYOUT_ENGINE
+        old_env = os.environ.get("PDF2EPUB_ONNX_DEVICE")
+        old_detect = ocr_mod.detect_onnx_execution_providers
+        try:
+            sys.modules["rapid_layout"] = fake_mod
+            layout_onnx._LAYOUT_CHECKED = False
+            layout_onnx._LAYOUT_ENGINE = None
+            ocr_mod.detect_onnx_execution_providers = lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            os.environ["PDF2EPUB_ONNX_DEVICE"] = "cuda"
+            with warnings.catch_warnings(record=True) as wlist:
+                warnings.simplefilter("always")
+                eng = layout_onnx.get_optional_layout_engine()
+            self.assertIsNotNone(eng)
+            self.assertTrue(any(c.get("engine_cfg") == {"use_cuda": True} for c in captured))
+            self.assertTrue(all("use_cuda" not in c and "use_dml" not in c for c in captured))
+            self.assertTrue(any("RapidLayout GPU provider init" in str(w.message) for w in wlist))
+        finally:
+            ocr_mod.detect_onnx_execution_providers = old_detect
+            layout_onnx._LAYOUT_CHECKED = old_checked
+            layout_onnx._LAYOUT_ENGINE = old_engine
+            if old_mod is None:
+                sys.modules.pop("rapid_layout", None)
+            else:
+                sys.modules["rapid_layout"] = old_mod
+            if old_env is None:
+                os.environ.pop("PDF2EPUB_ONNX_DEVICE", None)
+            else:
+                os.environ["PDF2EPUB_ONNX_DEVICE"] = old_env
+
+    def test_toc_monotonic_guard_and_long_chapter(self) -> None:
+        """Front-matter ch_001 is excluded for CAPÍTULO entries, 120-page chapters stay intact, and Tier-2 misfires are blocked."""
+        from pdf2epub_local.pipeline import resolve_toc_chapter_links
+        from pdf2epub_local.structure import TocEntry
+
+        chapters_cronica = [
+            ("ch_001.xhtml", "Las maniobras", list(range(7, 13))),
+            ("ch_002.xhtml", "I. Los inicios", list(range(13, 136))),
+            ("ch_003.xhtml", "II. El apogeo", list(range(136, 240))),
+        ]
+        toc_cronica = [
+            TocEntry(title="Las maniobras", printed_page=7, pdf_page=7),
+            TocEntry(title="I. Los inicios", printed_page=13, pdf_page=13),
+            TocEntry(title="II. El apogeo", printed_page=136, pdf_page=136),
+        ]
+        resolved = resolve_toc_chapter_links(toc_cronica, chapters_cronica)
+        self.assertEqual(resolved, ["ch_001.xhtml", "ch_002.xhtml", "ch_003.xhtml"])
+
+        chapters_long = [
+            ("ch_001.xhtml", "Introducción", list(range(1, 5))),
+        ] + [
+            (f"ch_{i+1:03d}.xhtml", f"CAPÍTULO {i}", [4 + i * 3, 5 + i * 3])
+            for i in range(1, 25)
+        ]
+        chapters_long[3] = ("ch_004.xhtml", "Texto corrido sin encabezado", [13, 14])
+        toc_long = [
+            TocEntry(title="Introducción", printed_page=1, pdf_page=1),
+            TocEntry(title="CAPÍTULO I", printed_page=7, pdf_page=7),
+            TocEntry(title="CAPÍTULO II", printed_page=10, pdf_page=10),
+            TocEntry(title="CAPÍTULO III", printed_page=13, pdf_page=13),
+        ]
+        res_long = resolve_toc_chapter_links(toc_long, chapters_long)
+        self.assertNotEqual(res_long[3], "ch_001.xhtml")
+        self.assertEqual(res_long[3], "ch_004.xhtml")
+
 if __name__ == "__main__":
     unittest.main()

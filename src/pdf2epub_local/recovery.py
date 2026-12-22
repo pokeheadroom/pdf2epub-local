@@ -10,6 +10,7 @@ highest-scoring Spanish/confidence candidate without degrading clean baselines.
 
 from __future__ import annotations
 
+import difflib
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -18,7 +19,7 @@ import cv2
 import numpy as np
 import pytesseract
 
-from .normalize import SpanishNormalizer, is_plausible_caption
+from .normalize import SpanishNormalizer, is_plausible_caption, strip_accents
 from .vision import (
     dewarp_polynomial_baselines,
     estimate_and_deskew,
@@ -137,7 +138,8 @@ def score_text_candidate(text: str, mean_conf: float, normalizer: SpanishNormali
     diw = len(re.findall(r"[A-Za-záéíóúñÁÉÍÓÚÑ][0-9][A-Za-záéíóúñÁÉÍÓÚÑ]|[A-Za-záéíóúñÁÉÍÓÚÑ]{2,}[0-9]+", clean))
     leader_junk = len(re.findall(r"(?i)\b[o0cn]{7,}\b", clean))
     weird = len(re.findall(r"[\{\}\|~`^]", clean))
-    penalty = (0.12 * diw) + (0.15 * leader_junk) + (0.04 * weird)
+    stray_cons = len(re.findall(r"(?<![A-Za-zÁÉÍÓÚÜÑáéíóúüñ])[bcdfghjklmnpqrstvwxz](?![A-Za-zÁÉÍÓÚÜÑáéíóúüñ.])", clean))
+    penalty = (0.12 * diw) + (0.15 * leader_junk) + (0.04 * weird) + (0.08 * stray_cons)
     # Weight dictionary hit heavily over raw engine confidence because OCR engines
     # (Tesseract vs RapidOCR PP-OCRv5) are not calibrated on the same confidence scale.
     return round(max(0.0, 0.68 * dict_hit + 0.27 * conf_norm + accent_bonus - penalty), 4)
@@ -359,6 +361,303 @@ def recover_toc_page_lines(
     return best_lines, event
 
 
+_VALID_SINGLE_CHAR_SPANISH = {"a", "e", "o", "u", "y", "A", "E", "O", "U", "Y", "I", "V", "X", "I.", "N.", "L.", "M.", "J.", "C.", "D.", "F.", "G.", "H.", "P.", "R.", "S."}
+_SUPERSCRIPT_DIGITS = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+
+def _score_token_span(tokens: list[str], normalizer: SpanishNormalizer) -> float:
+    """Score a short aligned token span (1-3 tokens) without raw engine confidence bias."""
+    if not tokens:
+        return -0.5
+    score = 0.0
+    for tok in tokens:
+        clean_alpha = re.sub(r"^[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]+|[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]+$", "", tok)
+        if re.search(r"[\|\{\}~`^]", tok):
+            score -= 2.2
+        if re.search(r"[A-Za-záéíóúñÁÉÍÓÚÑ][0-9][A-Za-záéíóúñÁÉÍÓÚÑ]", tok):
+            score -= 1.8
+        # Penalize stray isolated single consonants like `"y r revolución"`
+        if len(tok) == 1 and tok.isalpha() and tok not in _VALID_SINGLE_CHAR_SPANISH:
+            score -= 1.6
+        if not clean_alpha:
+            if tok in ("|", "||", "|."):
+                score -= 2.5
+            continue
+        if clean_alpha.isdigit():
+            score += 0.6
+            continue
+        if len(clean_alpha) == 1:
+            if tok in _VALID_SINGLE_CHAR_SPANISH or clean_alpha in _VALID_SINGLE_CHAR_SPANISH:
+                score += 0.5
+            else:
+                score -= 1.2
+            continue
+        if normalizer.is_known_word(clean_alpha):
+            score += 2.0
+            if re.search(r"[áéíóúüñÁÉÍÓÚÜÑ]", clean_alpha):
+                score += 0.35
+        else:
+            # Proper nouns (capitalized) get a mild pass; lowercase OOV is penalized
+            if clean_alpha[0].isupper() and not re.search(r"[\|\{\}~`^0-9]", tok):
+                score += 0.4
+            else:
+                score -= 0.7
+    return score
+
+
+def fuse_two_line_texts(tess_text: str, ro_text: str, normalizer: SpanishNormalizer) -> tuple[str, int]:
+    """Align two OCR readings of the same line at the token level and pick the cleaner span per diff.
+
+    Breaks both Tesseract's faint-gray errors (`retónca`, `Francisco |. Madero`) and
+    RapidOCR's occasional stray-letter insertions (`fotografía y r revolución`).
+    Returns `(fused_text, n_repairs_from_ro)`.
+    """
+    t_toks = tess_text.split()
+    r_toks = ro_text.split()
+    if not t_toks:
+        return ro_text, len(r_toks)
+    if not r_toks:
+        return tess_text, 0
+    if t_toks == r_toks:
+        return tess_text, 0
+
+    t_norm = [strip_accents(w.lower()) for w in t_toks]
+    r_norm = [strip_accents(w.lower()) for w in r_toks]
+    sm = difflib.SequenceMatcher(None, t_norm, r_norm, autojunk=False)
+
+    out_toks: list[str] = []
+    repairs = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for ti, rj in zip(range(i1, i2), range(j1, j2)):
+                tw, rw = t_toks[ti], r_toks[rj]
+                if tw == rw:
+                    out_toks.append(tw)
+                else:
+                    # Same accent-stripped lowercase token: prefer properly accented / known Spanish form
+                    st = _score_token_span([tw], normalizer)
+                    sr = _score_token_span([rw], normalizer)
+                    if sr > st + 0.05:
+                        out_toks.append(rw)
+                        repairs += 1
+                    else:
+                        out_toks.append(tw)
+        elif tag == "replace":
+            t_span = t_toks[i1:i2]
+            r_span = r_toks[j1:j2]
+            st = _score_token_span(t_span, normalizer)
+            sr = _score_token_span(r_span, normalizer)
+            if sr > st + 0.15:
+                out_toks.extend(r_span)
+                repairs += 1
+            else:
+                out_toks.extend(t_span)
+        elif tag == "delete":
+            # Present in Tesseract, absent in RapidOCR: drop only if clearly noise (e.g. stray `|`)
+            t_span = t_toks[i1:i2]
+            if _score_token_span(t_span, normalizer) < -0.5:
+                repairs += 1
+            else:
+                out_toks.extend(t_span)
+        elif tag == "insert":
+            # Present in RapidOCR, absent in Tesseract: reject stray single consonants like `r`
+            r_span = r_toks[j1:j2]
+            if _score_token_span(r_span, normalizer) >= 1.2:
+                out_toks.extend(r_span)
+                repairs += 1
+    return " ".join(out_toks), repairs
+
+
+def _merge_same_baseline_fragments(lines: list[Any]) -> list[Any]:
+    """Merge horizontal same-baseline RapidOCR fragments (e.g. `México:` + `fotografía y r` + `revolución`)."""
+    from .ocr import LineBox
+
+    if len(lines) <= 1:
+        return list(lines)
+    ordered = sorted(lines, key=lambda l: (0.5 * (l.y0 + l.y1), l.x0))
+    rows: list[list[LineBox]] = []
+    for ln in ordered:
+        yc = 0.5 * (ln.y0 + ln.y1)
+        lh = max(4.0, ln.y1 - ln.y0)
+        placed = False
+        for row in rows:
+            ryc = sum(0.5 * (x.y0 + x.y1) for x in row) / len(row)
+            rh = max(4.0, sum(max(4.0, x.y1 - x.y0) for x in row) / len(row))
+            if abs(yc - ryc) <= 0.55 * max(lh, rh):
+                row.append(ln)
+                placed = True
+                break
+        if not placed:
+            rows.append([ln])
+
+    merged: list[LineBox] = []
+    for row in rows:
+        row.sort(key=lambda l: l.x0)
+        cur = [row[0]]
+        for ln in row[1:]:
+            prev = cur[-1]
+            lh = max(4.0, max(prev.y1 - prev.y0, ln.y1 - ln.y0))
+            gap = ln.x0 - prev.x1
+            # Merge only horizontally adjacent fragments on the same baseline (never across wide column gutters)
+            if -0.5 * lh <= gap <= 2.5 * lh:
+                cur.append(ln)
+            else:
+                merged.append(_join_fragment_group(cur))
+                cur = [ln]
+        merged.append(_join_fragment_group(cur))
+    return merged
+
+
+def _join_fragment_group(group: list[Any]) -> Any:
+    from .ocr import LineBox
+
+    if len(group) == 1:
+        return group[0]
+    x0 = min(l.x0 for l in group)
+    y0 = min(l.y0 for l in group)
+    x1 = max(l.x1 for l in group)
+    y1 = max(l.y1 for l in group)
+    conf = sum(l.conf for l in group) / len(group)
+    return LineBox(
+        x0=round(x0, 1), y0=round(y0, 1), x1=round(x1, 1), y1=round(y1, 1),
+        text=" ".join(l.text.strip() for l in group if l.text.strip()),
+        conf=round(conf, 1),
+        block_id=group[0].block_id, par_id=group[0].par_id,
+        font_size=round(max(4.0, (y1 - y0) * 0.78), 1),
+    )
+
+
+def fuse_cross_engine_lines(
+    tess_lines: list[Any],
+    ro_lines: list[Any],
+    normalizer: SpanishNormalizer,
+) -> tuple[list[Any], dict[str, int]]:
+    """Align matching lines between Tesseract and RapidOCR (spatial + rapidfuzz) and fuse per token.
+
+    Merges horizontal same-baseline RapidOCR fragments first (fixing multi-box title splits like
+    p. 9's `México:` + `fotografía y r` + `revolución`), then fuses per token driven by Spanish
+    dictionary validity, diacritics, and artifact rejection rather than raw engine confidence.
+    """
+    from rapidfuzz import fuzz
+    from .ocr import LineBox
+
+    if not tess_lines:
+        return list(ro_lines), {"lines_aligned": 0, "lines_improved": len(ro_lines), "tokens_repaired": 0}
+    if not ro_lines:
+        return list(tess_lines), {"lines_aligned": 0, "lines_improved": 0, "tokens_repaired": 0}
+
+    ro_merged = _merge_same_baseline_fragments(ro_lines)
+
+    used_ro: set[int] = set()
+    fused: list[LineBox] = []
+    lines_aligned = 0
+    lines_improved = 0
+    tokens_repaired = 0
+
+    for tl in tess_lines:
+        t_h = max(4.0, tl.y1 - tl.y0)
+        t_yc = 0.5 * (tl.y0 + tl.y1)
+        best_idx = -1
+        best_sim = 0.0
+
+        for idx, rl in enumerate(ro_merged):
+            if idx in used_ro:
+                continue
+            r_yc = 0.5 * (rl.y0 + rl.y1)
+            r_h = max(4.0, rl.y1 - rl.y0)
+            y_tol = max(10.0, 1.35 * max(t_h, r_h))
+            if abs(t_yc - r_yc) > y_tol:
+                continue
+            x_ov = min(tl.x1, rl.x1) - max(tl.x0, rl.x0)
+            min_w = max(1.0, min(tl.x1 - tl.x0, rl.x1 - rl.x0))
+            if x_ov <= 0.15 * min_w:
+                continue
+            sim = float(fuzz.ratio(strip_accents(tl.text.lower()), strip_accents(rl.text.lower())))
+            if sim > best_sim:
+                best_sim = sim
+                best_idx = idx
+
+        if best_idx >= 0 and best_sim >= 45.0:
+            used_ro.add(best_idx)
+            rl = ro_merged[best_idx]
+            lines_aligned += 1
+            merged_txt, n_rep = fuse_two_line_texts(tl.text, rl.text, normalizer)
+            if n_rep > 0 and merged_txt != tl.text:
+                lines_improved += 1
+                tokens_repaired += n_rep
+                fused.append(
+                    LineBox(
+                        x0=tl.x0, y0=tl.y0, x1=tl.x1, y1=tl.y1,
+                        text=merged_txt,
+                        conf=round(max(tl.conf, min(95.0, rl.conf)), 1),
+                        block_id=tl.block_id, par_id=tl.par_id,
+                        is_italic=tl.is_italic, is_bold=tl.is_bold, font_size=tl.font_size,
+                    )
+                )
+            else:
+                fused.append(tl)
+        else:
+            fused.append(tl)
+
+    # Recover clean RapidOCR lines in empty vertical gaps where Tesseract dropped faint text
+    ro_added = 0
+    for idx, rl in enumerate(ro_merged):
+        if idx in used_ro:
+            continue
+        if len(rl.text.strip()) < 4 or normalizer.dict_hit_rate(rl.text) < 0.65:
+            continue
+        r_yc = 0.5 * (rl.y0 + rl.y1)
+        overlaps_existing = any(
+            abs(r_yc - 0.5 * (tl.y0 + tl.y1)) <= max(8.0, 0.9 * max(tl.y1 - tl.y0, rl.y1 - rl.y0))
+            and (min(tl.x1, rl.x1) - max(tl.x0, rl.x0)) > 0.25 * max(1.0, min(tl.x1 - tl.x0, rl.x1 - rl.x0))
+            for tl in tess_lines
+        )
+        if not overlaps_existing:
+            fused.append(rl)
+            ro_added += 1
+            lines_improved += 1
+
+    return fused, {
+        "lines_aligned": lines_aligned,
+        "lines_improved": lines_improved,
+        "tokens_repaired": tokens_repaired,
+        "ro_lines_added": ro_added,
+    }
+
+
+def should_escalate_hybrid_page(tess_lines: list[Any], normalizer: SpanishNormalizer) -> bool:
+    """Tight Stage-2 escalation gate: catches faint-gray/OOV/pipe-dot pages (e.g. p.6) without flagging clean pages."""
+    if not tess_lines:
+        return False
+    tess_txt = "\n".join(l.text for l in tess_lines)
+    tess_conf = sum(l.conf for l in tess_lines) / max(1, len(tess_lines))
+    dict_hit = normalizer.dict_hit_rate(tess_txt)
+    has_pipe_dot = bool(re.search(r"\|\.|[A-Z]\s+\|\.", tess_txt))
+    has_pipe = "|" in tess_txt
+    is_short_caption = len(tess_lines) <= 14
+    return bool(
+        tess_conf < 89.0
+        or dict_hit < 0.84
+        or has_pipe_dot
+        or (has_pipe and dict_hit < 0.89)
+        or (is_short_caption and dict_hit < 0.88)
+    )
+
+
+def _format_reading_order_sample(lines: list[Any], pw_pt: float) -> str:
+    """Sort lines into column-aware reading order for clean `after_sample` provenance logging."""
+    if not lines:
+        return ""
+    mid_x = 0.5 * max(1.0, pw_pt)
+    left_c = sum(1 for l in lines if (l.x1 - l.x0) < 0.52 * pw_pt and 0.5 * (l.x0 + l.x1) < mid_x)
+    right_c = sum(1 for l in lines if (l.x1 - l.x0) < 0.52 * pw_pt and 0.5 * (l.x0 + l.x1) >= mid_x)
+    if left_c >= 4 and right_c >= 4:
+        ordered = sorted(lines, key=lambda l: (0 if 0.5 * (l.x0 + l.x1) < mid_x else 1, round(l.y0 / 10.0), l.x0))
+    else:
+        ordered = sorted(lines, key=lambda l: (round(l.y0 / 12.0), l.x0))
+    return re.sub(r"\s+", " ", "\n".join(l.text for l in ordered))[:120]
+
+
 def escalate_masked_lines_with_rapidocr(
     masked_rgb_or_gray: np.ndarray,
     pw_pt: float,
@@ -369,18 +668,14 @@ def escalate_masked_lines_with_rapidocr(
     pdf_page: int = 0,
     rapidocr_engine: Any | None = None,
 ) -> tuple[list[Any], dict[str, Any] | None]:
-    """Stage-2 cross-family escalation on low-confidence/faint-gray hybrid text regions."""
+    """Stage-2 cross-family escalation using token-level consensus on hybrid text regions."""
     from .ocr import get_optional_rapidocr, run_rapidocr_lines
 
-    if not tess_lines:
+    if not should_escalate_hybrid_page(tess_lines, normalizer):
         return tess_lines, None
+
     tess_txt = "\n".join(l.text for l in tess_lines)
     tess_conf = sum(l.conf for l in tess_lines) / max(1, len(tess_lines))
-    dict_hit = normalizer.dict_hit_rate(tess_txt)
-    has_suspicious_glyph = bool(re.search(r"\|\.|[A-Z]\s+\|\.|[a-z]\.[a-z]|\b1\s+[A-Z]|\|", tess_txt))
-    is_short_caption = len(tess_lines) <= 14
-    if tess_conf >= 89.0 and dict_hit >= 0.85 and not has_suspicious_glyph and not (is_short_caption and dict_hit < 0.89):
-        return tess_lines, None
 
     eng = rapidocr_engine if rapidocr_engine is not None else get_optional_rapidocr()
     if eng is None:
@@ -394,10 +689,32 @@ def escalate_masked_lines_with_rapidocr(
     ro_conf = sum(l.conf for l in ro_lines) / max(1, len(ro_lines))
     sc_t = score_text_candidate(tess_txt, tess_conf, normalizer)
     sc_r = score_text_candidate(ro_txt, ro_conf, normalizer)
-    # Require comparable text yield so we never drop paragraphs
-    # Sort RapidOCR boxes roughly into reading order before reporting `after_sample`
-    ro_sorted = sorted(ro_lines, key=lambda l: (round(l.y0 / 12.0), l.x0))
-    if sc_r >= sc_t + 0.02 and len(ro_txt) >= int(0.85 * len(tess_txt)):
+
+    fused_lines, fstats = fuse_cross_engine_lines(tess_lines, ro_lines, normalizer)
+    fused_txt = "\n".join(l.text for l in fused_lines)
+    fused_conf = sum(l.conf for l in fused_lines) / max(1, len(fused_lines))
+    sc_f = score_text_candidate(fused_txt, fused_conf, normalizer)
+
+    # Prefer token-level consensus whenever it repairs tokens/lines without losing text
+    if (fstats["lines_improved"] > 0 and sc_f >= sc_t) and (sc_f >= sc_r - 0.03 or len(ro_txt) < int(0.85 * len(tess_txt))):
+        event = {
+            "pdf_page": pdf_page,
+            "zone": "hybrid_masked_text",
+            "baseline_score": sc_t,
+            "baseline_conf": round(tess_conf, 1),
+            "winner_recipe": "cross_engine_consensus",
+            "winner_score": sc_f,
+            "winner_conf": round(fused_conf, 1),
+            "lines_improved": fstats["lines_improved"],
+            "tokens_repaired": fstats["tokens_repaired"],
+            "before_sample": re.sub(r"\s+", " ", tess_txt)[:120],
+            "after_sample": _format_reading_order_sample(fused_lines, pw_pt),
+        }
+        return fused_lines, event
+
+    # Only fall back to full RapidOCR when Tesseract severely missed the page AND RapidOCR has no stray-letter artifacts
+    ro_has_stray = bool(re.search(r"(?<![A-Za-zÁÉÍÓÚÜÑáéíóúüñ])[bcdfghjklmnpqrstvwxz](?![A-Za-zÁÉÍÓÚÜÑáéíóúüñ.])", ro_txt))
+    if (not ro_has_stray) and sc_r >= sc_t + 0.03 and len(ro_txt) >= int(0.85 * len(tess_txt)):
         event = {
             "pdf_page": pdf_page,
             "zone": "hybrid_masked_text",
@@ -407,7 +724,207 @@ def escalate_masked_lines_with_rapidocr(
             "winner_score": sc_r,
             "winner_conf": round(ro_conf, 1),
             "before_sample": re.sub(r"\s+", " ", tess_txt)[:120],
-            "after_sample": re.sub(r"\s+", " ", "\n".join(l.text for l in ro_sorted))[:120],
+            "after_sample": _format_reading_order_sample(ro_lines, pw_pt),
         }
         return ro_lines, event
     return tess_lines, None
+
+
+def detect_superscript_callouts_in_page(
+    gray: np.ndarray,
+    lines: list[Any],
+    pw_pt: float,
+    ph_pt: float,
+    missing_fn_nums: set[str],
+    *,
+    lang: str = "spa",
+    min_conf: float = 65.0,
+    digit_recognizer: Callable[[np.ndarray], str] | None = None,
+) -> tuple[list[Any], int]:
+    """Detect tiny superscript footnote digits dropped by Tesseract (KI-09).
+
+    Groups horizontally adjacent upper-band connected components (supporting 1-3 digit
+    superscripts like `¹⁰`, `²⁰`, `¹⁹⁴`), filters out Spanish diacritics directly above
+    vowels, and runs a confidence-gated 3x-upscaled `image_to_data` digit-whitelist pass
+    so dust/punctuation specks are never forced into false-positive `"1"` callouts.
+    """
+    from .ocr import LineBox
+
+    if not missing_fn_nums or not lines or gray.size == 0:
+        return lines, 0
+
+    gh, gw = gray.shape[:2]
+    sx = gw / max(1.0, float(pw_pt))
+    sy = gh / max(1.0, float(ph_pt))
+
+    def _recognize_digit(crop_3x: np.ndarray, multi_digit: bool) -> str:
+        if digit_recognizer is not None:
+            return digit_recognizer(crop_3x)
+        psm = 7 if multi_digit else 10
+        try:
+            tsv = pytesseract.image_to_data(
+                crop_3x,
+                lang=lang,
+                config=f"--psm {psm} --oem 1 -c tessedit_char_whitelist=0123456789",
+                output_type=pytesseract.Output.DICT,
+            )
+            best_d = ""
+            best_c = -1.0
+            parts: list[str] = []
+            confs: list[float] = []
+            for i in range(len(tsv["text"])):
+                t = re.sub(r"\D", "", (tsv["text"][i] or "").strip())
+                c = float(tsv["conf"][i])
+                if t and c >= 0:
+                    parts.append(t)
+                    confs.append(c)
+                    if c > best_c:
+                        best_c = c
+                        best_d = t
+            if not parts:
+                return ""
+            joined = "".join(parts)
+            avg_c = sum(confs) / len(confs)
+            if 1 <= len(joined) <= 3 and avg_c >= min_conf:
+                return joined
+            if 1 <= len(best_d) <= 3 and best_c >= min_conf:
+                return best_d
+            return ""
+        except Exception:
+            return ""
+
+    remaining = set(missing_fn_nums)
+    updated_lines: list[LineBox] = []
+    injected_total = 0
+
+    for ln in lines:
+        if not remaining or not ln.text.strip():
+            updated_lines.append(ln)
+            continue
+        x0 = max(0, int(round(ln.x0 * sx)) - 4)
+        y0 = max(0, int(round(ln.y0 * sy)) - 8)
+        x1 = min(gw, int(round(ln.x1 * sx)) + 10)
+        y1 = min(gh, int(round(ln.y1 * sy)) + 4)
+        lh = y1 - y0
+        lw = x1 - x0
+        if lh < 10 or lw < 20:
+            updated_lines.append(ln)
+            continue
+
+        band = gray[y0:y1, x0:x1]
+        _, bw = cv2.threshold(band, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        n_labels, _labels, stats, centroids = cv2.connectedComponentsWithStats(bw, connectivity=8)
+
+        lower_col_ink = (bw[int(lh * 0.55) :, :] > 0).any(axis=0)
+
+        # Collect individual upper-band candidate CCs (excluding diacritics strictly above vowels)
+        raw_ccs: list[tuple[int, int, int, int]] = []
+        for lbl in range(1, n_labels):
+            cx_i, cy_i, cw_i, ch_i, area = [int(v) for v in stats[lbl]]
+            yc_rel = float(centroids[lbl][1]) / max(1.0, float(lh))
+            bot_rel = float(cy_i + ch_i) / max(1.0, float(lh))
+            if yc_rel > 0.46 or bot_rel > 0.66:
+                continue
+            if ch_i < max(6, int(lh * 0.20)) or ch_i > int(lh * 0.60):
+                continue
+            if cw_i < 3 or cw_i > int(lh * 0.85):
+                continue
+            if area < max(12, int(0.014 * lh * lh)) or area > int(0.45 * lh * lh):
+                continue
+            # Check ink strictly BELOW this CC so a superscript's own bottom pixels never self-overlap
+            below_y = min(lh, max(cy_i + ch_i + 2, int(lh * 0.58)))
+            below_slice = bw[below_y:, max(0, cx_i) : min(lw, cx_i + cw_i)]
+            overlap_below = float((below_slice > 0).any(axis=0).mean()) if below_slice.size else 0.0
+            if overlap_below > 0.30:
+                continue
+            raw_ccs.append((cx_i, cy_i, cx_i + cw_i, cy_i + ch_i))
+
+        if not raw_ccs:
+            updated_lines.append(ln)
+            continue
+
+        # Group tightly adjacent upper-band CCs into 1-3 digit superscript clusters (e.g. `10`, `20`, `194`)
+        # without swallowing preceding quotation marks separated by a wider gap
+        raw_ccs.sort(key=lambda b: b[0])
+        clusters: list[list[int]] = []
+        for bx0, by0, bx1, by1 in raw_ccs:
+            if clusters:
+                prev = clusters[-1]
+                gap_x = bx0 - prev[2]
+                y_ov = min(by1, prev[3]) - max(by0, prev[1])
+                if gap_x <= max(4, int(lh * 0.18)) and y_ov > 0 and (bx1 - prev[0]) <= int(lh * 1.8):
+                    prev[0] = min(prev[0], bx0)
+                    prev[1] = min(prev[1], by0)
+                    prev[2] = max(prev[2], bx1)
+                    prev[3] = max(prev[3], by1)
+                    continue
+            clusters.append([bx0, by0, bx1, by1])
+
+        candidates: list[tuple[float, str]] = []
+        for bx0, by0, bx1, by1 in clusters:
+            # Must have preceding body ink within ~1.4 line heights to the left
+            left_win = lower_col_ink[max(0, bx0 - int(lh * 1.4)) : max(0, bx0)]
+            if not left_win.any():
+                continue
+            cw_c = bx1 - bx0
+            ch_c = by1 - by0
+            is_multi = cw_c > ch_c * 1.05
+            pad = max(3, int(lh * 0.18))
+            cy0 = max(0, by0 - pad)
+            cy1 = min(lh, by1 + pad)
+            cx0 = max(0, bx0 - pad)
+            cx1 = min(lw, bx1 + pad)
+            crop = band[cy0:cy1, cx0:cx1]
+            if crop.size == 0:
+                continue
+            up = cv2.resize(crop, (crop.shape[1] * 3, crop.shape[0] * 3), interpolation=cv2.INTER_CUBIC)
+            bordered = cv2.copyMakeBorder(up, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255)
+            digit = _recognize_digit(bordered, multi_digit=is_multi)
+            if not digit and is_multi:
+                digit = _recognize_digit(bordered, multi_digit=False)
+            if digit and digit in remaining:
+                rel_x = float(bx0) / max(1.0, float(lw))
+                candidates.append((rel_x, digit))
+
+        if not candidates:
+            updated_lines.append(ln)
+            continue
+
+        words = ln.text.split()
+        if not words:
+            updated_lines.append(ln)
+            continue
+        total_chars = max(1, len(ln.text))
+        new_words = list(words)
+        char_ends: list[float] = []
+        acc = 0
+        for w_tok in words:
+            acc += len(w_tok)
+            char_ends.append(acc / float(total_chars))
+            acc += 1
+
+        changed = False
+        for rel_x, digit in sorted(candidates, key=lambda t: t[0], reverse=True):
+            if digit not in remaining:
+                continue
+            best_w = min(range(len(new_words)), key=lambda i: abs(char_ends[i] - rel_x))
+            sup_str = digit.translate(_SUPERSCRIPT_DIGITS)
+            if not new_words[best_w].endswith((digit, sup_str)):
+                new_words[best_w] = f"{new_words[best_w]}{sup_str}"
+                remaining.discard(digit)
+                injected_total += 1
+                changed = True
+
+        if changed:
+            updated_lines.append(
+                LineBox(
+                    x0=ln.x0, y0=ln.y0, x1=ln.x1, y1=ln.y1,
+                    text=" ".join(new_words),
+                    conf=ln.conf, block_id=ln.block_id, par_id=ln.par_id,
+                    is_italic=ln.is_italic, is_bold=ln.is_bold, font_size=ln.font_size,
+                )
+            )
+        else:
+            updated_lines.append(ln)
+
+    return updated_lines, injected_total

@@ -68,9 +68,11 @@ from .normalize import (
 from .ocr import LineBox, load_or_run_ocr, ocr_toc_margin_hints
 from .pdf_backend import extract_native_page_images, open_pdf
 from .recovery import (
+    detect_superscript_callouts_in_page,
     escalate_masked_lines_with_rapidocr,
     recover_toc_page_lines,
     resolve_plate_orientation_dual_angle,
+    should_escalate_hybrid_page,
 )
 from .structure import (
     BookMetadata,
@@ -82,6 +84,7 @@ from .structure import (
 from .validator import validate_epub
 from .vision import (
     detect_orientation_osd,
+    estimate_and_deskew,
     normalize_background_gray,
     render_page_rgb,
     save_cover_image,
@@ -118,6 +121,62 @@ def _worker_hybrid_masked_ocr(
         rgb240, used_boxes, ref_w, ref_h, pw_pt, ph_pt, lang=lang, is_narrow_side_col=is_narrow
     )
     return pno, [asdict(l) for l in lines]
+
+
+_WORKER_NORMALIZER: SpanishNormalizer | None = None
+
+
+def _get_worker_normalizer() -> SpanishNormalizer:
+    global _WORKER_NORMALIZER
+    if _WORKER_NORMALIZER is None:
+        _WORKER_NORMALIZER = SpanishNormalizer(enable_symspell=False)
+    return _WORKER_NORMALIZER
+
+
+def _worker_hybrid_rapidocr_escalate(
+    args: tuple[str, int, list[list[int]], int, int, float, float, list[dict[str, Any]]]
+) -> tuple[int, list[dict[str, Any]], dict[str, Any] | None]:
+    """Parallel Stage-2 RapidOCR + token-level consensus worker (KI-04 / KI-08)."""
+    os.environ["OMP_THREAD_LIMIT"] = "1"
+    os.environ["PDF2EPUB_ORT_THREADS"] = "1"
+    pdf_path, pno, fig_bboxes, lw, lh, pw_pt, ph_pt, line_dicts = args
+    lines = [LineBox(**ld) for ld in line_dicts]
+    norm = _get_worker_normalizer()
+    doc = open_pdf(pdf_path)
+    try:
+        rgb_esc = render_page_rgb(doc, pno - 1, dpi=220)
+    finally:
+        doc.close()
+    eh, ew = rgb_esc.shape[:2]
+    sx_e, sy_e = ew / max(1.0, float(lw)), eh / max(1.0, float(lh))
+    masked_esc = rgb_esc.copy()
+    for x0, y0, x1, y1 in fig_bboxes:
+        masked_esc[
+            max(0, int(y0 * sy_e)) : min(eh, int(y1 * sy_e)),
+            max(0, int(x0 * sx_e)) : min(ew, int(x1 * sx_e)),
+        ] = 255
+    win_lines, ev = escalate_masked_lines_with_rapidocr(
+        masked_esc, pw_pt, ph_pt, lines, norm, pdf_page=pno
+    )
+    return pno, [asdict(l) for l in win_lines], ev
+
+
+def _worker_toc_recover(
+    args: tuple[str, int, float, float, list[dict[str, Any]], str]
+) -> tuple[int, list[dict[str, Any]], dict[str, Any] | None]:
+    """Parallel multi-page TOC 2-stage recovery worker (KI-03 / KI-08)."""
+    os.environ["OMP_THREAD_LIMIT"] = "1"
+    os.environ["PDF2EPUB_ORT_THREADS"] = "1"
+    pdf_path, pno, pw, ph, line_dicts, lang = args
+    lines = [LineBox(**ld) for ld in line_dicts]
+    norm = _get_worker_normalizer()
+    doc = open_pdf(pdf_path)
+    try:
+        rgb_toc = render_page_rgb(doc, pno - 1, dpi=220)
+    finally:
+        doc.close()
+    win_lns, ev = recover_toc_page_lines(rgb_toc, pw, ph, lines, norm, lang=lang, pdf_page=pno)
+    return pno, [asdict(l) for l in win_lns], ev
 
 
 def _enrich_metadata_from_title_and_colophon(
@@ -265,20 +324,24 @@ def _detect_chapter_heading(text: str) -> tuple[bool, str, str | None]:
     return False, "", None
 
 
+_SUP_TO_ASCII = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")
+
+
 def _link_inline_footnotes(
     text: str,
     pdf_page: int,
     available_labels: set[str],
     linked_keys: set[tuple[int, str]],
 ) -> str:
-    """Escape text and safely link matching inline footnote callout digits to `<aside>` IDs."""
+    """Escape text and safely link matching inline footnote callouts (ASCII or Unicode superscripts)."""
     if not available_labels:
         return _esc(text)
     out_parts: list[str] = []
     pos = 0
-    pat = re.compile(r"(?<=[.,;:»”\"')a-záéíóúüñ])(\d{1,2})(?=[\s.,;:»”\"')])")
+    pat = re.compile(r"(?<=[.,;:»”\"\')*?!a-záéíóúüñA-ZÁÉÍÓÚÜÑ])([⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}|\d{1,3})(?=[\s.,;:»”\"\')!?]|$)")
     for m in pat.finditer(text):
-        lbl = m.group(1)
+        raw_lbl = m.group(1)
+        lbl = raw_lbl.translate(_SUP_TO_ASCII)
         key = (pdf_page, lbl)
         if lbl in available_labels and key not in linked_keys:
             out_parts.append(_esc(text[pos : m.start()]))
@@ -290,6 +353,239 @@ def _link_inline_footnotes(
             pos = m.end()
     out_parts.append(_esc(text[pos:]))
     return "".join(out_parts)
+
+
+def resolve_toc_chapter_links(
+    toc_entries: list[TocEntry],
+    emitted_chapters: list[tuple[str, str, list[int]]],
+) -> list[str]:
+    """Resolve `original_index.xhtml` entries to emitted spine chapter filenames (KI-03).
+
+    Priority order:
+    1. Exact `CAPÍTULO N` / Roman numeral match constrained to the monotonic neighborhood
+       (never jumping across the book due to an OCR numeral collision or mis-OCR'd TOC page)
+    2. Printed-page proximity (`abs(ch_start_pg - toc_pg) <= 3` or `toc_pg in ch_pages`) —
+       excluding front-matter `Prólogo`/`Introducción` for `CAPÍTULO` entries, filtering
+       out 4-digit year outliers (`> 1200`) from chapter page spans, and enforcing a strict
+       monotonic window guard on long chapter lists
+    3. Monotonic chapter-number interpolation between resolved `N-1` and `N+1` neighbors
+    4. Page-guarded & monotonic-guarded fuzzy title fallback (`token_set_ratio >= 82.0`).
+    """
+    from rapidfuzz import fuzz
+
+    if not toc_entries or not emitted_chapters:
+        return ["" for _ in toc_entries]
+
+    n_ch = len(emitted_chapters)
+    is_long_book = n_ch >= 20
+
+    ch_info: list[dict[str, Any]] = []
+    for idx, (fn_ch, ch_t, pgs) in enumerate(emitted_chapters):
+        # Filter out implausible printed-page outliers (e.g. 4-digit years like 1934)
+        valid_pgs = sorted({p for p in pgs if p is not None and 1 <= p <= 1200})
+
+        mc = re.match(r"^CAP[IÍ]TULO\s+(PRIMERO|[IVXLCDM]+)\b", ch_t.strip(), re.I)
+        mr = re.match(r"^([IVX]{1,4})\.\s+", ch_t.strip())
+        num_val = None
+        if mc:
+            k = "I" if mc.group(1).upper() == "PRIMERO" else mc.group(1).upper()
+            num_val = roman_to_int(k)
+        elif mr:
+            num_val = roman_to_int(mr.group(1).upper())
+
+        is_front_matter = bool(
+            idx == 0 and re.match(r"^(?:pr[oó]logo|introducci[oó]n|inicio|presentaci[oó]n)\b", ch_t.strip(), re.I)
+        )
+        ch_info.append({
+            "idx": idx,
+            "filename": fn_ch,
+            "title": ch_t,
+            "pages": valid_pgs,
+            "start_pg": valid_pgs[0] if valid_pgs else None,
+            "end_pg": valid_pgs[-1] if valid_pgs else None,
+            "num": num_val,
+            "is_front_matter": is_front_matter,
+        })
+
+    def _entry_num(title: str) -> int | None:
+        mt = re.search(r"\bCAP[IÍrR]{1,3}TUL[O0]\s+(PRIMERO|[IVXLCDM]+)\b", title.strip(), re.I)
+        if mt:
+            k = "I" if mt.group(1).upper() == "PRIMERO" else mt.group(1).upper()
+            return roman_to_int(k)
+        mr = re.match(r"^([IVX]{1,4})\.\s+", title.strip())
+        if mr:
+            return roman_to_int(mr.group(1).upper())
+        return None
+
+    def _is_capitulo_entry(title: str) -> bool:
+        return bool(re.search(r"\bCAP[IÍrR]{1,3}TUL[O0]\b", title.strip(), re.I))
+
+    resolved_idx: list[int | None] = [None] * len(toc_entries)
+    last_ch_idx = -1
+
+    # Pass 1: Exact numeral + printed-page proximity with monotonic guard
+    for ti, te in enumerate(toc_entries):
+        t_num = _entry_num(te.title)
+        t_pg = te.printed_page
+        is_cap = _is_capitulo_entry(te.title)
+        expected_idx = (last_ch_idx + 1) if last_ch_idx >= 0 else ti
+
+        best_c: int | None = None
+        # Tier 1: Exact numeral match inside monotonic neighborhood
+        if t_num is not None:
+            num_cands = [c for c in ch_info if c["num"] == t_num and not (is_cap and c["is_front_matter"])]
+            if is_long_book and last_ch_idx >= 0:
+                num_cands = [c for c in num_cands if -2 <= (c["idx"] - expected_idx) <= 18]
+            elif is_long_book:
+                num_cands = [c for c in num_cands if not (abs(t_num - (c["idx"] + 1)) > 20 and (c["idx"] + 1) > 25)]
+
+            if num_cands:
+                if t_pg is not None:
+                    pg_ok = [
+                        c for c in num_cands
+                        if c["start_pg"] is None
+                        or abs(c["start_pg"] - t_pg) <= 4
+                        or (c["start_pg"] <= t_pg <= (c["end_pg"] or c["start_pg"]))
+                    ]
+                    if pg_ok:
+                        best_c = min(
+                            pg_ok,
+                            key=lambda c: (abs((c["start_pg"] or t_pg) - t_pg), abs(c["idx"] - expected_idx)),
+                        )["idx"]
+                    elif is_long_book:
+                        # Exact numeral right in the local monotonic neighborhood (handles mis-OCR'd toc-pg like 415 on LXVII)
+                        local_c = min(num_cands, key=lambda c: abs(c["idx"] - expected_idx))
+                        if abs(local_c["idx"] - expected_idx) <= 6:
+                            best_c = local_c["idx"]
+                else:
+                    best_c = min(num_cands, key=lambda c: abs(c["idx"] - expected_idx))["idx"]
+
+        # Tier 2: Printed-page proximity (`abs(ch_start_pg - toc_pg) <= 3` or `toc_pg` in chapter range)
+        if best_c is None and t_pg is not None:
+            prox_cands: list[tuple[int, int, float, int]] = []
+            for c in ch_info:
+                if is_cap and c["is_front_matter"]:
+                    continue
+                if c["start_pg"] is None:
+                    continue
+                dist = abs(c["start_pg"] - t_pg)
+                in_span = c["start_pg"] <= t_pg <= (c["end_pg"] or c["start_pg"])
+                if not (dist <= 3 or (in_span and dist <= 5)):
+                    continue
+                if is_long_book and last_ch_idx >= 0:
+                    # Hard monotonic window: a mis-OCR'd toc-pg cannot jump backward >2 or forward >10 chapters
+                    if c["idx"] < last_ch_idx - 2 or (c["idx"] - expected_idx) > 10:
+                        continue
+                sim = float(fuzz.token_set_ratio(te.title.lower(), c["title"].lower()))
+                mono_pen = 0 if c["idx"] >= last_ch_idx else 1
+                prox_cands.append((mono_pen, dist, -sim, c["idx"]))
+            if prox_cands:
+                prox_cands.sort()
+                best_c = prox_cands[0][3]
+
+        if best_c is not None:
+            resolved_idx[ti] = best_c
+            if best_c >= last_ch_idx:
+                last_ch_idx = best_c
+
+    # Pass 2: Monotonic chapter-number interpolation (if N-1 -> ch_k and N+1 -> ch_{k+2}, then N -> ch_{k+1})
+    for ti, te in enumerate(toc_entries):
+        if resolved_idx[ti] is not None:
+            continue
+        t_num = _entry_num(te.title)
+        if t_num is None:
+            continue
+        prev_ci = resolved_idx[ti - 1] if ti > 0 else None
+        next_ci = resolved_idx[ti + 1] if ti + 1 < len(toc_entries) else None
+        if prev_ci is not None and next_ci is not None and next_ci - prev_ci == 2:
+            mid_ci = prev_ci + 1
+            mid_c = ch_info[mid_ci]
+            if not (_is_capitulo_entry(te.title) and mid_c["is_front_matter"]):
+                resolved_idx[ti] = mid_ci
+
+    # Pass 3: Page-guarded & monotonic-guarded fuzzy title fallback
+    for ti, te in enumerate(toc_entries):
+        if resolved_idx[ti] is not None or len(te.title) < 12:
+            continue
+        is_cap = _is_capitulo_entry(te.title)
+        prev_anchor = next((resolved_idx[j] for j in range(ti - 1, -1, -1) if resolved_idx[j] is not None), None)
+        next_anchor = next((resolved_idx[j] for j in range(ti + 1, len(toc_entries)) if resolved_idx[j] is not None), None)
+        best_sc, best_ci = 0.0, None
+        for c in ch_info:
+            if is_cap and c["is_front_matter"]:
+                continue
+            if is_long_book:
+                if prev_anchor is not None and c["idx"] < prev_anchor - 2:
+                    continue
+                if next_anchor is not None and c["idx"] > next_anchor + 2:
+                    continue
+            if te.printed_page is not None and c["start_pg"] is not None:
+                if abs(c["start_pg"] - te.printed_page) > 6 and not (c["start_pg"] <= te.printed_page <= (c["end_pg"] or c["start_pg"])):
+                    continue
+            sc = float(fuzz.token_set_ratio(te.title.lower(), c["title"].lower()))
+            if sc > best_sc:
+                best_sc, best_ci = sc, c["idx"]
+        if best_sc >= 82.0 and best_ci is not None:
+            resolved_idx[ti] = best_ci
+
+    return [ch_info[ci]["filename"] if ci is not None else "" for ci in resolved_idx]
+
+
+def compute_inset_anchor_index(
+    fig: ExtractedFigure,
+    paras: list[CleanParagraph],
+    img_w: int,
+    img_h: int,
+    width_pt: float,
+    height_pt: float,
+) -> int:
+    """Compute exact paragraph insertion index (0..len(paras)) for an inset figure via bbox y-coordinates (KI-05).
+
+    Maps `PP_DOC_LAYOUTV3` figure `[x0, y0, x1, y1]` pixels to PDF points and compares against
+    each paragraph's `[y0, y1]` (respecting 2-column reading order when paragraphs carry x-coords).
+    Falls back to `max(1, len(paras) // 2)` only when paragraph coordinates are unavailable.
+    """
+    if not paras:
+        return 0
+    if img_h <= 0 or height_pt <= 0 or all(p.y0 is None or p.y1 is None for p in paras):
+        return max(1, len(paras) // 2)
+
+    sx = width_pt / max(1.0, float(img_w))
+    sy = height_pt / max(1.0, float(img_h))
+    fx0 = fig.bbox_px[0] * sx
+    fy0 = fig.bbox_px[1] * sy
+    fx1 = fig.bbox_px[2] * sx
+    fy1 = fig.bbox_px[3] * sy
+    f_xc = 0.5 * (fx0 + fx1)
+    f_yc = 0.5 * (fy0 + fy1)
+
+    # Check if paragraphs are organized into two distinct columns (left col followed by right col)
+    mid_x = 0.5 * width_pt
+    para_cols = [
+        (0 if (p.x0 is not None and p.x1 is not None and 0.5 * (p.x0 + p.x1) < mid_x) else 1)
+        for p in paras
+    ]
+    has_two_cols = (0 in para_cols) and (1 in para_cols)
+    fig_col = 0 if f_xc < mid_x else 1
+
+    # If figure sits strictly above the first paragraph in its column, place before it (index 0 for col 0)
+    best_after = 0
+    for idx, p in enumerate(paras):
+        if p.y0 is None or p.y1 is None:
+            continue
+        p_yc = 0.5 * (p.y0 + p.y1)
+        if has_two_cols:
+            p_col = para_cols[idx]
+            if p_col < fig_col:
+                best_after = idx + 1
+                continue
+            if p_col > fig_col:
+                break
+        if p_yc <= f_yc or p.y1 <= fy1:
+            best_after = idx + 1
+        else:
+            break
+    return max(0, min(len(paras), best_after))
 
 
 def _render_paragraphs_html(
@@ -601,6 +897,42 @@ def convert_reflowable_book(
         cleaned_pages, offset = clean_pages_and_infer_offset(ocr_pages, normalizer, is_two_col_book=is_two_col)
         print(f"  [Layout] Inferred PDF->printed offset = {offset}", flush=True)
 
+        # Superscript-aware footnote callout recovery (KI-09): only inspects pages with unmatched footnotes
+        sup_recovered_pages = 0
+        sup_callouts_injected = 0
+        for cp in cleaned_pages:
+            if not cp.footnotes or cp.pdf_page not in ocr_pages:
+                continue
+            fn_nums = {fn.footnote_num for fn in cp.footnotes if fn.footnote_num}
+            if not fn_nums:
+                continue
+            body_blob = " ".join(p.text for p in cp.body_paragraphs)
+            matched_in_text = {
+                m.group(1).translate(_SUP_TO_ASCII)
+                for m in re.finditer(r"(?<=[.,;:»”\"\')*?!a-záéíóúüñA-ZÁÉÍÓÚÜÑ])([⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}|\d{1,3})(?=[\s.,;:»”\"\')!?]|$)", body_blob)
+            }
+            missing_nums = fn_nums - matched_in_text
+            if not missing_nums:
+                continue
+            res_p = ocr_pages[cp.pdf_page]
+            rgb_fn = render_page_rgb(doc, cp.pdf_page - 1, dpi=dpi)
+            gray_fn = normalize_background_gray(rgb_fn, sigma=31.0, suppress_bleed=True, bleed_strength=bleed_strength)
+            if abs(getattr(res_p, "deskew_angle", 0.0) or 0.0) >= 0.05:
+                gray_fn, _ = estimate_and_deskew(gray_fn, max_angle=3.0, step=0.25)
+            new_lines, n_inj = detect_superscript_callouts_in_page(
+                gray_fn, res_p.lines, res_p.width, res_p.height, missing_nums, lang="spa"
+            )
+            if n_inj > 0:
+                res_p.lines = new_lines
+                sup_recovered_pages += 1
+                sup_callouts_injected += n_inj
+        if sup_callouts_injected > 0:
+            cleaned_pages, offset = clean_pages_and_infer_offset(ocr_pages, normalizer, is_two_col_book=is_two_col)
+            print(
+                f"  [Footnotes] Recovered {sup_callouts_injected} dropped superscript callouts across {sup_recovered_pages} pages",
+                flush=True,
+            )
+
         col_pages = {
             p.pdf_page: ocr_pages[p.pdf_page].plain_text()
             for p in forensics.pages
@@ -663,6 +995,25 @@ def convert_reflowable_book(
                         toc_rec_map[int(rec["pdf_page"])] = rec
                     except Exception:
                         continue
+            toc_todo = [(pno, lns, pw) for pno, lns, pw in toc_pages_info if pno not in toc_rec_map]
+            fresh_toc_res: dict[int, tuple[list[LineBox], dict[str, Any] | None]] = {}
+            if len(toc_todo) >= 2:
+                toc_workers = max(1, min(workers, 4, len(toc_todo)))
+                toc_jobs = [
+                    (str(pdf_path), pno, pw, toc_heights[pno], [asdict(x) for x in lns], "spa")
+                    for pno, lns, pw in toc_todo
+                ]
+                with ProcessPoolExecutor(max_workers=toc_workers) as pool:
+                    for pno_r, l_dicts, ev_r in pool.map(_worker_toc_recover, toc_jobs):
+                        fresh_toc_res[pno_r] = ([LineBox(**x) for x in l_dicts], ev_r)
+            elif len(toc_todo) == 1:
+                pno, lns, pw = toc_todo[0]
+                rgb_toc = render_page_rgb(doc, pno - 1, dpi=220)
+                win_lns, ev = recover_toc_page_lines(
+                    rgb_toc, pw, toc_heights[pno], lns, normalizer, lang="spa", pdf_page=pno
+                )
+                fresh_toc_res[pno] = (win_lns, ev)
+
             updated_toc_info: list[tuple[int, list[LineBox], float]] = []
             for pno, lns, pw in toc_pages_info:
                 if pno in toc_rec_map:
@@ -672,10 +1023,7 @@ def convert_reflowable_book(
                     if rec.get("event"):
                         recovery_events.append(rec["event"])
                     continue
-                rgb_toc = render_page_rgb(doc, pno - 1, dpi=220)
-                win_lns, ev = recover_toc_page_lines(
-                    rgb_toc, pw, toc_heights[pno], lns, normalizer, lang="spa", pdf_page=pno
-                )
+                win_lns, ev = fresh_toc_res[pno]
                 updated_toc_info.append((pno, win_lns, pw))
                 if ev:
                     recovery_events.append(ev)
@@ -872,14 +1220,14 @@ def convert_reflowable_book(
 
         seen_pl: set[int] = set()
         footnote_links_created = 0
-        emitted_chapters_meta: list[tuple[str, str]] = []
+        emitted_chapters_meta: list[tuple[str, str, list[int]]] = []
         for idx, s in enumerate(merged_secs, start=1):
             fname = f"ch_{idx:03d}.xhtml"
             cid = f"ch-{idx:03d}"
             body_html, n_fn_links = _render_paragraphs_html(s["paras"], s["footnotes"], s.get("plates"))
             footnote_links_created += n_fn_links
             chapters.append(EpubChapter(id=cid, filename=fname, title=s["title"], body_html=body_html))
-            emitted_chapters_meta.append((fname, s["title"]))
+            emitted_chapters_meta.append((fname, s["title"], list(s["printed_pages"])))
             nav_entries.append((strip_leader_noise(s["title"])[:120], fname, 1))
             for pg in s["printed_pages"]:
                 if pg not in seen_pl and f'id="pg_{pg}"' in body_html:
@@ -889,37 +1237,11 @@ def convert_reflowable_book(
         toc_landmark_href = "synopsis.xhtml"
         toc_links_created = 0
         if toc_entries:
-            from rapidfuzz import fuzz
-
-            chap_by_num: dict[str, tuple[int, str]] = {}
-            for ch_idx, (fn_ch, ch_t) in enumerate(emitted_chapters_meta, start=1):
-                mc = re.match(r"^CAP[IÍ]TULO\s+(PRIMERO|[IVXLCDM]+)\b", ch_t.strip(), re.I)
-                if mc:
-                    key_c = "I" if mc.group(1).upper() == "PRIMERO" else mc.group(1).upper()
-                    # Reject obvious OCR numeral collisions (e.g. `CAPÍTULO II` appearing at ch_051 instead of near start!)
-                    r_val = roman_to_int(key_c)
-                    if r_val is not None and abs(r_val - ch_idx) > 20 and ch_idx > 25:
-                        continue
-                    chap_by_num.setdefault(key_c, (ch_idx, fn_ch))
-
+            resolved_hrefs = resolve_toc_chapter_links(toc_entries, emitted_chapters_meta)
             orig_toc_html = ['    <section><h1>Índice original de la edición</h1><ul class="toc-list">']
-            for te in toc_entries:
+            for te, target_href in zip(toc_entries, resolved_hrefs):
                 cls = ' class="lvl2"' if te.level == 2 else ""
                 pg_str = f'<span class="toc-pg">{te.printed_page}</span>' if te.printed_page else ""
-                target_href = ""
-                mt = re.match(r"^CAP[IÍ]TULO\s+(PRIMERO|[IVXLCDM]+)\b", te.title.strip(), re.I)
-                if mt:
-                    kc = "I" if mt.group(1).upper() == "PRIMERO" else mt.group(1).upper()
-                    pair = chap_by_num.get(kc)
-                    target_href = pair[1] if pair else ""
-                if not target_href and len(te.title) >= 12:
-                    best_sc, best_fn = 0.0, ""
-                    for fn_ch, ch_t in emitted_chapters_meta:
-                        sc = float(fuzz.token_set_ratio(te.title.lower(), ch_t.lower()))
-                        if sc > best_sc:
-                            best_sc, best_fn = sc, fn_ch
-                    if best_sc >= 82.0:
-                        target_href = best_fn
                 if target_href:
                     toc_links_created += 1
                     orig_toc_html.append(f'      <li{cls}><a href="{_esc(target_href)}">{_esc(te.title)}</a>{pg_str}</li>')
@@ -1206,24 +1528,43 @@ def convert_hybrid_illustrated_book(
                         if done_b % 50 == 0 or done_b == len(ocr_jobs):
                             print(f"    [Hybrid Phase B] {done_b}/{len(ocr_jobs)} OCR'd", flush=True)
 
+                # Collect flagged pages for parallel Stage-2 RapidOCR + token-level consensus
+                esc_jobs: list[tuple[str, int, list[list[int]], int, int, float, float, list[dict[str, Any]]]] = []
+                for pno, m_info in sorted(meta_by_pno.items()):
+                    pw_pt, ph_pt, lw, lh, _is_two_col, figures, _cap_boxes, _lmode = m_info
+                    lines = ocr_out.get(pno, [])
+                    if not lines:
+                        continue
+                    if should_escalate_hybrid_page(lines, normalizer):
+                        esc_jobs.append((
+                            str(pdf_path), pno, [fg.bbox_px for fg in figures], lw, lh,
+                            pw_pt, ph_pt, [asdict(l) for l in lines],
+                        ))
+
+                esc_results: dict[int, tuple[list[LineBox], dict[str, Any] | None]] = {}
+                if esc_jobs:
+                    esc_workers = max(1, min(workers, 4, len(esc_jobs)))
+                    print(
+                        f"  [Hybrid] Stage-2 RapidOCR consensus on {len(esc_jobs)} flagged pages (workers={esc_workers})...",
+                        flush=True,
+                    )
+                    if esc_workers > 1:
+                        with ProcessPoolExecutor(max_workers=esc_workers) as pool:
+                            futs_e = [pool.submit(_worker_hybrid_rapidocr_escalate, ej) for ej in esc_jobs]
+                            for fut_e in as_completed(futs_e):
+                                p_e, l_dicts_e, ev_e = fut_e.result()
+                                esc_results[p_e] = ([LineBox(**ld) for ld in l_dicts_e], ev_e)
+                    else:
+                        for ej in esc_jobs:
+                            p_e, l_dicts_e, ev_e = _worker_hybrid_rapidocr_escalate(ej)
+                            esc_results[p_e] = ([LineBox(**ld) for ld in l_dicts_e], ev_e)
+
                 for pno, m_info in sorted(meta_by_pno.items()):
                     pw_pt, ph_pt, lw, lh, is_two_col, figures, cap_boxes, lmode = m_info
-                    lines = ocr_out.get(pno, [])
-                    rec_ev = None
-                    if lines:
-                        t_txt = "\n".join(l.text for l in lines)
-                        t_cf = sum(l.conf for l in lines) / len(lines)
-                        if t_cf < 89.0 or normalizer.dict_hit_rate(t_txt) < 0.84:
-                            rgb_esc = render_page_rgb(doc, pno - 1, dpi=220)
-                            eh, ew = rgb_esc.shape[:2]
-                            sx_e, sy_e = ew / max(1.0, float(lw)), eh / max(1.0, float(lh))
-                            masked_esc = rgb_esc.copy()
-                            for fg in figures:
-                                x0, y0, x1, y1 = fg.bbox_px
-                                masked_esc[max(0, int(y0 * sy_e)) : min(eh, int(y1 * sy_e)), max(0, int(x0 * sx_e)) : min(ew, int(x1 * sx_e))] = 255
-                            lines, rec_ev = escalate_masked_lines_with_rapidocr(
-                                masked_esc, pw_pt, ph_pt, lines, normalizer, pdf_page=pno
-                            )
+                    if pno in esc_results:
+                        lines, rec_ev = esc_results[pno]
+                    else:
+                        lines, rec_ev = ocr_out.get(pno, []), None
                     hres = HybridPageResult(
                         pdf_page=pno, width_pt=round(pw_pt, 1), height_pt=round(ph_pt, 1),
                         img_w=lw, img_h=lh, is_two_col=is_two_col, figures=figures,
@@ -1386,40 +1727,52 @@ def convert_hybrid_illustrated_book(
                 is_short_caption_only = bool(page_figs) and len(body_text) <= 260 and len(paras) <= 2
 
                 emitted_pb = False
-                inset_split_idx: int | None = None
-                if (
-                    not is_short_caption_only
-                    and len(page_figs) == 1
-                    and not page_figs[0].is_panorama
-                    and len(paras) >= 2
-                    and (page_figs[0].width / max(1.0, float(hres.img_w))) < 0.62
-                ):
-                    inset_split_idx = max(1, len(paras) // 2)
+                inset_anchors: dict[int, list[ExtractedFigure]] = {}
+                remaining_figs: list[ExtractedFigure] = []
+                if not is_short_caption_only and paras:
+                    for fg in page_figs:
+                        if (not fg.is_panorama) and (fg.width / max(1.0, float(hres.img_w))) < 0.62:
+                            anchor_idx = compute_inset_anchor_index(
+                                fg, paras, hres.img_w, hres.img_h, hres.width_pt, hres.height_pt
+                            )
+                            inset_anchors.setdefault(anchor_idx, []).append(fg)
+                        else:
+                            remaining_figs.append(fg)
+                else:
+                    remaining_figs = list(page_figs)
+
+                def _emit_inset_figs(slot_idx: int) -> None:
+                    nonlocal fig_counter, emitted_pb
+                    for fg in inset_anchors.get(slot_idx, []):
+                        fig_counter += 1
+                        fpath = fig_dir / fg.filename
+                        if fpath.exists():
+                            aid = f"hyb-fig-{fig_counter:03d}"
+                            href = f"images/{fg.filename}"
+                            assets.append(EpubAsset(id=aid, href=href, media_type="image/jpeg", data=fpath.read_bytes()))
+                            cap = f"Figura {fig_counter} (p. {printed_pg})."
+                            tag_pb_in = pb if not emitted_pb else ""
+                            if tag_pb_in:
+                                emitted_pb = True
+                            parts.append(f'    <p class="plate-ref">{tag_pb_in}[Figura {fig_counter} · p. {printed_pg}]</p>')
+                            parts.append(
+                                f'    <figure class="plate-figure inset">'
+                                f'<img src="{_esc(href)}" alt="{_esc(cap)}"/>'
+                                f'<figcaption class="caption">{_esc(cap)}</figcaption></figure>'
+                            )
 
                 if paras and not is_short_caption_only:
+                    _emit_inset_figs(0)
                     for p_i, para in enumerate(paras):
                         tag_pb = pb if not emitted_pb else ""
                         emitted_pb = True
                         cls = ' class="first"' if p_i == 0 else ""
                         parts.append(f"    <p{cls}>{tag_pb}{_esc(para.text)}</p>")
                         total_body_words += len(para.text.split())
-                        if inset_split_idx is not None and (p_i + 1) == inset_split_idx:
-                            fg = page_figs[0]
-                            fig_counter += 1
-                            fpath = fig_dir / fg.filename
-                            if fpath.exists():
-                                aid = f"hyb-fig-{fig_counter:03d}"
-                                href = f"images/{fg.filename}"
-                                assets.append(EpubAsset(id=aid, href=href, media_type="image/jpeg", data=fpath.read_bytes()))
-                                cap = f"Figura {fig_counter} (p. {printed_pg})."
-                                parts.append(f'    <p class="plate-ref">[Figura {fig_counter} · p. {printed_pg}]</p>')
-                                parts.append(
-                                    f'    <figure class="plate-figure inset">'
-                                    f'<img src="{_esc(href)}" alt="{_esc(cap)}"/>'
-                                    f'<figcaption class="caption">{_esc(cap)}</figcaption></figure>'
-                                )
+                        _emit_inset_figs(p_i + 1)
 
-                if page_figs and inset_split_idx is None:
+                page_figs = remaining_figs
+                if page_figs:
                     if not is_short_caption_only and paras:
                         label_range = (
                             f"pp. {page_figs[0].pdf_pages[0]}–{page_figs[0].pdf_pages[1]}"
@@ -1517,7 +1870,7 @@ def _redact_report_paths(obj: Any) -> Any:
         out = {}
         for k, v in obj.items():
             if k in ("path", "json_report") and isinstance(v, str) and ("/" in v or "\\" in v):
-                out[k] = Path(v).name
+                out[k] = v.replace("\\", "/").rsplit("/", 1)[-1]
             else:
                 out[k] = _redact_report_paths(v)
         return out

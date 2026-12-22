@@ -1,4 +1,24 @@
-# Known Issues, v0.4.0 Empirical Scorecard & v0.5 Recommendations
+# Known Issues, v0.5.0 Verification & Remaining Roadmap
+
+## v0.5.0 Resolved Items (Verified on Reference Corpus & Live OCR)
+
+1. **Cross-engine token-level consensus + ORT thread cap (`p. 6` & `p. 9`):** Fixed via `fuse_cross_engine_lines()` with same-baseline fragment merging, stray isolated-consonant penalty, column-aware `after_sample`, tightened Stage-2 trigger (`64/214` cache / `87/237` live hybrid vs `166/214` draft), and `PDF2EPUB_ORT_THREADS=1` inside parallel worker pools. Fresh full-corpus *México* hybrid run finished in **`537.4s`** (`Stage-2 ~194s`, down from `~681s` draft / `1,061.0s` total) with **`50,429` selectable words** (`+250` over `v0.4.0`), `p. 6` (`Francisco I. Madero`, `magueyes`, `retórica`) and `p. 9` (`fotografía y revolución`, stray `r` removed) both repaired, and `1` remaining running footer leak (`72 México: fotografía y revolución P.`).
+2. **Printed-page proximity + monotonic chapter linking:** *Historia verdadera* now links **190/201 fresh** (**196/209** on the cached `v0.4` TOC snapshot) with **0 local-median outliers** (no `CAPÍTULO III -> ch_001` misfire); *Crónica del poder* links **7/7** without truncating 120-page chapters.
+3. **Superscript-aware footnote callout detection:** Deskews `gray_fn` to OCR line coordinates, clusters multi-digit upper-zone CCs strictly above baseline ink, gates with `image_to_data` confidence (`>= 65`), and extends `_link_inline_footnotes()` lookbehind to `*`, `?`, `!` and 1–3 digits. Verified live on the full corpus: *Historia verdadera* recovered `16` superscripts across `13` pages and linked **`13/57` footnotes** (with `p. 12`/`p. 50` FPs eliminated; spot-checked matches on `p. 16`, `p. 17`, `p. 67`, `p. 81`, `p. 85`, `p. 92`, `p. 123`, `p. 159`, `p. 211`, `p. 288` all genuine); *Crónica del poder* linked **`2/2`**.
+4. **Edge-preserving panoramic seam equalization:** Strictly-brightening curved spine-shadow lift with bilateral vertical smoothing reduces seam jumps across all 8 real panoramic spreads while keeping bright-sky brightness drop `<= 14.3` gray levels vs raw halves (verified visually on `pano_004_005`, `pano_006_007`, `pano_024_025`, and `pano_082_083` — zero dark-sky halos).
+5. **Exact `y`-coordinate inset anchoring:** Verified on real `p. 47` (`pg_45`), placing `[Figura 24 · p. 45]` directly after *"...anuncio publicitario de Kodak"*; total inline insets increased **`20 → 49`**.
+6. **ONNX GPU provider wiring (`RapidLayoutInput`):** Passes `engine_cfg={"use_cuda": True}` / `{"use_dml": True}` instead of invalid top-level kwargs and emits a `RuntimeWarning` on CPU fallback.
+7. **Lossless `native_separated` XObjects + cross-platform path redaction:** Added `FlateDecode`/`DeviceCMYK`/`/SMask` alpha compositing and Windows/POSIX path redaction in `report.json`.
+
+## Remaining Open Items (v0.6+)
+
+- **Real born-digital `native_separated` corpus test & packaging:** Validate `extract_native_page_images()` against real multi-column born-digital PDFs, externalize language/publisher YAML profiles, and evaluate standalone packaging / review UI.
+- **Physical scan anomalies (cannot be solved by OCR alone):** Missing leaves, publisher-printed ISBN checksum typos (flagged in provenance), dual printing ISBNs, and severe 3D paperback spine warps/cover stickers.
+
+---
+
+
+## Historical Archive: v0.4.0 Implementation Scorecard (Baseline Prior to v0.5.0)
 
 Candid evaluation of every feature attempted in `v0.4.0` across all three real-world archival reference books (public bibliographic titles and short illustrative OCR snippets only — zero copyrighted book dumps or local paths).
 

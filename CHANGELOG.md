@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0 — Cross-Engine Consensus, Monotonic TOC Linking, Superscript Recovery & Edge-Preserving Seam Blending
+
+### Added
+- **Cross-engine token-level consensus (`recovery.py`):** Aligns Tesseract and `RapidOCR` Latin `PP-OCRv5` lines via `rapidfuzz` (merging same-baseline split fragments first) and selects per-token / per-line Spanish dictionary + accent winners, penalizing stray isolated consonants (`"y r revolución"` on p. 9) while repairing faint-gray Tesseract artifacts (`"Francisco |. Madero"`, `"retónca"` on p. 6).
+- **Printed-page proximity + monotonic chapter linking (`pipeline.py`):** Resolves `original_index.xhtml` links via `abs(ch_printed_page - toc_printed_page) <= 3` with monotonic chapter-index guards and front-matter exclusion, lifting *Historia verdadera* TOC links to **190/201 fresh (`196/209` on cached TOC snapshot), 0 local-median outliers**, and *Crónica del poder* to **7/7**.
+- **Superscript-aware footnote callout recovery (`layout.py`, `recovery.py`, `pipeline.py`):** Deskews `gray_fn` to match OCR line boxes, inspects upper-zone connected components strictly above baseline ink, clusters multi-digit superscripts (`10`, `20`), gates digit OCR via `pytesseract.image_to_data` confidence (`>= 65`), and supports `*`/`?`/`!` lookbehind with 1–3 digit footnote IDs (`13/57` live `noteref` links on *Historia verdadera*, `2/2` on *Crónica del poder*).
+- **Edge-preserving panoramic seam equalization (`layout_onnx.py`):** Replaces flat scalar gain with a strictly-brightening curved spine-shadow lift plus edge-preserving bilateral vertical smoothing and dark-foreground halo floor (`max_sky_drop <= 14.3` across all 8 real panoramic spreads while reducing seam jumps).
+- **Exact `y`-coordinate inset anchoring (`pipeline.py`):** Maps narrow inset figure `y0/y1` bboxes onto exact `LineBox` paragraph boundaries instead of naive `len(paras) // 2`.
+- **Parallel Stage-2 `RapidOCR` & ONNX GPU provider wiring (`ocr.py`, `layout_onnx.py`, `pipeline.py`):** Caps ONNX Runtime `intra_op_num_threads=1` inside parallel workers to prevent CPU thread oversubscription, tightens Stage-2 trigger rate (`64/214` cache / `87/237` live hybrid vs `166/214` draft; fresh *México* runtime `537.4s`, `Stage-2 ~194s`), fixes `RapidLayoutInput` GPU configuration to pass `engine_cfg={"use_cuda": True}` / `{"use_dml": True}` with `RuntimeWarning` fallback, and formats `after_sample` in column reading order.
+- **Expanded `native_separated` XObject extractor (`pdf_backend.py`):** Supports `FlateDecode`, `DCTDecode`, `JPXDecode`, `DeviceCMYK`, and `/SMask` alpha compositing onto white.
+- **Cross-platform path redaction (`pipeline.py`):** Redacts both POSIX and Windows absolute paths to basenames inside `report.json`.
+- **12 new unit tests** (`48/48` passing).
+
 ## 0.4.0 — 2-Stage Cross-Family Recovery, TOC Links, Seam Blending & Parallel Hybrid OCR
 
 ### Added

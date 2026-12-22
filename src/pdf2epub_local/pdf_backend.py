@@ -280,6 +280,111 @@ def get_page_image_bounds_ok(res: Any) -> bool:
     return bool(res)
 
 
+def _apply_pdf_smask(pil_rgb: Any, attrs: dict[str, Any]) -> Any:
+    """Composite an Image XObject's `/SMask` soft-alpha stream onto a white background."""
+    from io import BytesIO
+    from PIL import Image
+
+    smask_ref = attrs.get("SMask")
+    if smask_ref is None:
+        return pil_rgb
+    smask_obj = resolve1(smask_ref)
+    if smask_obj is None or not hasattr(smask_obj, "get_data"):
+        return pil_rgb
+    try:
+        sm_raw = smask_obj.get_data()
+        sm_attrs = getattr(smask_obj, "attrs", {}) or {}
+        sw = int(resolve1(sm_attrs.get("Width", 0)) or 0)
+        sh = int(resolve1(sm_attrs.get("Height", 0)) or 0)
+        if not sm_raw or sw <= 0 or sh <= 0:
+            return pil_rgb
+        alpha = None
+        if sm_raw[:3] == b"\xff\xd8\xff" or sm_raw[:8] == b"\x89PNG\r\n\x1a\n" or sm_raw[:4] == b"jP  ":
+            alpha = Image.open(BytesIO(sm_raw)).convert("L")
+        elif len(sm_raw) == sw * sh:
+            alpha = Image.frombytes("L", (sw, sh), sm_raw)
+        if alpha is None:
+            return pil_rgb
+        if alpha.size != pil_rgb.size:
+            alpha = alpha.resize(pil_rgb.size, Image.Resampling.BILINEAR)
+        white_bg = Image.new("RGB", pil_rgb.size, (255, 255, 255))
+        return Image.composite(pil_rgb, white_bg, alpha)
+    except Exception:
+        return pil_rgb
+
+
+def _decode_pdf_image_stream(stream: Any, w: int, h: int, fallback_cs: Any = None) -> Any | None:
+    """Decode Flate/DCT/JPX/PNG/CMYK/Indexed Image XObject streams into a PIL RGB image."""
+    from io import BytesIO
+    from PIL import Image, ImageChops
+
+    try:
+        raw = stream.get_data()
+    except Exception:
+        return None
+    if not raw:
+        return None
+
+    attrs = getattr(stream, "attrs", {}) or {}
+    cs_raw = resolve1(attrs.get("ColorSpace")) or fallback_cs
+    cs_str = str(cs_raw or "").lower()
+    decode_arr = resolve1(attrs.get("Decode"))
+
+    pil_img = None
+    # 1. Direct encoded JPEG / JPEG2000 / PNG byte stream
+    if raw[:3] == b"\xff\xd8\xff" or raw[:8] == b"\x89PNG\r\n\x1a\n" or raw[:4] in (b"jP  ", b"\x00\x00\x00\x0c"):
+        try:
+            opened = Image.open(BytesIO(raw))
+            if opened.mode == "CMYK":
+                # Adobe CMYK JPEGs often specify `/Decode [1 0 1 0 1 0 1 0]`
+                if isinstance(decode_arr, list) and len(decode_arr) >= 8 and decode_arr[0] == 1 and decode_arr[1] == 0:
+                    opened = ImageChops.invert(opened)
+                pil_img = opened.convert("RGB")
+            elif opened.mode in ("RGBA", "LA"):
+                white_bg = Image.new("RGB", opened.size, (255, 255, 255))
+                rgba = opened.convert("RGBA")
+                white_bg.paste(rgba, mask=rgba.split()[-1])
+                pil_img = white_bg
+            else:
+                pil_img = opened.convert("RGB")
+        except Exception:
+            pil_img = None
+
+    # 2. Indexed palette color space (`[/Indexed /DeviceRGB maxval lookup_bytes]`)
+    if pil_img is None and isinstance(cs_raw, list) and len(cs_raw) >= 4 and "indexed" in str(cs_raw[0]).lower():
+        try:
+            lookup = resolve1(cs_raw[3])
+            pal_bytes = lookup.get_data() if hasattr(lookup, "get_data") else bytes(lookup)
+            if len(raw) == w * h and pal_bytes:
+                pal_img = Image.frombytes("P", (w, h), raw)
+                pal_list = list(pal_bytes[:768])
+                if len(pal_list) < 768:
+                    pal_list.extend([0] * (768 - len(pal_list)))
+                pal_img.putpalette(pal_list)
+                pil_img = pal_img.convert("RGB")
+        except Exception:
+            pil_img = None
+
+    # 3. Uncompressed / Flate-decoded raw pixel buffers (RGB, Gray, CMYK)
+    if pil_img is None:
+        try:
+            if len(raw) == w * h * 3:
+                pil_img = Image.frombytes("RGB", (w, h), raw)
+            elif len(raw) == w * h:
+                pil_img = Image.frombytes("L", (w, h), raw).convert("RGB")
+            elif len(raw) == w * h * 4 and ("cmyk" in cs_str or "iccbased" in cs_str or not cs_str):
+                cmyk_img = Image.frombytes("CMYK", (w, h), raw)
+                if isinstance(decode_arr, list) and len(decode_arr) >= 8 and decode_arr[0] == 1 and decode_arr[1] == 0:
+                    cmyk_img = ImageChops.invert(cmyk_img)
+                pil_img = cmyk_img.convert("RGB")
+        except Exception:
+            pil_img = None
+
+    if pil_img is None:
+        return None
+    return _apply_pdf_smask(pil_img, attrs)
+
+
 def extract_native_page_images(
     pdf_path: Path | str,
     page_index: int,
@@ -291,10 +396,10 @@ def extract_native_page_images(
 
     Uses `pdfminer.six` (MIT) to inspect `Do` placements via the page interpreter state
     so born-digital illustrated PDFs avoid ML layout segmentation altogether.
+    Supports Flate/DCT/JPX/PNG streams, DeviceRGB/DeviceGray/DeviceCMYK/Indexed colorspaces,
+    Adobe CMYK `/Decode` inversion, and `/SMask` soft-mask alpha compositing onto white.
     Returns list of `{filename, bbox_pt, width, height}`.
     """
-    from io import BytesIO
-    from PIL import Image
     from pdfminer.converter import PDFPageAggregator
     from pdfminer.layout import LTFigure, LTImage
 
@@ -304,38 +409,13 @@ def extract_native_page_images(
     def _walk_images(obj: Any, page_h: float) -> None:
         if isinstance(obj, LTImage):
             stream = obj.stream
-            raw = None
-            try:
-                raw = stream.get_data()
-            except Exception:
-                return
-            if not raw:
-                return
             try:
                 w, h = int(obj.srcsize[0]), int(obj.srcsize[1])
             except Exception:
                 w, h = 0, 0
             if w < min_px or h < min_px:
                 return
-            pil_img = None
-            # Direct JPEG/JPEG2000/PNG byte stream check first (lossless!)
-            if raw[:3] == b"\xff\xd8\xff" or raw[:8] == b"\x89PNG\r\n\x1a\n" or raw[:4] == b"jP  ":
-                try:
-                    pil_img = Image.open(BytesIO(raw)).convert("RGB")
-                except Exception:
-                    pil_img = None
-            if pil_img is None:
-                # Try raw uncompressed RGB/L/CMYK pixel buffer matching srcsize
-                try:
-                    cs_str = str(getattr(obj, "colorspace", "") or "").lower()
-                    if len(raw) == w * h * 3:
-                        pil_img = Image.frombytes("RGB", (w, h), raw)
-                    elif len(raw) == w * h:
-                        pil_img = Image.frombytes("L", (w, h), raw).convert("RGB")
-                    elif len(raw) == w * h * 4 and "cmyk" in cs_str:
-                        pil_img = Image.frombytes("CMYK", (w, h), raw).convert("RGB")
-                except Exception:
-                    pil_img = None
+            pil_img = _decode_pdf_image_stream(stream, w, h, fallback_cs=getattr(obj, "colorspace", None))
             if pil_img is None:
                 return
             idx = len(extracted) + 1

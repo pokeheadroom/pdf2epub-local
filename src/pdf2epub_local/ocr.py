@@ -37,22 +37,73 @@ _RAPIDOCR_ENGINE: Any = None
 _RAPIDOCR_CHECKED = False
 
 
-def get_optional_rapidocr() -> Any | None:
-    """Lazily initialize RapidOCR with Apache-2.0 Latin `PP-OCRv5` mobile model (preserves Spanish accents!)."""
+def detect_onnx_execution_providers() -> list[str]:
+    """Detect available ONNX Runtime execution providers in priority order (CUDA > DirectML > CoreML > CPU).
+
+    Respects `PDF2EPUB_ONNX_DEVICE` env var (`cpu`, `cuda`, `dml`, `auto`).
+    """
+    pref = os.environ.get("PDF2EPUB_ONNX_DEVICE", "auto").strip().lower()
+    if pref == "cpu":
+        return ["CPUExecutionProvider"]
+    try:
+        import onnxruntime as ort  # type: ignore
+
+        avail = list(ort.get_available_providers() or [])
+    except Exception:
+        return ["CPUExecutionProvider"]
+
+    if pref == "cuda" and "CUDAExecutionProvider" in avail:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    if pref in ("dml", "directml") and "DmlExecutionProvider" in avail:
+        return ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+    ordered: list[str] = []
+    for prov in ("CUDAExecutionProvider", "DmlExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider"):
+        if prov in avail:
+            ordered.append(prov)
+    return ordered or ["CPUExecutionProvider"]
+
+
+def get_optional_rapidocr(intra_op_num_threads: int | None = None) -> Any | None:
+    """Lazily initialize RapidOCR with Apache-2.0 Latin `PP-OCRv5` mobile model (preserves Spanish accents!).
+
+    Automatically enables CUDA or DirectML ONNX execution providers when available (unless
+    `PDF2EPUB_ONNX_DEVICE=cpu`), falling back cleanly to CPU. Caps ONNX Runtime
+    `intra_op_num_threads` / `inter_op_num_threads` when passed explicitly or via
+    `PDF2EPUB_ORT_THREADS` to prevent CPU thread contention across parallel workers.
+    """
     global _RAPIDOCR_ENGINE, _RAPIDOCR_CHECKED
     if _RAPIDOCR_CHECKED:
         return _RAPIDOCR_ENGINE
     _RAPIDOCR_CHECKED = True
+    providers = detect_onnx_execution_providers()
+    use_cuda = "CUDAExecutionProvider" in providers
+    use_dml = (not use_cuda) and ("DmlExecutionProvider" in providers)
+    env_threads = os.environ.get("PDF2EPUB_ORT_THREADS", "").strip()
+    n_threads = intra_op_num_threads if intra_op_num_threads is not None else (int(env_threads) if env_threads.isdigit() else None)
     try:
         from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR  # type: ignore
 
-        _RAPIDOCR_ENGINE = RapidOCR(
-            params={
-                "Rec.lang_type": LangRec.LATIN,
-                "Rec.ocr_version": OCRVersion.PPOCRV5,
-                "Rec.model_type": ModelType.MOBILE,
-            }
-        )
+        base_params: dict[str, Any] = {
+            "Rec.lang_type": LangRec.LATIN,
+            "Rec.ocr_version": OCRVersion.PPOCRV5,
+            "Rec.model_type": ModelType.MOBILE,
+        }
+        if n_threads is not None and n_threads >= 1:
+            base_params["EngineConfig.onnxruntime.intra_op_num_threads"] = n_threads
+            base_params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
+        if use_cuda or use_dml:
+            gpu_params = dict(base_params)
+            if use_cuda:
+                gpu_params["EngineConfig.onnxruntime.use_cuda"] = True
+            elif use_dml:
+                gpu_params["EngineConfig.onnxruntime.use_dml"] = True
+            try:
+                _RAPIDOCR_ENGINE = RapidOCR(params=gpu_params)
+                return _RAPIDOCR_ENGINE
+            except Exception:
+                pass
+        _RAPIDOCR_ENGINE = RapidOCR(params=base_params)
     except Exception:
         try:
             from rapidocr import RapidOCR  # type: ignore

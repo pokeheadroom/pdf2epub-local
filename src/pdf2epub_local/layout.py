@@ -43,6 +43,10 @@ class CleanParagraph:
     pdf_page: int = 0
     printed_page: int | None = None
     footnote_num: str | None = None
+    x0: float | None = None
+    y0: float | None = None
+    x1: float | None = None
+    y1: float | None = None
 
 
 @dataclass
@@ -150,14 +154,25 @@ def _join_lines_into_paragraphs(
 
     paras: list[CleanParagraph] = []
     cur_text = ""
+    cur_boxes: list[LineBox] = []
 
     def _flush() -> None:
-        nonlocal cur_text
+        nonlocal cur_text, cur_boxes
         if cur_text.strip():
             cleaned = normalizer.clean_paragraph(strip_leader_noise(cur_text))
             if cleaned:
-                paras.append(CleanParagraph(text=cleaned, kind="p", pdf_page=pdf_page, printed_page=printed_page))
+                px0 = round(min(b.x0 for b in cur_boxes), 1) if cur_boxes else None
+                py0 = round(min(b.y0 for b in cur_boxes), 1) if cur_boxes else None
+                px1 = round(max(b.x1 for b in cur_boxes), 1) if cur_boxes else None
+                py1 = round(max(b.y1 for b in cur_boxes), 1) if cur_boxes else None
+                paras.append(
+                    CleanParagraph(
+                        text=cleaned, kind="p", pdf_page=pdf_page, printed_page=printed_page,
+                        x0=px0, y0=py0, x1=px1, y1=py1,
+                    )
+                )
         cur_text = ""
+        cur_boxes = []
 
     prev: LineBox | None = None
     for ln in ordered:
@@ -166,6 +181,7 @@ def _join_lines_into_paragraphs(
             continue
         if prev is None:
             cur_text = txt
+            cur_boxes = [ln]
             prev = ln
             continue
 
@@ -184,6 +200,7 @@ def _join_lines_into_paragraphs(
         if new_para:
             _flush()
             cur_text = txt
+            cur_boxes = [ln]
         else:
             if cur_text.endswith("-") and not cur_text.endswith("--") and txt and txt[0].isalpha():
                 m_left = re.search(r"([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+)-$", cur_text)
@@ -194,6 +211,7 @@ def _join_lines_into_paragraphs(
                     cur_text = cur_text + txt
             else:
                 cur_text = cur_text + " " + txt
+            cur_boxes.append(ln)
         prev = ln
     _flush()
     return paras
@@ -335,7 +353,7 @@ def clean_pages_and_infer_offset(
                 c_body, c_fn = _split_column_footnotes(col, res.height)
                 col_bodies.append(_join_lines_into_paragraphs(c_body, normalizer, pno, printed))
                 for fp in _join_lines_into_paragraphs(c_fn, normalizer, pno, printed):
-                    m = re.match(r"^(\d{1,2})\s+(.*)$", fp.text)
+                    m = re.match(r"^(\d{1,3})\s+(.*)$", fp.text)
                     fp.kind = "footnote"
                     fp.footnote_num = m.group(1) if m else None
                     fp.text = m.group(2) if m else fp.text
@@ -351,7 +369,7 @@ def clean_pages_and_infer_offset(
             c_body, c_fn = _split_column_footnotes(body_lines, res.height)
             all_paras.extend(_join_lines_into_paragraphs(c_body, normalizer, pno, printed))
             for fp in _join_lines_into_paragraphs(c_fn, normalizer, pno, printed):
-                m = re.match(r"^(\d{1,2})\s+(.*)$", fp.text)
+                m = re.match(r"^(\d{1,3})\s+(.*)$", fp.text)
                 fp.kind = "footnote"
                 fp.footnote_num = m.group(1) if m else None
                 fp.text = m.group(2) if m else fp.text

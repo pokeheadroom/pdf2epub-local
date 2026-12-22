@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -33,14 +34,30 @@ _LAYOUT_CHECKED = False
 
 
 def get_optional_layout_engine() -> Any | None:
-    """Lazily load `rapid-layout` `PP_DOC_LAYOUTV3` (Apache-2.0 ONNX); None if unavailable."""
+    """Lazily load `rapid-layout` `PP_DOC_LAYOUTV3` (Apache-2.0 ONNX) with optional CUDA/DirectML acceleration."""
     global _LAYOUT_ENGINE, _LAYOUT_CHECKED
     if _LAYOUT_CHECKED:
         return _LAYOUT_ENGINE
     _LAYOUT_CHECKED = True
     try:
         from rapid_layout import ModelType, RapidLayout, RapidLayoutInput  # type: ignore
+        from .ocr import detect_onnx_execution_providers
 
+        providers = detect_onnx_execution_providers()
+        use_cuda = "CUDAExecutionProvider" in providers
+        use_dml = (not use_cuda) and ("DmlExecutionProvider" in providers)
+        if use_cuda or use_dml:
+            try:
+                engine_cfg: dict[str, Any] = {"use_cuda": True} if use_cuda else {"use_dml": True}
+                cfg_gpu = RapidLayoutInput(model_type=ModelType.PP_DOC_LAYOUTV3, engine_cfg=engine_cfg)
+                _LAYOUT_ENGINE = RapidLayout(cfg=cfg_gpu)
+                return _LAYOUT_ENGINE
+            except Exception as exc:
+                warnings.warn(
+                    f"RapidLayout GPU provider init ({'CUDA' if use_cuda else 'DirectML'}) failed; falling back to CPU: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         cfg = RapidLayoutInput(model_type=ModelType.PP_DOC_LAYOUTV3)
         _LAYOUT_ENGINE = RapidLayout(cfg=cfg)
     except Exception:
@@ -397,30 +414,93 @@ def can_stitch_panoramic_pair(even_res: HybridPageResult, odd_res: HybridPageRes
     return bool(touches_right and touches_left and ev_h_frac >= 0.72 and od_h_frac >= 0.72 and of.is_full_bleed)
 
 
-def equalize_panorama_seam(left_bgr: np.ndarray, right_bgr: np.ndarray, blend_px: int = 48) -> tuple[np.ndarray, np.ndarray]:
-    """Soften physical scanner exposure jump across the center fold of a facing spread (KI-05).
+def equalize_panorama_seam(left_bgr: np.ndarray, right_bgr: np.ndarray, blend_px: int = 120) -> tuple[np.ndarray, np.ndarray]:
+    """Halo-free row-wise vertical low-pass gutter equalization for facing panoramic spreads (KI-05).
 
-    Matches mean luminance/color mildly in a narrow border strip next to the gutter and
-    feathers the gain adjustment smoothly back to 1.0 over `blend_px` pixels so outer
-    archival tones remain faithful.
+    1. Lifts non-uniform curved inner-fold scanner shadows (`gain >= 1.0`) against an outer
+       reference band so bright sky is never darkened by shadow compensation.
+    2. Matches row-wise exposure across the seam using edge-preserving vertical smoothing
+       (preventing dark foreground subjects from bleeding into adjacent bright sky) with a
+       strict darkening floor (`min_gain = 0.94`, max sky drop <= ~15/255) while compensating
+       the darker side toward the clamped brighter side and attenuating mismatched dark/bright
+       foreground boundaries across the fold.
     """
     h, wl = left_bgr.shape[:2]
     wr = right_bgr.shape[1]
-    sample_w = max(8, min(28, wl // 12, wr // 12))
-    blend = max(16, min(blend_px, wl // 3, wr // 3))
+    blend = max(24, min(blend_px, wl // 2, wr // 2))
+    sample_w = max(6, min(20, blend // 5))
+    ref_w = max(12, min(40, wl // 6, wr // 6))
+
     lf = left_bgr.astype(np.float32)
     rf = right_bgr.astype(np.float32)
-    l_mean = lf[:, -sample_w:, :].mean(axis=(0, 1))
-    r_mean = rf[:, :sample_w, :].mean(axis=(0, 1))
-    target = 0.5 * (l_mean + r_mean)
-    # Clamp gain strictly to [0.85, 1.18] to avoid artifacts on bright-sky / dark-shadow folds
-    l_gain = np.clip(target / np.maximum(l_mean, 8.0), 0.85, 1.18)
-    r_gain = np.clip(target / np.maximum(r_mean, 8.0), 0.85, 1.18)
 
-    l_ramp = np.linspace(0.0, 1.0, blend, dtype=np.float32)[None, :, None]
-    r_ramp = np.linspace(1.0, 0.0, blend, dtype=np.float32)[None, :, None]
-    lf[:, -blend:, :] *= 1.0 + (l_gain[None, None, :] - 1.0) * l_ramp
-    rf[:, :blend, :] *= 1.0 + (r_gain[None, None, :] - 1.0) * r_ramp
+    ky = max(15, int(round(h * 0.12)) | 1)
+    sigma_y = max(5.0, ky / 3.0)
+
+    def _smooth_vertical(strip: np.ndarray) -> np.ndarray:
+        prof = strip.mean(axis=1, keepdims=True)
+        return cv2.GaussianBlur(prof, (1, ky), sigmaX=0.0, sigmaY=sigma_y, borderType=cv2.BORDER_REFLECT)
+
+    # C1-continuous cosine feathering from 0 (outer edge of blend) to 1 (at seam)
+    t_l = np.linspace(0.0, 1.0, blend, dtype=np.float32)
+    l_ramp = (0.5 * (1.0 - np.cos(np.pi * t_l)))[None, :, None]
+    r_ramp = l_ramp[:, ::-1, :]
+
+    # Step 1: Curved spine-shadow lift (strictly brightening: gain >= 1.0, never darkens sky!)
+    l_ref_start = max(0, wl - blend - ref_w)
+    l_ref_end = max(l_ref_start + 1, wl - blend)
+    r_ref_start = min(wr - 1, blend)
+    r_ref_end = min(wr, blend + ref_w)
+
+    l_outer = _smooth_vertical(lf[:, l_ref_start:l_ref_end, :])
+    r_outer = _smooth_vertical(rf[:, r_ref_start:r_ref_end, :])
+
+    l_strip_lp = cv2.GaussianBlur(lf[:, -blend:, :], (1, ky), sigmaX=0.0, sigmaY=sigma_y, borderType=cv2.BORDER_REFLECT)
+    r_strip_lp = cv2.GaussianBlur(rf[:, :blend, :], (1, ky), sigmaX=0.0, sigmaY=sigma_y, borderType=cv2.BORDER_REFLECT)
+    kx = max(7, (blend // 6) | 1)
+    l_strip_lp = cv2.GaussianBlur(l_strip_lp, (kx, 1), sigmaX=kx / 3.0, sigmaY=0.0, borderType=cv2.BORDER_REPLICATE)
+    r_strip_lp = cv2.GaussianBlur(r_strip_lp, (kx, 1), sigmaX=kx / 3.0, sigmaY=0.0, borderType=cv2.BORDER_REPLICATE)
+
+    l_shadow_ratio = np.clip(l_outer / np.maximum(l_strip_lp, 16.0), 1.0, 1.35)
+    r_shadow_ratio = np.clip(r_outer / np.maximum(r_strip_lp, 16.0), 1.0, 1.35)
+
+    lf[:, -blend:, :] *= 1.0 + 0.55 * (l_shadow_ratio - 1.0) * l_ramp
+    rf[:, :blend, :] *= 1.0 + 0.55 * (r_shadow_ratio - 1.0) * r_ramp
+
+    # Step 2: Edge-preserving row-wise seam exposure matching (halo-free in bright sky)
+    # Bilateral filter preserves sharp sky/foreground transitions while smoothing noise along y
+    l_edge_u8 = np.clip(lf[:, -sample_w:, :], 0, 255).astype(np.uint8)
+    r_edge_u8 = np.clip(rf[:, :sample_w, :], 0, 255).astype(np.uint8)
+    l_bf = cv2.bilateralFilter(l_edge_u8, d=11, sigmaColor=24, sigmaSpace=24).astype(np.float32)
+    r_bf = cv2.bilateralFilter(r_edge_u8, d=11, sigmaColor=24, sigmaSpace=24).astype(np.float32)
+    l_seam = l_bf.mean(axis=1, keepdims=True)  # (H, 1, 3)
+    r_seam = r_bf.mean(axis=1, keepdims=True)  # (H, 1, 3)
+
+    # Mild vertical smoothing (small kernel) so row-to-row gain is smooth without sky bleed
+    k_small = max(5, int(round(h * 0.02)) | 1)
+    l_seam = cv2.GaussianBlur(l_seam, (1, k_small), sigmaX=0.0, sigmaY=k_small / 3.0, borderType=cv2.BORDER_REFLECT)
+    r_seam = cv2.GaussianBlur(r_seam, (1, k_small), sigmaX=0.0, sigmaY=k_small / 3.0, borderType=cv2.BORDER_REFLECT)
+
+    # Strict darkening floor (0.94 -> max drop <= 15.3/255 on white sky) + asymmetric lift on darker side
+    min_gain = 0.94
+    max_gain = 1.38
+    target = 0.5 * (l_seam + r_seam)
+    # Where one side hits the darkening floor, lift the opposite side toward the clamped brighter edge
+    l_clamped_target = np.maximum(target, l_seam * min_gain)
+    r_clamped_target = np.maximum(target, r_seam * min_gain)
+    eff_target = np.maximum(l_clamped_target, r_clamped_target)
+
+    l_gain = np.clip(eff_target / np.maximum(l_seam, 10.0), min_gain, max_gain)
+    r_gain = np.clip(eff_target / np.maximum(r_seam, 10.0), min_gain, max_gain)
+
+    # Attenuate matching on extreme foreground-vs-sky step edges (|l - r| > 90) to prevent halos
+    seam_lum_diff = np.abs(l_seam.mean(axis=2, keepdims=True) - r_seam.mean(axis=2, keepdims=True))
+    edge_weight = np.clip(1.0 - np.maximum(0.0, seam_lum_diff - 55.0) / 85.0, 0.25, 1.0)
+    l_gain = 1.0 + (l_gain - 1.0) * edge_weight
+    r_gain = 1.0 + (r_gain - 1.0) * edge_weight
+
+    lf[:, -blend:, :] *= 1.0 + (l_gain - 1.0) * l_ramp
+    rf[:, :blend, :] *= 1.0 + (r_gain - 1.0) * r_ramp
     return np.clip(lf, 0, 255).astype(np.uint8), np.clip(rf, 0, 255).astype(np.uint8)
 
 
@@ -445,7 +525,7 @@ def stitch_panoramic_pair(
     l_res = cv2.resize(l_arr, (int(round(l_arr.shape[1] * target_h / l_arr.shape[0])), target_h), interpolation=cv2.INTER_AREA)
     r_res = cv2.resize(r_arr, (int(round(r_arr.shape[1] * target_h / r_arr.shape[0])), target_h), interpolation=cv2.INTER_AREA)
     if feather_seam:
-        l_res, r_res = equalize_panorama_seam(l_res, r_res, blend_px=56)
+        l_res, r_res = equalize_panorama_seam(l_res, r_res, blend_px=120)
     pano_bgr = np.hstack([l_res, r_res])
     # Cap max panoramic width so EPUB remains responsive on e-ink / mobile readers
     if pano_bgr.shape[1] > 2000:

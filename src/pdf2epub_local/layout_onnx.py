@@ -41,7 +41,13 @@ def get_optional_layout_engine() -> Any | None:
     _LAYOUT_CHECKED = True
     try:
         from rapid_layout import ModelType, RapidLayout, RapidLayoutInput  # type: ignore
+        from .bootstrap import find_local_model_path, record_tool_event
         from .ocr import detect_onnx_execution_providers
+
+        managed_model = find_local_model_path("pp_doc_layoutv3.onnx", pkg_fallback=None)
+        model_kw: dict[str, Any] = {"model_type": ModelType.PP_DOC_LAYOUTV3}
+        if managed_model is not None:
+            model_kw["model_dir_or_path"] = str(managed_model)
 
         providers = detect_onnx_execution_providers()
         use_cuda = "CUDAExecutionProvider" in providers
@@ -49,18 +55,27 @@ def get_optional_layout_engine() -> Any | None:
         if use_cuda or use_dml:
             try:
                 engine_cfg: dict[str, Any] = {"use_cuda": True} if use_cuda else {"use_dml": True}
-                cfg_gpu = RapidLayoutInput(model_type=ModelType.PP_DOC_LAYOUTV3, engine_cfg=engine_cfg)
+                cfg_gpu = RapidLayoutInput(**model_kw, engine_cfg=engine_cfg)
                 _LAYOUT_ENGINE = RapidLayout(cfg=cfg_gpu)
+                record_tool_event("pp_doc_layoutv3", "info", "runtime_loaded", f"Loaded with {'CUDA' if use_cuda else 'DirectML'} ({'toolset' if managed_model else 'package_cache'})")
                 return _LAYOUT_ENGINE
             except Exception as exc:
+                record_tool_event("pp_doc_layoutv3", "warn", "gpu_fallback", f"{'CUDA' if use_cuda else 'DirectML'} init failed: {exc}")
                 warnings.warn(
                     f"RapidLayout GPU provider init ({'CUDA' if use_cuda else 'DirectML'}) failed; falling back to CPU: {exc}",
                     RuntimeWarning,
                     stacklevel=2,
                 )
-        cfg = RapidLayoutInput(model_type=ModelType.PP_DOC_LAYOUTV3)
+        cfg = RapidLayoutInput(**model_kw)
         _LAYOUT_ENGINE = RapidLayout(cfg=cfg)
-    except Exception:
+        record_tool_event("pp_doc_layoutv3", "info", "runtime_loaded", f"Loaded on CPU ({'toolset' if managed_model else 'package_cache'})")
+    except Exception as exc:
+        try:
+            from .bootstrap import record_tool_event
+
+            record_tool_event("pp_doc_layoutv3", "error", "runtime_load_failed", str(exc))
+        except Exception:
+            pass
         _LAYOUT_ENGINE = None
     return _LAYOUT_ENGINE
 

@@ -339,10 +339,11 @@ def inspect_pdf(pdf_path: Path, sample_metrics_all: bool = True) -> BookForensic
         photo_frac = (photo_heavy_count + mixed_count) / max(1, n_pages)
         avg_chars = float(np.mean([p.chars for p in pages])) if pages else 0.0
         empty_frac = sum(1 for p in pages if p.chars < 100) / max(1, n_pages)
+        born_digital_frac = sum(1 for p in pages if p.born_digital_text) / max(1, n_pages)
 
         if (
             (photo_frac >= 0.25 and avg_chars < 2600)
-            or (empty_frac >= 0.12 and avg_chars < 2100)
+            or (empty_frac >= 0.12 and avg_chars < 2100 and not (born_digital_frac >= 0.80 and photo_frac < 0.10))
             or (median_w / max(1.0, median_h) >= 0.78 and photo_frac >= 0.15)
         ):
             archetype = "visual_photo_book"

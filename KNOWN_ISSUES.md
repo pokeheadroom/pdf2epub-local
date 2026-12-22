@@ -1,4 +1,22 @@
-# Known Issues, v0.5.0 Verification & Remaining Roadmap
+# Known Issues, v0.6.0 Verification & Remaining Roadmap
+
+## v0.6.0 Verified Improvements (Digital PDF Fidelity, GUI, Bootstrapper & Audit Tools)
+
+1. **Spaced-letter & duplicate-bigram corruption on `native_separated` pages:** Fixed at the root in `pdf_backend.py` by replacing `tp.get_rect()` + `tp.get_text_bounded()` with PDFium `get_charbox()` whole-word assembly plus overlap-union dedup and gap-aware joining in `group_words_into_lines()`. Added `detect_letter_spacing_anomaly()` and `audit_epub_text_quality()` (CLI `audit`, GUI pills, `report.json` `text_audit`), `-0.65` OCR score penalty, and `pdfminer.six` → 240-DPI OCR fallback. On *La CIA y la guerra fría cultural* (1,689 pp.), flagged items dropped from **`17` pages (`p. 4`, `pp. 190–204`, `p. 372`) + `2` files + OPF `dc:description` → `0` (`ok: true`)** with `0` false positives on `(N. del T.)` citations.
+2. **Born-digital archetype misclassification & unnecessary OCR:** Guarded `forensics.py` against sparse digital endnotes triggering `visual_photo_book` (`99.9%` born-digital, `photo_fraction = 0.004`), fast-pathed `native_text_only` pages in hybrid mode, and switched `ocr_key_pages` to `mode="auto"` on digital books — cutting full conversion from **`2,659.2s` (44.3 min) → `31.9s` (83× faster)** and eliminating OCR errors on `p. 326` (`Rampartsl*!` → `<em>Ramparts </em>[*]`, `FBI,` → `FBI [2]`, `caso!?l».` → `caso [3]»`).
+3. **Digital bookmarks, bold headings, inline italics & bidirectional PDF links:** Extracted `34` PDF bookmarks (`ch_001.xhtml`–`ch_034.xhtml`), bold heading detection (`h2`/`h3` + bold `h2` CSS), inline `<em>`/`<strong>` style runs, and **`2,572` bidirectional `[N]` ↔ `«` links** (EPUBCheck `5.4.0`: `F=0, E=0, W=0`).
+4. **Pre-flight estimator & live visual cross-reference overlay:** Added `pdf2epub-local preflight` and GUI `Pre-flight` + `Overlay` (color-coded text/heading/italic/link/figure/anomaly boxes usable before conversion).
+5. **Desktop GUI & multi-source toolset fetcher:** Loopback token-authenticated `pywebview` GUI (Onion Skin / Split Curtain / Side-by-Side), `_PDFIUM_LOCK` + RGB LRU cache, dot-boundary CDN allowlist across ModelScope/HF/GitHub/jsDelivr, local import validation, `toolset_debug.jsonl`, and standalone portable Windows `.zip` build.
+
+## Minor Open Items (Handed Off for v0.6.x Polish)
+
+1. **Curly apostrophe split & line-wrap compound hyphen (digital text):** On `p. 372`, `"Royal Historical Society’s"` splits across paragraphs as `"Royal Historical Society s"` / `"’ Otros"`; on `p. 190`, generated line-break hyphen `\ufffe` in `"zaristas\ufffeestalinistas"` is stripped by `can_dehyphenate()` into `"zaristasestalinistas"`.
+2. **`sumario.xhtml` initial `offset` display:** When a digital book uses PDF bookmarks and no printed `Sumario`, `sumario.xhtml` prints the preliminary `offset = 2` page labels (e.g., `4` instead of `6`) before `clean_pages_and_infer_offset()` refines `offset = 0` (`<a href>` targets are exact).
+3. **Final endnote page skipped as `back_cover`:** In PDFs lacking a separate back-cover leaf, the last page (e.g., `p. 1689` carrying endnote `[42]`) inherits `role="back_cover"` and is skipped by `skip_roles`.
+4. **GUI `diff-summary` live link count:** `get_page_diff_summary()` only calls `extract_page_links()` when `not lines or job.preflight`, reporting `pdf_links: 0` before `Pre-flight` is run even though the `Overlay` image renders all link boxes.
+5. **Packaging & non-Spanish profiles:** Externalize language/publisher YAML profiles and evaluate Linux/macOS binary builds.
+
+---
 
 ## v0.5.0 Resolved Items (Verified on Reference Corpus & Live OCR)
 

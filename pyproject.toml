@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdf2epub-local"
-version = "0.5.0"
+version = "0.6.0"
 description = "Zero-LLM local PDF/scan-to-EPUB3 converter combining permissive PDFium/pdfminer forensics, OpenCV preprocessing, Tesseract 5 OCR, geometric layout reconstruction, Spanish dictionary repair, TextRank description fallback, and EPUBCheck validation."
 readme = "README.md"
 license = "MIT"
@@ -47,6 +47,7 @@ dependencies = [
 inspect = ["pdf-inspector>=0.1"]
 layout = ["rapid-layout>=0.1", "onnxruntime>=1.18"]
 neural-ocr = ["rapidocr>=3.0", "onnxruntime>=1.18"]
+gui = ["pywebview>=5.0"]
 build = ["build>=1.2", "pyinstaller>=6.10"]
 
 [project.urls]
@@ -55,9 +56,10 @@ Issues = "https://github.com/pokeheadroom/pdf2epub-local/issues"
 
 [project.scripts]
 pdf2epub-local = "pdf2epub_local.cli:main"
+pdf2epub-local-gui = "pdf2epub_local.gui_app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-pdf2epub_local = ["data/es_50k.txt"]
+pdf2epub_local = ["data/es_50k.txt", "gui_static/*"]

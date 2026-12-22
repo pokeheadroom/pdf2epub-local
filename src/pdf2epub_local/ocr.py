@@ -83,12 +83,21 @@ def get_optional_rapidocr(intra_op_num_threads: int | None = None) -> Any | None
     n_threads = intra_op_num_threads if intra_op_num_threads is not None else (int(env_threads) if env_threads.isdigit() else None)
     try:
         from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR  # type: ignore
+        from .bootstrap import find_local_model_path
 
         base_params: dict[str, Any] = {
             "Rec.lang_type": LangRec.LATIN,
             "Rec.ocr_version": OCRVersion.PPOCRV5,
             "Rec.model_type": ModelType.MOBILE,
         }
+        for param_key, fname in (
+            ("Det.model_path", "PP-OCRv6_det_small.onnx"),
+            ("Cls.model_path", "ch_ppocr_mobile_v2.0_cls_mobile.onnx"),
+            ("Rec.model_path", "latin_PP-OCRv5_rec_mobile.onnx"),
+        ):
+            mp = find_local_model_path(fname, pkg_fallback=None)
+            if mp is not None:
+                base_params[param_key] = str(mp)
         if n_threads is not None and n_threads >= 1:
             base_params["EngineConfig.onnxruntime.intra_op_num_threads"] = n_threads
             base_params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
@@ -100,16 +109,36 @@ def get_optional_rapidocr(intra_op_num_threads: int | None = None) -> Any | None
                 gpu_params["EngineConfig.onnxruntime.use_dml"] = True
             try:
                 _RAPIDOCR_ENGINE = RapidOCR(params=gpu_params)
+                from .bootstrap import record_tool_event
+
+                record_tool_event("rapidocr", "info", "runtime_loaded", f"Loaded with {'CUDA' if use_cuda else 'DirectML'}")
                 return _RAPIDOCR_ENGINE
-            except Exception:
-                pass
+            except Exception as gpu_exc:
+                from .bootstrap import record_tool_event
+
+                record_tool_event("rapidocr", "warn", "gpu_fallback", f"{'CUDA' if use_cuda else 'DirectML'} init failed: {gpu_exc}")
         _RAPIDOCR_ENGINE = RapidOCR(params=base_params)
-    except Exception:
+        from .bootstrap import record_tool_event
+
+        record_tool_event("rapidocr", "info", "runtime_loaded", "Loaded Latin PP-OCRv5 on CPU")
+    except Exception as exc:
+        try:
+            from .bootstrap import record_tool_event
+
+            record_tool_event("rapidocr", "warn", "primary_load_failed", str(exc))
+        except Exception:
+            pass
         try:
             from rapidocr import RapidOCR  # type: ignore
 
             _RAPIDOCR_ENGINE = RapidOCR()
-        except Exception:
+        except Exception as exc2:
+            try:
+                from .bootstrap import record_tool_event
+
+                record_tool_event("rapidocr", "error", "runtime_load_failed", str(exc2))
+            except Exception:
+                pass
             _RAPIDOCR_ENGINE = None
     return _RAPIDOCR_ENGINE
 
@@ -174,6 +203,7 @@ class LineBox:
     is_italic: bool = False
     is_bold: bool = False
     font_size: float = 10.0
+    style_runs: list[list[Any]] | None = None
 
 
 @dataclass
@@ -195,6 +225,9 @@ class PageTextResult:
 
 
 def _score_quality(text: str, normalizer: SpanishNormalizer) -> float:
+    from .recovery import detect_letter_spacing_anomaly
+
+    anom = detect_letter_spacing_anomaly(text)
     toks = re.findall(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,}", text)
     if not toks:
         return 0.0
@@ -210,7 +243,8 @@ def _score_quality(text: str, normalizer: SpanishNormalizer) -> float:
     accented = len(re.findall(r"[áéíóúüñÁÉÍÓÚÜÑ¡¿]", text))
     accent_ratio = min(0.06, accented / max(1, len(toks)) * 0.4)
 
-    penalty = (repl * 0.03) + (diw / max(1, len(toks)) * 1.8) + (weird_punct / max(1, len(toks)) * 0.6)
+    spacing_pen = 0.65 if anom["flagged"] else (0.15 if anom["token_count"] >= 15 and anom["single_alpha_ratio"] >= 0.30 else 0.0)
+    penalty = (repl * 0.03) + (diw / max(1, len(toks)) * 1.8) + (weird_punct / max(1, len(toks)) * 0.6) + spacing_pen
     return round(max(0.0, dict_hit + accent_ratio - penalty), 4)
 
 
@@ -226,7 +260,10 @@ def extract_embedded_lines(doc: Any, page_index: int) -> tuple[float, float, lis
             conf=100.0,
             block_id=rl.block_id,
             par_id=rl.par_id,
+            is_italic=rl.is_italic,
+            is_bold=rl.is_bold,
             font_size=rl.font_size,
+            style_runs=[[t, b, it] for t, b, it in rl.style_runs] if rl.style_runs else None,
         )
         for rl in raw_lines
     ]
@@ -512,23 +549,26 @@ def load_or_run_ocr(
                 continue
 
             if mode == "auto" and emb_score >= 0.905 and len(emb_text) >= 350 and "\ufffd" not in emb_text:
-                res = PageTextResult(
-                    pdf_page=pno,
-                    width=round(pw, 1),
-                    height=round(ph, 1),
-                    source="ia_embedded_highconf",
-                    score_selected=emb_score,
-                    score_embedded=emb_score,
-                    score_tesseract=None,
-                    deskew_angle=0.0,
-                    rotated_cw=0,
-                    lines=emb_lines,
-                    notes=["Skipped re-OCR: embedded score >= 0.905"],
-                )
-                results[pno] = res
-                with cache_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(asdict(res), ensure_ascii=False) + "\n")
-                continue
+                from .recovery import detect_letter_spacing_anomaly
+
+                if not detect_letter_spacing_anomaly(emb_text)["flagged"]:
+                    res = PageTextResult(
+                        pdf_page=pno,
+                        width=round(pw, 1),
+                        height=round(ph, 1),
+                        source="ia_embedded_highconf",
+                        score_selected=emb_score,
+                        score_embedded=emb_score,
+                        score_tesseract=None,
+                        deskew_angle=0.0,
+                        rotated_cw=0,
+                        lines=emb_lines,
+                        notes=["Skipped re-OCR: embedded score >= 0.905"],
+                    )
+                    results[pno] = res
+                    with cache_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(asdict(res), ensure_ascii=False) + "\n")
+                    continue
 
             psm = psm_overrides.get(pno, 3)
             todo_args.append(

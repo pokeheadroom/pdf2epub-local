@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.0 — Desktop GUI, Multi-Source Toolset Fetcher, Born-Digital Fidelity, Pre-flight & Spacing Audit
+
+### Added
+- **Desktop GUI & Onion-Skin Inspector (`gui_app.py`, `gui_server.py`, `gui_static/`, `packaging/`, `scripts/build_exe.ps1`):** Native `pywebview` (WebView2) loopback-only token-authenticated GUI with batch PDF queue, live console, Onion Skin / Split Curtain / Side-by-Side viewer (synchronized zoom & scroll), and standalone Windows PyInstaller build (zero ONNX weights bundled).
+- **Multi-source toolset bootstrapper (`bootstrap.py`, `cli.py setup`):** Acquires optimal ONNX models (`PP-DocLayoutV3`, `PP-OCRv6_det_small`, `ch_ppocr_mobile_v2.0_cls_mobile`, `latin_PP-OCRv5_rec_mobile`), `tessdata_fast` (`spa`, `eng`, `osd`), and EPUBCheck `5.4.0` from ≥ 2 HTTPS allowlisted sources (dot-boundary suffix checks for ModelScope, Hugging Face, GitHub Releases, jsDelivr CDN) **plus** manual local file import with real ORT graph-load / ZIP+JAR / SHA-256 verification and structured `toolset_debug.jsonl` logging.
+- **Charbox whole-word extraction & typography preservation (`pdf_backend.py`, `ocr.py`, `layout.py`, `epub_builder.py`):** Assembles whole words from PDFium `get_charbox()` (eliminating single-letter shredding and kerning-overlap bigram stutter like `Yo Yo`, `Wh Wh`), adds union-span dedup + gap-aware joining in `group_words_into_lines()`, extracts PDF font weights/sizes & inline bold/italic runs (`<h1>`, `<h2>`, `<h3>`, `<strong>`, `<em>`), fixes `h2` CSS to bold, extracts PDF bookmarks (`doc.get_toc()`), and extracts internal/external PDF link annotations (`FPDFLink_Enumerate`).
+- **Spacing-anomaly detector, EPUB auditor & fallback (`recovery.py`, `ocr.py`, `pipeline.py`, `cli.py audit`):** Added `detect_letter_spacing_anomaly()` (ignoring dotted initials and common Spanish repeats), `audit_epub_text_quality()` (per-`pg_N` slice + front/back XHTML + OPF `dc:description`), `-0.65` OCR quality score penalty, `pdfminer.six` → 240-DPI OCR fallback for flagged embedded pages, `text_audit` in `report.json`, and GUI jump pills.
+- **Pre-flight readiness estimator & live visual cross-reference overlay (`preflight.py`, `cli.py preflight`, `gui_server.py`):** Zero-OCR pre-flight check reporting archetype, routing, estimated OCR pages, bookmarks, links, bold/italic styles, and raw spacing anomalies before starting conversion. Upgraded `Overlay` layer renders color-coded text/heading/italic/link/figure/spacing-anomaly boxes live even prior to conversion.
+- **13 new unit tests** (`61/61` passing).
+
+### Fixed
+- **Born-digital sparse-endnote misclassification (`forensics.py`, `pipeline.py`):** Guarded `visual_photo_book` against born-digital books (`>= 80%` digital, `< 10%` photo) with sparse endnote pages, added a `native_text_only` fast path in hybrid mode, routed `has_native_separated_pages` through hybrid native extraction under `mode="auto"`, and switched `ocr_key_pages` to `mode="auto"` on digital books. On *La CIA y la guerra fría cultural* (1,689 pages): runtime dropped **`2,659.2s` → `31.9s` (83× faster)**, chapters rose **`1` → `34`** (from PDF bookmarks), **`2,572` bidirectional `[N]` ↔ `«` links** wired, and `audit` dropped **`17` pp. + `2` files + OPF → `0` (`ok: true`)**, passing W3C EPUBCheck `5.4.0` (`E=0, W=0`).
+- **PDFium concurrency in GUI (`gui_server.py`):** Serialized rendering with `_PDFIUM_LOCK` + 8-page RGB LRU cache to eliminate parallel-request blank JPEG/data-format errors.
+- **Toolset CDN redirect allowlist (`bootstrap.py`):** Upgraded exact-host matching to dot-boundary HTTPS suffix allowlist so ModelScope/Hugging Face LFS CDN redirects succeed cleanly.
+
 ## 0.5.0 — Cross-Engine Consensus, Monotonic TOC Linking, Superscript Recovery & Edge-Preserving Seam Blending
 
 ### Added

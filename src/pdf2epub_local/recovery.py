@@ -928,3 +928,164 @@ def detect_superscript_callouts_in_page(
             updated_lines.append(ln)
 
     return updated_lines, injected_total
+
+
+_ALPHA_TOKEN_RE = re.compile(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+")
+_SPACED_RUN_RE = re.compile(
+    r"(?<![A-Za-zÁÉÍÓÚÜÑáéíóúüñ.])(?:[A-Za-zÁÉÍÓÚÜÑáéíóúüñ](?!\.)\s+){3,}[A-Za-zÁÉÍÓÚÜÑáéíóúüñ](?![A-Za-zÁÉÍÓÚÜÑáéíóúüñ])"
+)
+_DUP_BIGRAM_RE = re.compile(r"\b([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{1,2})\s+\1\b")
+_LEGIT_REPEAT_WORDS = frozenset({
+    "la", "de", "en", "no", "si", "sí", "se", "me", "te", "le", "lo",
+    "el", "al", "un", "es", "ya", "ha", "ir", "tu", "tú", "su", "mi", "ni", "os",
+    "a", "y", "o", "u", "e", "oh", "ah", "ja", "he",
+})
+
+
+def detect_letter_spacing_anomaly(
+    text: str,
+    normalizer: SpanishNormalizer | None = None,
+) -> dict[str, Any]:
+    """Detect per-letter spacing fragmentation (`c o m p r o m`) and kerning-rect stutter (`Wh Wh`, `Yo Yo`).
+
+    Avoids false positives on short bibliographic initials (`T. S. Eliot`, `N. del T.`) by ignoring
+    dotted initials in spaced runs and requiring multi-token evidence.
+    """
+    clean = re.sub(r"\s+", " ", (text or "")).strip()
+    if not clean:
+        return {
+            "flagged": False,
+            "single_alpha_ratio": 0.0,
+            "token_count": 0,
+            "spaced_run_count": 0,
+            "max_spaced_run_len": 0,
+            "dup_stutter_count": 0,
+            "dict_hit_rate": None,
+            "reasons": [],
+            "sample": "",
+        }
+
+    toks = _ALPHA_TOKEN_RE.findall(clean)
+    n_toks = len(toks)
+    single_count = sum(1 for t in toks if len(t) == 1)
+    single_ratio = (single_count / n_toks) if n_toks else 0.0
+
+    runs = [m.group(0).strip() for m in _SPACED_RUN_RE.finditer(clean)]
+    max_run_len = max((len(r.split()) for r in runs), default=0)
+
+    stutters: list[str] = []
+    for m in _DUP_BIGRAM_RE.finditer(clean):
+        tok = m.group(1)
+        # Allow genuine lowercase repeated Spanish particles unless text is already fragmented
+        if tok.islower() and tok in _LEGIT_REPEAT_WORDS and single_ratio < 0.20:
+            continue
+        stutters.append(m.group(0))
+
+    dict_hit = normalizer.dict_hit_rate(clean) if normalizer is not None and n_toks >= 4 else None
+
+    reasons: list[str] = []
+    if len(runs) >= 2 or max_run_len >= 6:
+        reasons.append("spaced_letter_runs")
+    if (n_toks >= 20 and single_ratio >= 0.45) or (n_toks >= 20 and single_ratio >= 0.30 and len(runs) >= 1):
+        reasons.append("high_single_alpha_ratio")
+    if len(stutters) >= 2 or (len(stutters) >= 1 and single_ratio >= 0.20):
+        reasons.append("dup_bigram_stutter")
+
+    sample = runs[0] if runs else (stutters[0] if stutters else (clean[:100] if reasons else ""))
+    return {
+        "flagged": bool(reasons),
+        "single_alpha_ratio": round(single_ratio, 3),
+        "token_count": n_toks,
+        "spaced_run_count": len(runs),
+        "max_spaced_run_len": max_run_len,
+        "dup_stutter_count": len(stutters),
+        "dict_hit_rate": round(dict_hit, 3) if dict_hit is not None else None,
+        "reasons": reasons,
+        "sample": sample[:120],
+    }
+
+
+def _xhtml_to_plain_text(raw_xhtml: str) -> str:
+    import html as _html
+
+    no_head = re.sub(r"<head\b[^>]*>.*?</head>", " ", raw_xhtml, flags=re.I | re.S)
+    no_script = re.sub(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>", " ", no_head, flags=re.I | re.S)
+    text = re.sub(r"<[^>]+>", " ", no_script)
+    return re.sub(r"\s+", " ", _html.unescape(text)).strip()
+
+
+def audit_epub_text_quality(
+    epub_path: Any,
+    normalizer: SpanishNormalizer | None = None,
+    *,
+    max_items: int = 200,
+) -> dict[str, Any]:
+    """Scan an EPUB3 archive for spaced-letter fragmentation and duplicate-bigram stutter.
+
+    Inspects every XHTML entry (per-`pg_N` slice inside chapter files, full body for front/back
+    matter files) plus `content.opf` `<dc:description>`.
+    """
+    import html as _html
+    import zipfile
+    from pathlib import Path
+
+    ep = Path(epub_path)
+    flagged_pages: list[dict[str, Any]] = []
+    flagged_files: list[dict[str, Any]] = []
+    opf_issue: dict[str, Any] | None = None
+    xhtml_scanned = 0
+    pages_scanned = 0
+
+    with zipfile.ZipFile(ep, "r") as zf:
+        names = sorted(zf.namelist())
+        for nm in names:
+            if nm.lower().endswith("content.opf"):
+                opf = zf.read(nm).decode("utf-8", errors="replace")
+                m_desc = re.search(r"<dc:description\b[^>]*>(.*?)</dc:description>", opf, flags=re.I | re.S)
+                if m_desc:
+                    desc_txt = re.sub(r"\s+", " ", _html.unescape(m_desc.group(1))).strip()
+                    res = detect_letter_spacing_anomaly(desc_txt, normalizer)
+                    if res["flagged"]:
+                        opf_issue = {"file": nm, **res}
+                continue
+
+            if not nm.lower().endswith((".xhtml", ".html")):
+                continue
+            if nm.lower().endswith(("nav.xhtml", "toc.xhtml")):
+                continue
+            xhtml_scanned += 1
+            raw = zf.read(nm).decode("utf-8", errors="replace")
+            has_pg_anchors = bool(re.search(r'id="pg_\d+"', raw))
+            if has_pg_anchors and re.search(r"/ch_\d+\.xhtml$|^ch_\d+\.xhtml$", nm):
+                parts = re.split(r'(?=<span[^>]*id="pg_\d+")', raw)
+                for part in parts:
+                    m_pg = re.search(r'id="pg_(\d+)"', part)
+                    if not m_pg:
+                        continue
+                    pages_scanned += 1
+                    txt = _xhtml_to_plain_text(part)
+                    res = detect_letter_spacing_anomaly(txt, normalizer)
+                    if res["flagged"]:
+                        flagged_pages.append({
+                            "file": nm,
+                            "printed_page": int(m_pg.group(1)),
+                            **res,
+                        })
+            else:
+                txt = _xhtml_to_plain_text(raw)
+                res = detect_letter_spacing_anomaly(txt, normalizer)
+                if res["flagged"]:
+                    flagged_files.append({"file": nm, **res})
+
+    ok = (not flagged_pages) and (not flagged_files) and (opf_issue is None)
+    return {
+        "epub": ep.name,
+        "ok": ok,
+        "xhtml_scanned": xhtml_scanned,
+        "pages_scanned": pages_scanned,
+        "flagged_pages_count": len(flagged_pages),
+        "flagged_files_count": len(flagged_files),
+        "flagged_pages": flagged_pages[:max_items],
+        "flagged_files": flagged_files[:max_items],
+        "opf_description": opf_issue,
+    }

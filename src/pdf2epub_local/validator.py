@@ -23,6 +23,14 @@ def discover_epubcheck(explicit_jar: Path | None = None) -> tuple[str, Path | st
     env_jar = os.environ.get("EPUBCHECK_JAR")
     if env_jar and Path(env_jar).is_file():
         return ("jar", Path(env_jar))
+    try:
+        from .bootstrap import _find_epubcheck_jar, get_default_toolset_dir
+
+        managed = _find_epubcheck_jar(get_default_toolset_dir())
+        if managed is not None:
+            return ("jar", managed)
+    except Exception:
+        pass
     cli = shutil.which("epubcheck")
     if cli:
         return ("cli", cli)
@@ -36,6 +44,12 @@ def validate_epub(
 ) -> dict[str, Any]:
     found = discover_epubcheck(jar_path)
     if found is None:
+        try:
+            from .bootstrap import record_tool_event
+
+            record_tool_event("epubcheck_5_4_0", "warn", "runtime_missing", "EPUBCheck JAR/CLI not found")
+        except Exception:
+            pass
         return {
             "ok": False,
             "skipped": True,

@@ -42,7 +42,13 @@ def run_pdf_layer_check(pdf_path: Path) -> PdfLayerReport | None:
             page_count=int(getattr(det, "page_count", 0)),
             pages_needing_ocr=len(needing),
         )
-    except Exception:
+    except Exception as exc:
+        try:
+            from .bootstrap import record_tool_event
+
+            record_tool_event("pdf_inspector", "warn", "runtime_load_failed", str(exc))
+        except Exception:
+            pass
         return None
 
 

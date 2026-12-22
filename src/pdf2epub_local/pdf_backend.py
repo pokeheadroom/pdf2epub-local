@@ -28,6 +28,10 @@ class RawWordBox:
     x1: float
     y1: float
     text: str
+    is_bold: bool = False
+    is_italic: bool = False
+    font_size: float = 0.0
+    runs: list[tuple[str, bool, bool]] | None = None
 
 
 @dataclass
@@ -40,6 +44,9 @@ class RawLineBox:
     block_id: int = 0
     par_id: int = 0
     font_size: float = 10.0
+    is_bold: bool = False
+    is_italic: bool = False
+    style_runs: list[tuple[str, bool, bool]] | None = None
 
 
 @dataclass
@@ -168,17 +175,181 @@ def render_page_rgb_from_doc(doc: pdfium.PdfDocument, page_index: int, dpi: int 
         page.close()
 
 
-def extract_page_words_and_text(doc: pdfium.PdfDocument, page_index: int) -> tuple[float, float, int, str, list[RawWordBox]]:
-    """Return `(width_pt, height_pt, rotation_deg, plain_text, word_boxes)` with top-left origin."""
+def _char_style_from_pdfium(tp_raw: Any, idx: int, font_buf: Any, flags_c: Any) -> tuple[bool, bool, float]:
+    """Query font bold/italic flags and point size for a single character index in PDFium."""
+    import ctypes
+    import pypdfium2.raw as pdf_raw
+
+    is_bold = False
+    is_italic = False
+    fsize = 0.0
+    try:
+        pdf_raw.FPDFText_GetFontInfo(tp_raw, idx, font_buf, 256, ctypes.byref(flags_c))
+        fname = font_buf.value.decode("utf-8", "ignore").lower()
+        fl = int(flags_c.value)
+        wt = int(pdf_raw.FPDFText_GetFontWeight(tp_raw, idx)) if hasattr(pdf_raw, "FPDFText_GetFontWeight") else 400
+        fsize = float(pdf_raw.FPDFText_GetFontSize(tp_raw, idx) or 0.0)
+        is_bold = (wt >= 600) or any(k in fname for k in ("bold", "black", "heavy", "semibold", "demi"))
+        is_italic = bool(fl & 0x40) or any(k in fname for k in ("italic", "oblique", "slant"))
+    except Exception:
+        pass
+    return is_bold, is_italic, fsize
+
+
+def _assemble_words_from_charboxes(
+    tp: Any,
+    page_h: float,
+    *,
+    include_styles: bool = False,
+) -> tuple[str, list[RawWordBox]] | None:
+    """Assemble whole-word boxes from PDFium per-char boxes (avoids overlapping rect bigrams & 1-char splits)."""
+    import ctypes
+
+    n_chars = int(tp.count_chars() or 0)
+    if n_chars <= 0:
+        return "", []
+    full_txt = tp.get_text_range(0, n_chars) or ""
+    if len(full_txt) != n_chars:
+        return None
+
+    font_buf = ctypes.create_string_buffer(256) if include_styles else None
+    flags_c = ctypes.c_int(0) if include_styles else None
+
+    words: list[RawWordBox] = []
+    cur_chars: list[str] = []
+    cur_runs: list[list[Any]] = []
+    cur_x0 = cur_y0 = cur_x1 = cur_y1 = 0.0
+    cur_bold = False
+    cur_italic = False
+    cur_fsize = 0.0
+    prev_ch = ""
+    prev_x0 = prev_y0 = prev_x1 = prev_yc = 0.0
+    prev_h = 8.0
+
+    def _flush() -> None:
+        nonlocal cur_chars, cur_runs, cur_bold, cur_italic, cur_fsize
+        if not cur_chars:
+            return
+        w_txt = "".join(cur_chars).strip()
+        if w_txt:
+            runs_out = None
+            if include_styles and cur_runs:
+                runs_out = [(r[0], bool(r[1]), bool(r[2])) for r in cur_runs if r[0]]
+                # Keep majority bold/italic on the word box itself
+                if len(runs_out) > 1:
+                    tot_a = sum(max(1, sum(1 for c in t if c.isalpha())) for t, _b, _i in runs_out if any(c.isalpha() for c in t))
+                    if tot_a > 0:
+                        cur_bold = (sum(sum(1 for c in t if c.isalpha()) for t, b, _i in runs_out if b) / tot_a) >= 0.55
+                        cur_italic = (sum(sum(1 for c in t if c.isalpha()) for t, _b, it in runs_out if it) / tot_a) >= 0.55
+            words.append(
+                RawWordBox(
+                    x0=cur_x0,
+                    y0=cur_y0,
+                    x1=cur_x1,
+                    y1=cur_y1,
+                    text=w_txt,
+                    is_bold=cur_bold,
+                    is_italic=cur_italic,
+                    font_size=round(cur_fsize, 1),
+                    runs=runs_out,
+                )
+            )
+        cur_chars = []
+        cur_runs = []
+        cur_bold = False
+        cur_italic = False
+        cur_fsize = 0.0
+
+    for i in range(n_chars):
+        ch = full_txt[i]
+        if ch == "\ufffe":
+            ch = "-"
+        if ch in ("\r", "\n", "\t", "\x00", "\u200b", "\ufeff") or ch.isspace():
+            _flush()
+            continue
+        try:
+            left, bottom, right, top = tp.get_charbox(i)
+        except Exception:
+            continue
+        y0 = max(0.0, float(page_h) - float(top))
+        y1 = max(y0, float(page_h) - float(bottom))
+        x0 = max(0.0, float(left))
+        x1 = max(x0, float(right))
+        if (x1 - x0) <= 0.0 and (y1 - y0) <= 0.0 and ord(ch) < 32:
+            continue
+
+        # Skip fake-bold duplicate glyph drawn on top of the exact same coordinates
+        if cur_chars and ch == prev_ch and abs(x0 - prev_x0) <= 0.8 and abs(y0 - prev_y0) <= 0.8:
+            continue
+
+        yc = 0.5 * (y0 + y1)
+        ch_h = max(4.0, y1 - y0)
+        if cur_chars:
+            line_break = abs(yc - prev_yc) > max(4.0, max(prev_h, ch_h) * 0.55)
+            gap_x = x0 - prev_x1
+            word_gap = gap_x > max(1.6, min(prev_h, ch_h) * 0.30)
+            if line_break or word_gap:
+                _flush()
+
+        ch_b = ch_i = False
+        ch_fs = 0.0
+        if include_styles:
+            ch_b, ch_i, ch_fs = _char_style_from_pdfium(tp.raw, i, font_buf, flags_c)
+
+        if not cur_chars:
+            cur_chars = [ch]
+            cur_x0, cur_y0, cur_x1, cur_y1 = x0, y0, x1, y1
+            if include_styles:
+                cur_bold, cur_italic, cur_fsize = ch_b, ch_i, ch_fs
+                cur_runs = [[ch, ch_b, ch_i]]
+        else:
+            cur_chars.append(ch)
+            cur_x0 = min(cur_x0, x0)
+            cur_y0 = min(cur_y0, y0)
+            cur_x1 = max(cur_x1, x1)
+            cur_y1 = max(cur_y1, y1)
+            if include_styles:
+                if ch_fs > cur_fsize and ch.isalpha():
+                    cur_fsize = ch_fs
+                if cur_runs and cur_runs[-1][1] == ch_b and cur_runs[-1][2] == ch_i:
+                    cur_runs[-1][0] += ch
+                else:
+                    cur_runs.append([ch, ch_b, ch_i])
+
+        prev_ch = ch
+        prev_x0, prev_y0, prev_x1, prev_yc, prev_h = x0, y0, x1, yc, ch_h
+
+    _flush()
+    return full_txt.replace("\ufffe", "-"), words
+
+
+def extract_page_words_and_text(
+    doc: pdfium.PdfDocument,
+    page_index: int,
+    *,
+    include_styles: bool = False,
+) -> tuple[float, float, int, str, list[RawWordBox]]:
+    """Return `(width_pt, height_pt, rotation_deg, plain_text, word_boxes)` with top-left origin.
+
+    Uses per-character PDFium boxes (`get_charbox`) to assemble whole words directly, preventing
+    kerning-overlapping duplicate bigrams (`Wh Wh`, `Yo Yo`, `aj aj`) and 1-char word shredding
+    caused by `get_rect()` + `get_text_bounded()`. Falls back to bounded rects only if char indices
+    diverge from `get_text_range()`.
+    """
     page = doc[page_index]
     try:
         w, h = page.get_size()
         rot = int(page.get_rotation() or 0) % 360
         tp = page.get_textpage()
         try:
-            txt = tp.get_text_range() or ""
+            assembled = _assemble_words_from_charboxes(tp, float(h), include_styles=include_styles)
+            if assembled is not None:
+                txt, words = assembled
+                return float(w), float(h), rot, txt, words
+
+            txt = (tp.get_text_range() or "").replace("\ufffe", "-")
             n_rects = int(tp.count_rects() or 0)
-            words: list[RawWordBox] = []
+            words = []
             for i in range(n_rects):
                 left, bottom, right, top = tp.get_rect(i)
                 piece = (tp.get_text_bounded(left, bottom, right, top) or "").strip()
@@ -197,8 +368,78 @@ def extract_page_words_and_text(doc: pdfium.PdfDocument, page_index: int) -> tup
         page.close()
 
 
+def _dedup_overlapping_word_boxes(row: list[RawWordBox]) -> list[RawWordBox]:
+    """Drop duplicate/overlapping identical or fake-bold word boxes along the same baseline."""
+    if len(row) <= 1:
+        return row
+    ordered = sorted(row, key=lambda wd: (wd.x0, -(wd.x1 - wd.x0)))
+    kept: list[RawWordBox] = []
+    for wd in ordered:
+        txt_w = wd.text.strip()
+        if not txt_w:
+            continue
+        is_dup = False
+        for k_idx in range(len(kept) - 1, max(-1, len(kept) - 5), -1):
+            prev = kept[k_idx]
+            y_ov = min(wd.y1, prev.y1) - max(wd.y0, prev.y0)
+            min_h = max(1.0, min(wd.y1 - wd.y0, prev.y1 - prev.y0))
+            if y_ov < 0.45 * min_h:
+                continue
+            x_ov = min(wd.x1, prev.x1) - max(wd.x0, prev.x0)
+            min_w = max(0.5, min(wd.x1 - wd.x0, prev.x1 - prev.x0))
+            txt_p = prev.text.strip()
+            if txt_w == txt_p and (x_ov >= 0.05 * min_w or abs(wd.x0 - prev.x1) <= 1.2):
+                # Same token emitted twice back-to-back from overlapping kerning rects (e.g. `Wh` + `Wh`)
+                if len(txt_w) <= 2 or x_ov >= 0.50 * min_w:
+                    # Preserve full union span so the next glyph's kerning gap stays accurate
+                    kept[k_idx] = RawWordBox(
+                        x0=min(prev.x0, wd.x0),
+                        y0=min(prev.y0, wd.y0),
+                        x1=max(prev.x1, wd.x1),
+                        y1=max(prev.y1, wd.y1),
+                        text=prev.text,
+                    )
+                    is_dup = True
+                    break
+        if not is_dup:
+            kept.append(wd)
+    return kept
+
+
+def _join_segment_boxes(seg: list[RawWordBox], avg_h: float, fragmented_row: bool) -> str:
+    """Join word boxes in a line segment, gluing tightly spaced single-char fragments without spaces."""
+    parts: list[str] = []
+    prev_wd: RawWordBox | None = None
+    for wd in seg:
+        piece = wd.text.strip()
+        if not piece:
+            continue
+        if prev_wd is None:
+            parts.append(piece)
+        else:
+            gap = wd.x0 - prev_wd.x1
+            prev_t = parts[-1]
+            # Glue adjacent 1-char (or kerning-split) glyph boxes unless gap clearly marks a word space
+            glue_thr = max(1.8, avg_h * (0.28 if fragmented_row else 0.22))
+            is_short_frag = (len(prev_t) == 1 and prev_t.isalpha()) or (len(piece) == 1 and piece.isalpha())
+            if (fragmented_row or is_short_frag) and gap <= glue_thr:
+                # Trim overlapping duplicate suffix/prefix char from bounded-rect kerning pairs
+                if len(prev_t) >= 2 and len(piece) >= 1 and prev_t[-1] == piece[0] and gap <= 0.5:
+                    parts[-1] = prev_t + piece[1:]
+                else:
+                    parts[-1] = prev_t + piece
+            else:
+                parts.append(piece)
+        prev_wd = wd
+    return re.sub(r"\s+", " ", " ".join(parts)).strip()
+
+
 def group_words_into_lines(words: list[RawWordBox]) -> list[RawLineBox]:
-    """Cluster top-left-origin word boxes into reading-order horizontal lines."""
+    """Cluster top-left-origin word boxes into reading-order horizontal lines.
+
+    Deduplicates kerning-overlapping duplicate glyph boxes and performs gap-aware joining
+    when a caller supplies per-character `RawWordBox`es.
+    """
     if not words:
         return []
     ordered = sorted(words, key=lambda wd: (0.5 * (wd.y0 + wd.y1), wd.x0))
@@ -218,10 +459,14 @@ def group_words_into_lines(words: list[RawWordBox]) -> list[RawLineBox]:
 
     lines: list[RawLineBox] = []
     for row_idx, row in enumerate(rows):
-        row.sort(key=lambda wd: wd.x0)
-        # Split clearly separated horizontal columns on the same baseline (gutter >= 18pt or 2.8x line height)
+        row = _dedup_overlapping_word_boxes(row)
+        if not row:
+            continue
+        # Split clearly separated horizontal columns on the same baseline (gutter >= 16pt or 2.4x line height)
         avg_h = max(4.0, sum(max(2.0, wd.y1 - wd.y0) for wd in row) / len(row))
         gap_thr = max(16.0, avg_h * 2.4)
+        single_alpha_frac = sum(1 for wd in row if len(wd.text.strip()) <= 2 and wd.text.strip().isalpha()) / len(row)
+        fragmented_row = len(row) >= 5 and single_alpha_frac >= 0.55
         segments: list[list[RawWordBox]] = [[row[0]]]
         for wd in row[1:]:
             if wd.x0 - segments[-1][-1].x1 > gap_thr:
@@ -229,13 +474,49 @@ def group_words_into_lines(words: list[RawWordBox]) -> list[RawLineBox]:
             else:
                 segments[-1].append(wd)
         for seg_idx, seg in enumerate(segments):
-            txt = " ".join(wd.text for wd in seg).strip()
+            txt = _join_segment_boxes(seg, avg_h, fragmented_row)
             if not txt:
                 continue
             x0 = min(wd.x0 for wd in seg)
             y0 = min(wd.y0 for wd in seg)
             x1 = max(wd.x1 for wd in seg)
             y1 = max(wd.y1 for wd in seg)
+            alpha_w = [(wd, max(1, sum(1 for c in wd.text if c.isalpha()))) for wd in seg if any(c.isalpha() for c in wd.text)]
+            if alpha_w:
+                tot_a = sum(cnt for _w, cnt in alpha_w)
+                ln_bold = (sum(cnt for w, cnt in alpha_w if w.is_bold) / tot_a) >= 0.55
+                ln_italic = (sum(cnt for w, cnt in alpha_w if w.is_italic) / tot_a) >= 0.55
+            else:
+                ln_bold = False
+                ln_italic = False
+            fs_vals = [w.font_size for w in seg if w.font_size > 0]
+            if fs_vals:
+                ln_fs = float(np.median(fs_vals))
+            else:
+                ln_fs = max(4.0, (y1 - y0) * 0.80)
+            # Coalesce inline style runs across words only when mixed bold/italic styles exist on the line
+            line_runs: list[tuple[str, bool, bool]] | None = None
+            raw_seg_runs: list[list[Any]] = []
+            has_style_data = any(w.runs for w in seg)
+            if has_style_data:
+                for w_i, wd in enumerate(seg):
+                    w_runs = wd.runs if wd.runs else [(wd.text, wd.is_bold, wd.is_italic)]
+                    for r_i, (r_t, r_b, r_it) in enumerate(w_runs):
+                        piece = ((" " if (w_i > 0 and r_i == 0) else "") + r_t)
+                        if not piece:
+                            continue
+                        if raw_seg_runs and raw_seg_runs[-1][1] == r_b and raw_seg_runs[-1][2] == r_it:
+                            raw_seg_runs[-1][0] += piece
+                        else:
+                            # Attach separating space to adjacent matching style cleanly (never orphan spaces in <em>)
+                            if w_i > 0 and r_i == 0 and piece.startswith(" ") and raw_seg_runs:
+                                raw_seg_runs[-1][0] += " "
+                                piece = piece[1:]
+                            if piece:
+                                raw_seg_runs.append([piece, r_b, r_it])
+                styles_seen = {(bool(r[1]), bool(r[2])) for r in raw_seg_runs if r[0].strip()}
+                if len(styles_seen) > 1:
+                    line_runs = [(str(r[0]), bool(r[1]), bool(r[2])) for r in raw_seg_runs]
             lines.append(
                 RawLineBox(
                     x0=round(x0, 1),
@@ -245,15 +526,137 @@ def group_words_into_lines(words: list[RawWordBox]) -> list[RawLineBox]:
                     text=txt,
                     block_id=row_idx,
                     par_id=seg_idx,
-                    font_size=round(max(4.0, (y1 - y0) * 0.80), 1),
+                    font_size=round(ln_fs, 1),
+                    is_bold=ln_bold,
+                    is_italic=ln_italic,
+                    style_runs=line_runs,
                 )
             )
     return lines
 
 
+def extract_pdfminer_lines(pdf_path: Path | str, page_index: int) -> list[RawLineBox]:
+    """Fallback single-page line extractor using `pdfminer.six` LAParams (MIT)."""
+    from pdfminer.high_level import extract_pages
+    from pdfminer.layout import LAParams, LTTextContainer, LTTextLine
+
+    out: list[RawLineBox] = []
+    for layout in extract_pages(str(pdf_path), page_numbers=[page_index], laparams=LAParams()):
+        page_h = float(layout.height)
+        blk_id = 0
+        for elem in layout:
+            if not isinstance(elem, LTTextContainer):
+                continue
+            blk_id += 1
+            par_id = 0
+            for ln in elem:
+                if not isinstance(ln, LTTextLine):
+                    continue
+                txt = re.sub(r"\s+", " ", (ln.get_text() or "").replace("\ufffe", "-")).strip()
+                if not txt:
+                    continue
+                par_id += 1
+                x0, y0_b, x1, y1_b = [float(v) for v in ln.bbox]
+                y0 = max(0.0, page_h - y1_b)
+                y1 = max(y0, page_h - y0_b)
+                out.append(
+                    RawLineBox(
+                        x0=round(x0, 1),
+                        y0=round(y0, 1),
+                        x1=round(x1, 1),
+                        y1=round(y1, 1),
+                        text=txt,
+                        block_id=blk_id,
+                        par_id=par_id,
+                        font_size=round(max(4.0, (y1 - y0) * 0.80), 1),
+                    )
+                )
+        break
+    return out
+
+
 def extract_page_lines_from_doc(doc: pdfium.PdfDocument, page_index: int) -> tuple[float, float, list[RawLineBox]]:
-    w, h, _rot, _txt, words = extract_page_words_and_text(doc, page_index)
+    w, h, _rot, _txt, words = extract_page_words_and_text(doc, page_index, include_styles=True)
     return w, h, group_words_into_lines(words)
+
+
+def extract_pdf_bookmarks(doc: pdfium.PdfDocument) -> list[tuple[int, str, int]]:
+    """Extract embedded PDF outline bookmarks as `(level_1based, title, pdf_page_1based)`."""
+    out: list[tuple[int, str, int]] = []
+    n_pages = len(doc)
+    try:
+        for item in doc.get_toc():
+            title = re.sub(r"\s+", " ", (item.get_title() or "")).strip()
+            if not title:
+                continue
+            dest = item.get_dest()
+            if dest is None:
+                continue
+            pidx = dest.get_index()
+            if pidx is None or pidx < 0 or pidx >= n_pages:
+                continue
+            lvl = max(1, int(getattr(item, "level", 0) or 0) + 1)
+            out.append((lvl, title, int(pidx) + 1))
+    except Exception:
+        return []
+    return out
+
+
+def extract_page_links(doc: pdfium.PdfDocument, page_index: int) -> list[dict[str, Any]]:
+    """Extract PDF internal GoTo/Dest and external URI link annotations for a single page."""
+    import ctypes
+    import pypdfium2.raw as pdf_raw
+
+    out: list[dict[str, Any]] = []
+    page = doc[page_index]
+    try:
+        _w, h = page.get_size()
+        tp = page.get_textpage()
+        try:
+            pos = ctypes.c_int(0)
+            annot = pdf_raw.FPDF_LINK()
+            while pdf_raw.FPDFLink_Enumerate(page.raw, ctypes.byref(pos), ctypes.byref(annot)):
+                rect = pdf_raw.FS_RECTF()
+                if not pdf_raw.FPDFLink_GetAnnotRect(annot, ctypes.byref(rect)):
+                    continue
+                dest = pdf_raw.FPDFLink_GetDest(doc.raw, annot)
+                dest_idx = int(pdf_raw.FPDFDest_GetDestPageIndex(doc.raw, dest)) if dest else -1
+                uri_str = ""
+                act = pdf_raw.FPDFLink_GetAction(annot)
+                if act:
+                    atype = int(pdf_raw.FPDFAction_GetType(act))
+                    if atype == pdf_raw.PDFACTION_URI:
+                        ulen = int(pdf_raw.FPDFAction_GetURIPath(doc.raw, act, None, 0) or 0)
+                        if ulen > 0:
+                            ub = ctypes.create_string_buffer(ulen)
+                            pdf_raw.FPDFAction_GetURIPath(doc.raw, act, ub, ulen)
+                            uri_str = ub.value.decode("utf-8", "ignore").strip()
+                    elif atype == pdf_raw.PDFACTION_GOTO and dest_idx < 0:
+                        d2 = pdf_raw.FPDFAction_GetDest(doc.raw, act)
+                        if d2:
+                            dest_idx = int(pdf_raw.FPDFDest_GetDestPageIndex(doc.raw, d2))
+                covered = (tp.get_text_bounded(rect.left, rect.bottom, rect.right, rect.top) or "").strip()
+                covered = re.sub(r"\s+", " ", covered)
+                dest_p1 = (dest_idx + 1) if dest_idx >= 0 else None
+                if dest_p1 is not None or uri_str:
+                    out.append({
+                        "rect_tl": [
+                            round(float(rect.left), 1),
+                            round(max(0.0, float(h) - float(rect.top)), 1),
+                            round(float(rect.right), 1),
+                            round(max(0.0, float(h) - float(rect.bottom)), 1),
+                        ],
+                        "dest_page": dest_p1,
+                        "uri": uri_str,
+                        "text": covered,
+                    })
+        finally:
+            tp.close()
+    except Exception:
+        return []
+    finally:
+        page.close()
+    return out
 
 
 def open_pdf(pdf_path: Path | str) -> pdfium.PdfDocument:

@@ -901,5 +901,212 @@ class TestV05KnownIssuesFixes(unittest.TestCase):
         self.assertNotEqual(res_long[3], "ch_001.xhtml")
         self.assertEqual(res_long[3], "ch_004.xhtml")
 
+    def test_group_words_dedup_and_gap_aware_joining(self) -> None:
+        """Per-glyph boxes with kerning-overlapping duplicate bigrams collapse back to clean words."""
+        glyphs = [
+            RawWordBox(10.0, 10.0, 15.0, 18.0, "N"),
+            RawWordBox(15.5, 10.0, 20.0, 18.0, "u"),
+            RawWordBox(20.4, 10.0, 24.5, 18.0, "e"),
+            RawWordBox(24.9, 10.0, 29.0, 18.0, "v"),
+            RawWordBox(29.3, 10.0, 33.5, 18.0, "a"),
+            # Space gap (> 2.2pt)
+            RawWordBox(38.0, 10.0, 44.0, 18.0, "Yo"),
+            RawWordBox(43.6, 10.0, 49.0, 18.0, "Yo"),
+            RawWordBox(49.4, 10.0, 52.5, 18.0, "r"),
+            RawWordBox(52.8, 10.0, 57.0, 18.0, "k"),
+        ]
+        lines = group_words_into_lines(glyphs)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].text, "Nueva York")
+
+    def test_detect_letter_spacing_anomaly_and_ocr_score_penalty(self) -> None:
+        """Detects spaced-letter runs and duplicate bigrams without flagging normal Spanish or initials."""
+        from pdf2epub_local.ocr import _score_quality
+        from pdf2epub_local.recovery import detect_letter_spacing_anomaly
+
+        norm = SpanishNormalizer(enable_symspell=False)
+        clean = "Durante los momentos culminantes de la guerra fría, el Gobierno invirtió recursos en cultura."
+        self.assertFalse(detect_letter_spacing_anomaly(clean, norm)["flagged"])
+
+        initials = "[*] He soñado con T. S. Eliot y J. F. Kennedy. (N. del T.)"
+        self.assertFalse(detect_letter_spacing_anomaly(initials, norm)["flagged"])
+
+        legit_dup = "En la la ciudad, no no se dijo nada más."
+        self.assertFalse(detect_letter_spacing_anomaly(legit_dup, norm)["flagged"])
+
+        spaced = "c o m p r o m e t i d o s e n e s e m o m e n t o. N u e v a Yo Yo r k"
+        res_sp = detect_letter_spacing_anomaly(spaced, norm)
+        self.assertTrue(res_sp["flagged"])
+        self.assertIn("spaced_letter_runs", res_sp["reasons"])
+        self.assertIn("high_single_alpha_ratio", res_sp["reasons"])
+        self.assertIn("dup_bigram_stutter", res_sp["reasons"])
+
+        stutter_only = "Título original: Wh Wh o P a i d t h e P ip ip e r? Th Th e"
+        self.assertTrue(detect_letter_spacing_anomaly(stutter_only, norm)["flagged"])
+
+        self.assertGreater(_score_quality(clean, norm), _score_quality(spaced, norm) + 0.4)
+
+    def test_audit_epub_text_quality_and_cli(self) -> None:
+        """EPUB text quality auditor catches fragmented pg_N slices, synopsis, and opf description."""
+        from click.testing import CliRunner
+        from pdf2epub_local.cli import main as cli_main
+        from pdf2epub_local.recovery import audit_epub_text_quality
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            clean_epub = td_p / "clean.epub"
+            bad_epub = td_p / "bad.epub"
+            meta = BookMetadata(title="Prueba", authors=["Autora"], description="Una descripción normal en español.")
+            write_epub3(
+                clean_epub,
+                meta=meta,
+                chapters=[
+                    EpubChapter(
+                        id="ch1",
+                        filename="ch_001.xhtml",
+                        title="Cap 1",
+                        body_html='<p><span id="pg_1" epub:type="pagebreak"/>Texto limpio con palabras normales y claras en español.</p>',
+                    )
+                ],
+                assets=[],
+                nav_entries=[("Cap 1", "ch_001.xhtml", 1)],
+                landmarks=[("bodymatter", "Texto", "ch_001.xhtml")],
+            )
+            norm = SpanishNormalizer(enable_symspell=False)
+            ok_rep = audit_epub_text_quality(clean_epub, norm)
+            self.assertTrue(ok_rep["ok"])
+            self.assertEqual(ok_rep["flagged_pages_count"], 0)
+
+            bad_meta = BookMetadata(
+                title="Prueba Rota",
+                authors=["Autora"],
+                description="L a t e o r í a d e q u e m u c h o s i n t e l e c t u a l e s",
+            )
+            write_epub3(
+                bad_epub,
+                meta=bad_meta,
+                chapters=[
+                    EpubChapter(
+                        id="syn",
+                        filename="synopsis.xhtml",
+                        title="Sinopsis",
+                        body_html="<p>L a t e o r í a d e q u e m u c h o s i n t e l e c t u a l e s</p>",
+                    ),
+                    EpubChapter(
+                        id="ch1",
+                        filename="ch_001.xhtml",
+                        title="Cap 1",
+                        body_html=(
+                            '<p><span id="pg_189" epub:type="pagebreak"/>Este párrafo anterior está perfectamente escrito en español.</p>'
+                            '<p><span id="pg_190" epub:type="pagebreak"/>c o m p r o m e t i d o s e n N u e v a Yo Yo r k.</p>'
+                        ),
+                    ),
+                ],
+                assets=[],
+                nav_entries=[("Cap 1", "ch_001.xhtml", 1)],
+                landmarks=[("bodymatter", "Texto", "ch_001.xhtml")],
+            )
+            bad_rep = audit_epub_text_quality(bad_epub, norm)
+            self.assertFalse(bad_rep["ok"])
+            self.assertEqual([p["printed_page"] for p in bad_rep["flagged_pages"]], [190])
+            self.assertEqual([f["file"] for f in bad_rep["flagged_files"]], ["OEBPS/synopsis.xhtml"])
+            self.assertIsNotNone(bad_rep["opf_description"])
+
+            runner = CliRunner()
+            r_ok = runner.invoke(cli_main, ["audit", str(clean_epub)])
+            self.assertEqual(r_ok.exit_code, 0)
+            r_bad = runner.invoke(cli_main, ["audit", str(bad_epub)])
+            self.assertEqual(r_bad.exit_code, 1)
+
+    def test_bold_heading_promotion_and_style_break(self) -> None:
+        """Bold larger chapter titles split cleanly from body epigraphs and promote to h2/h3."""
+        norm = SpanishNormalizer(enable_symspell=False)
+        pages = {
+            1: PageTextResult(
+                pdf_page=1, width=600, height=800, source="born_digital",
+                score_selected=1.0, score_embedded=1.0, score_tesseract=None,
+                deskew_angle=0.0, rotated_cw=0,
+                lines=[
+                    LineBox(60, 120, 260, 148, "Capítulo Uno", font_size=28.0, is_bold=True),
+                    LineBox(60, 156, 520, 176, "Este es el texto normal de un párrafo suficientemente largo para fijar la mediana tipográfica.", font_size=20.0),
+                    LineBox(60, 200, 220, 220, "Subtítulo en negrita", font_size=20.0, is_bold=True),
+                    LineBox(60, 226, 520, 246, "Otro párrafo corrido del libro digital con más de cuarenta caracteres de texto limpio.", font_size=20.0),
+                ],
+            ),
+        }
+        cleaned, _off = clean_pages_and_infer_offset(pages, norm, is_two_col_book=False)
+        kinds = [(p.kind, p.text, p.is_bold) for p in cleaned[0].body_paragraphs]
+        self.assertEqual(kinds[0][0], "h2")
+        self.assertEqual(kinds[0][1], "Capítulo Uno")
+        self.assertEqual(kinds[1][0], "p")
+        self.assertEqual(kinds[2][0], "h3")
+        self.assertEqual(kinds[2][1], "Subtítulo en negrita")
+        self.assertEqual(kinds[3][0], "p")
+
+    def test_born_digital_sparse_pdf_not_misclassified_and_preflight(self) -> None:
+        """A born-digital PDF with sparse endnote pages stays text_reflowable_1col and passes pre-flight."""
+        from pdf2epub_local.preflight import run_preflight_check
+
+        def _write_digital_pdf(out_path: Path) -> None:
+            objs: list[bytes] = []
+            def add(b: bytes) -> int:
+                objs.append(b)
+                return len(objs)
+
+            # Reserve ids: 1=Catalog, 2=Pages, 3=F1, 4=F2, 5=Outlines
+            for _ in range(5):
+                objs.append(b"")
+            page_ids: list[int] = []
+            for i in range(1, 21):
+                body = (
+                    "Durante la guerra fria se escribieron documentos extensos con notas al final [1]."
+                    if i <= 10
+                    else f"[{i}] Nota breve."
+                )
+                stream = (
+                    f"BT /F2 18 Tf 60 760 Td (Seccion {i}) Tj ET\n"
+                    f"BT /F1 11 Tf 60 720 Td ({body}) Tj ET\n"
+                ).encode("latin-1")
+                cid = add(f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"endstream")
+                pid = add(
+                    f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+                    f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {cid} 0 R >>".encode("ascii")
+                )
+                page_ids.append(pid)
+            bm1 = add(f"<< /Title (Seccion 1) /Parent 5 0 R /Dest [{page_ids[0]} 0 R /Fit] /Next 0 0 R >>".encode("ascii"))
+            bm2 = add(f"<< /Title (Notas) /Parent 5 0 R /Dest [{page_ids[10]} 0 R /Fit] /Prev {bm1} 0 R >>".encode("ascii"))
+            objs[bm1 - 1] = f"<< /Title (Seccion 1) /Parent 5 0 R /Dest [{page_ids[0]} 0 R /Fit] /Next {bm2} 0 R >>".encode("ascii")
+            objs[0] = b"<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>"
+            kids = " ".join(f"{p} 0 R" for p in page_ids)
+            objs[1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("ascii")
+            objs[2] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+            objs[3] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>"
+            objs[4] = f"<< /Type /Outlines /First {bm1} 0 R /Last {bm2} 0 R /Count 2 >>".encode("ascii")
+
+            buf = bytearray(b"%PDF-1.4\n")
+            offsets = [0]
+            for idx, body_b in enumerate(objs, start=1):
+                offsets.append(len(buf))
+                buf.extend(f"{idx} 0 obj\n".encode("ascii"))
+                buf.extend(body_b)
+                buf.extend(b"\nendobj\n")
+            xref_pos = len(buf)
+            buf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+            for off in offsets[1:]:
+                buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+            buf.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+            out_path.write_bytes(bytes(buf))
+
+        with tempfile.TemporaryDirectory() as td:
+            pdf_p = Path(td) / "digital_notes.pdf"
+            _write_digital_pdf(pdf_p)
+            pf = run_preflight_check(pdf_p)
+            self.assertEqual(pf["archetype"], "text_reflowable_1col")
+            self.assertEqual(pf["recommended_route"], "reflow_digital_fast")
+            self.assertEqual(pf["ocr_needed_pages_est"], 0)
+            self.assertEqual(pf["bookmarks_count"], 2)
+            self.assertGreater(pf["typography_sample"]["bold_lines"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

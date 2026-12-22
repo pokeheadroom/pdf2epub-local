@@ -1,59 +1,68 @@
-# `pdf2epub-local` (v0.5.0)
+# `pdf2epub-local` (v0.6.0)
 
-Zero-LLM, 100% local PDF/scan-to-EPUB3 converter engineered from real-world tests on archival scanned books (dense two-column chronicles with footnotes, single-column memoirs with corrupted PDF metadata and bleed-through, and large-format photography books with essays, inset ads, reproduced newspaper pages, and panoramic spreads).
+Zero-LLM, 100% local PDF/scan-to-EPUB3 converter engineered from real-world tests on archival scanned books (dense two-column chronicles with footnotes, single-column memoirs with corrupted PDF metadata and bleed-through, large-format photography books with essays, inset ads, reproduced newspaper pages, and panoramic spreads) and born-digital illustrated books with embedded bookmarks, typography, and bidirectional notes.
 
-- **License:** MIT (source code) — uses permissive `pypdfium2` (Apache-2.0/BSD-3) + `pdfminer.six` (MIT) + optional `pdf-inspector` (MIT) + optional `rapid-layout` `PP_DOC_LAYOUTV3` ONNX (Apache-2.0) + optional `rapidocr` Latin `PP-OCRv5` ONNX (Apache-2.0), with **zero AGPL dependencies**. The bundled Spanish frequency list `es_50k.txt` is redistributed under **CC BY-SA 4.0** (see [`NOTICE.md`](NOTICE.md)).
+- **License:** MIT (source code) — uses permissive `pypdfium2` (Apache-2.0/BSD-3) + `pdfminer.six` (MIT) + optional `pdf-inspector` (MIT) + optional `rapid-layout` `PP_DOC_LAYOUTV3` ONNX (Apache-2.0) + optional `rapidocr` Latin `PP-OCRv5` ONNX (Apache-2.0) + optional `pywebview` (BSD-3), with **zero AGPL dependencies**. The bundled Spanish frequency list `es_50k.txt` is redistributed under **CC BY-SA 4.0** (see [`NOTICE.md`](NOTICE.md)).
 - **Privacy & Offline First:** No cloud APIs, no telemetry, no LLM calls, no `shell=True`, and `report.json` redacts absolute local filesystem paths to basenames by default.
-- **Empirical results, failures & next steps:** See [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) for the complete `v0.5.0` verified improvements and remaining roadmap.
+- **Empirical results, failures & next steps:** See [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) for verified `v0.6.0` outcomes and remaining minor polish items.
 
-## Release Downloads (`v0.5.0`)
+## Release Downloads (`v0.6.0`)
 
-- `pdf2epub_local-0.5.0-py3-none-any.whl` — installable Python wheel
-- `pdf2epub_local-0.5.0.tar.gz` — source distribution
+- `pdf2epub-local-v0.6.0-win-x64-portable.zip` — standalone Windows desktop GUI executable (zero ONNX weights bundled; multi-source toolset fetcher + local file import included)
+- `pdf2epub_local-0.6.0-py3-none-any.whl` — installable Python wheel
+- `pdf2epub_local-0.6.0.tar.gz` — source distribution
 - `SHA256SUMS.txt` — SHA-256 checksums
 
-## Benchmark Results on Reference Corpus (All 3 Pass W3C EPUBCheck v5.4.0)
+## Benchmark Results on Reference Corpus (All 4 Pass W3C EPUBCheck v5.4.0)
 
-| Reference Book | Mode | Pages | Source → EPUB3 | Key `v0.5.0` Outcomes | EPUBCheck v5.4.0 |
+| Reference Book | Mode | Pages | Source → EPUB3 | Key `v0.6.0` Outcomes | EPUBCheck v5.4.0 |
 |---|---|---:|---:|---|---|
-| *Historia verdadera de la conquista de la Nueva España* | Reflowable 2-col + footnotes + 2 upright map plates | 748 | 53.42 MB → **1.62 MB** | **201 chapter-TOC entries**, **190/201 spine cross-links (0 local-median outliers)**, **57/57 footnotes preserved**, **13/57 live inline `noteref` links** (`16` dropped superscripts recovered across `13` pages; `p. 12`/`p. 50` FPs eliminated), `436,544` words, `184.3s` (cached base OCR + fresh TOC/superscripts) | **PASS** (F=0, E=0, W=0) |
-| *Crónica del poder* | Reflowable 1-col | 482 | 34.28 MB → **1.02 MB** | **7/7 TOC entries**, **7/7 spine cross-links**, **2/2 live inline `noteref` links**, `249,208` words, `11.5s` (cached base OCR) | **PASS** (F=0, E=0, W=0) |
-| *México: fotografía y revolución* | **Hybrid reflow + figure extraction** | 246 | 28.39 MB → **22.01 MB** *(was 33.96 MB FXL)* | **193 cropped figures**, **7 stitched panoramas** (edge-preserving seam equalization, zero bright-sky halos), **49 exact-`y` inset placements** (incl. `p. 47` Kodak ad), **48 essay pages reflowed**, **153 mixed pages separated**, **87 Stage-2 flagged pages** (`49` logged consensus/`RapidOCR` events; `p. 6` & `p. 9` fixed), **50,429 selectable words** (`+250` vs v0.4, `+1,633` vs v0.3), `225` page-list anchors, `537.4s` fresh (`Stage-2 ~194s`) | **PASS** (F=0, E=0, W=0) |
+| *La CIA y la guerra fría cultural* | **Digital `native_separated` fast path** (`mode="auto"`) | 1,689 | 5.10 MB → **1.86 MB** | Classified `text_reflowable_1col` (**99.9% born-digital**), **`31.9s`** *(was `2,659.2s` / 44.3 min!)*, **`34` chapters from PDF bookmarks**, **`2,572` bidirectional `[N]` ↔ `«` links**, **`17` native figures**, bold headings + inline italics (`<em>`), **`audit`: `0` flagged pages / `0` flagged files** *(was `17` pp. + `2` files + OPF)* | **PASS** (F=0, E=0, W=0) |
+| *Historia verdadera de la conquista de la Nueva España* | Reflowable 2-col + footnotes + 2 upright map plates | 748 | 53.42 MB → **1.62 MB** | **201 chapter-TOC entries**, **190/201 spine cross-links (0 local-median outliers)**, **57/57 footnotes preserved**, **13/57 live inline `noteref` links** (`16` dropped superscripts recovered), `436,544` words *(verified `v0.5.0`)* | **PASS** (F=0, E=0, W=0) |
+| *Crónica del poder* | Reflowable 1-col | 482 | 34.28 MB → **1.02 MB** | **7/7 TOC entries**, **7/7 spine cross-links**, **2/2 live inline `noteref` links**, `249,208` words *(verified `v0.5.0`)* | **PASS** (F=0, E=0, W=0) |
+| *México: fotografía y revolución* | Hybrid reflow + figure extraction | 246 | 28.39 MB → **22.01 MB** *(was 33.96 MB FXL)* | **193 cropped figures**, **7 stitched panoramas** (halo-free seam blending), **49 exact-`y` inset placements**, **87 Stage-2 flagged pages** (`p. 6` & `p. 9` fixed), **50,429 selectable words**, `537.4s` fresh *(verified `v0.5.0`)* | **PASS** (F=0, E=0, W=0) |
 
-> No copyrighted PDFs, generated EPUBs, OCR caches, or ONNX model weights are included in this repository.
+> No copyrighted PDFs, generated EPUBs, OCR caches, or ONNX model weights are included in this repository or release binaries.
 
 ## Installation
 
 ```bash
 # Core install (MIT source + CC BY-SA 4.0 es_50k.txt)
-pip install pdf2epub_local-0.5.0-py3-none-any.whl
+pip install pdf2epub_local-0.6.0-py3-none-any.whl
 
-# Recommended extras: layer check + ONNX figure separation + Latin PP-OCRv5 escalation
-pip install "pdf2epub-local[inspect,layout,neural-ocr]"
+# Recommended extras: layer check + ONNX figure separation + Latin PP-OCRv5 + Desktop GUI
+pip install "pdf2epub-local[inspect,layout,neural-ocr,gui]"
 ```
 
-External user-installed tools: **Tesseract OCR 5** (`spa`, `eng`, `osd`) and optional **Java + W3C EPUBCheck v5.4.0** (discovered via `--epubcheck-jar`, `EPUBCHECK_JAR`, or `PATH`).
+External user-installed tools: **Tesseract OCR 5** (`spa`, `eng`, `osd`) and optional **Java + W3C EPUBCheck v5.4.0** (managed via `pdf2epub-local setup` or the GUI **Toolset & Models** tab, which supports multiple mirrors + manual local file import with format/hash verification).
 
 ## Usage
 
 ```bash
+pdf2epub-local preflight "book.pdf" -o preflight.json
 pdf2epub-local inspect "book.pdf" -o forensics.json
 pdf2epub-local convert "book.pdf" -o "out/book.epub" --mode auto --ocr always
+pdf2epub-local audit "out/book.epub"
 pdf2epub-local validate "out/book.epub"
+pdf2epub-local setup --download-all
+pdf2epub-local gui
 ```
 
 ## Architecture
 
 | Module | Role |
 |---|---|
-| `pdf_backend.py` | Permissive `pypdfium2` + `pdfminer.six` abstraction + lossless `extract_native_page_images()` for `native_separated` PDFs |
+| `pdf_backend.py` | Permissive `pypdfium2` + `pdfminer.six` abstraction: charbox whole-word assembly (zero kerning stutter), inline bold/italic/font-size extraction, PDF bookmarks, internal/external PDF link extraction, lossless `extract_native_page_images()`, and `extract_pdfminer_lines()` fallback |
+| `preflight.py` | Fast zero-OCR pre-flight estimator (archetype, routing, OCR-page estimate, bookmarks, links, bold headings, spacing anomalies) |
 | `layer_check.py` | `pdf-inspector` (MIT) wrapper + per-page `native_separated` vs `flattened_raster` classifier |
-| `forensics.py` | MRC audit, metadata sanitizer, `p85` photo/plate scorer, archetype classifier, fingerprinted cache |
-| `layout_onnx.py` | `PP_DOC_LAYOUTV3` (Apache-2.0 ONNX) figure separation, frame expansion, nested plate merging, 240-DPI image-masked OCR, panoramic spread stitching + seam equalization |
-| `recovery.py` | Multi-recipe problem-region recovery (`soft_bgnorm`, `strong_bleed`, `faint_gray_lift`, `dotted_leader_mask`, `sauvola_local`, `upscale_2x`, `dewarp_deskew`), 2-stage `RapidOCR` Latin `PP-OCRv5` escalation, dual-angle plate orientation, Roman monotonicity, `recovery_events` audit dicts |
-| `ocr.py` | Multiprocessing Tesseract 5 TSV OCR, multi-recipe TOC margin voting, `RapidOCR` Latin `PP-OCRv5` (`ModelType.MOBILE`) runner |
-| `layout.py` | Header/footer/folio stripping (footnote-safe leading-digit guard + generic repeating bottom-footer detector), offset voting, 2-col gutter, footnotes, cross-column/page stitching |
-| `normalize.py` | `ftfy` + NFC, non-double-counting Spanish OCR rules (incl. `CAPíruLo`/`CaPftuLo`), leading-digit swaps, hardened caption plausibility guard |
+| `forensics.py` | MRC audit, metadata sanitizer, `p85` photo/plate scorer, born-digital-aware archetype classifier, fingerprinted cache |
+| `bootstrap.py` | Multi-source allowlisted HTTPS toolset fetcher (ModelScope, Hugging Face, GitHub Releases, jsDelivr CDN), local file import validation (ORT load / ZIP+JAR / SHA-256), and `toolset_debug.jsonl` diagnostics |
+| `gui_server.py` / `gui_app.py` / `gui_static/` | Loopback-only (`127.0.0.1`) token-authenticated `pywebview` GUI: queue runner, pre-flight & audit controls, Onion Skin / Split Curtain / Side-by-Side viewer, and live pre-conversion visual cross-reference overlay |
+| `layout_onnx.py` | `PP_DOC_LAYOUTV3` (Apache-2.0 ONNX) figure separation, frame expansion, nested plate merging, 240-DPI image-masked OCR, panoramic spread stitching + edge-preserving seam equalization |
+| `recovery.py` | Multi-recipe problem-region recovery, 2-stage `RapidOCR` Latin `PP-OCRv5` consensus, `detect_letter_spacing_anomaly()`, `audit_epub_text_quality()`, superscript recovery, dual-angle plate orientation |
+| `ocr.py` | Multiprocessing Tesseract 5 TSV OCR (spacing-anomaly-penalized quality scoring), multi-recipe TOC margin voting, `RapidOCR` Latin `PP-OCRv5` runner |
+| `layout.py` | Header/footer/folio stripping, offset voting, 2-col gutter, footnotes, bold `h2`/`h3` promotion, inline style-run preservation, cross-column/page stitching |
+| `normalize.py` | `ftfy` + NFC, non-double-counting Spanish OCR rules, leading-digit swaps, hardened caption plausibility guard |
 | `structure.py` | GS1 ISBN-10/13 validator, back-cover blurb extractor, TextRank fallback, dual-mode TOC parser, alphabetical name-index detector |
 | `epub_builder.py` | Direct `zipfile` EPUB3 writer, path-traversal guard, Reflowable / Hybrid / FXL, `nav.xhtml`, `toc.ncx` |
 | `validator.py` | Portable EPUBCheck wrapper |
@@ -64,4 +73,4 @@ pdf2epub-local validate "out/book.epub"
 python -m unittest discover -s tests -v
 ```
 
-`48/48` unit tests pass. See [`SECURITY.md`](SECURITY.md) for the offline/zero-LLM threat model and pre-release audit checklist.
+`61/61` unit tests pass. See [`SECURITY.md`](SECURITY.md) for the offline/zero-LLM threat model and pre-release audit checklist.

@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="pdf2epub-token" content="__SESSION_TOKEN__" />
+  <title>pdf2epub-local — Zero-LLM PDF to EPUB3</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-mark">P3</div>
+      <div>
+        <div class="brand-name">pdf2epub-local <span class="pill ver">v0.6.0</span></div>
+        <div class="brand-sub">Zero-LLM · Offline-First · Permissive ONNX &amp; EPUB3</div>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="queue" role="tab">Queue &amp; Convert</button>
+      <button class="tab" data-tab="compare" role="tab">Compare &amp; Onion Skin</button>
+      <button class="tab" data-tab="toolset" role="tab">Toolset &amp; Models</button>
+    </nav>
+    <div class="status-cluster">
+      <span id="global-status-dot" class="dot idle"></span>
+      <span id="global-status-text">Ready</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- TAB 1: QUEUE & CONVERT -->
+    <section id="tab-queue" class="panel active">
+      <div class="toolbar card">
+        <div class="btn-group">
+          <button id="btn-add-files" class="btn primary">+ Add PDF Files</button>
+          <button id="btn-add-folder" class="btn">+ Add Folder</button>
+          <label class="chk"><input type="checkbox" id="chk-recursive" /> Recursive</label>
+          <button id="btn-clear-queue" class="btn ghost">Clear</button>
+        </div>
+        <div class="btn-group">
+          <button id="btn-audit-epub" class="btn">Audit EPUB…</button>
+          <button id="btn-start" class="btn accent">Start Queue</button>
+          <button id="btn-stop" class="btn danger" disabled>Stop After Book</button>
+        </div>
+      </div>
+
+      <div id="queue-audit-feedback" class="card hidden"></div>
+      <div id="queue-preflight-card" class="card hidden"></div>
+      <div id="manual-epub-row" class="card manual-row hidden">
+        <input type="text" id="manual-epub-input" placeholder="Paste full path to an .epub file to audit for spaced letters / duplicate bigrams..." />
+        <button id="btn-manual-audit-go" class="btn sm primary">Audit</button>
+        <button id="btn-manual-audit-cancel" class="btn sm ghost">Cancel</button>
+      </div>
+
+      <div class="options-bar card">
+        <label>Mode
+          <select id="opt-mode">
+            <option value="auto" selected>auto</option>
+            <option value="reflow">reflow</option>
+            <option value="hybrid">hybrid (ONNX figures)</option>
+            <option value="fxl">fxl (fixed layout)</option>
+          </select>
+        </label>
+        <label>OCR
+          <select id="opt-ocr">
+            <option value="always" selected>always</option>
+            <option value="auto">auto</option>
+            <option value="embedded">embedded</option>
+          </select>
+        </label>
+        <label>DPI <input type="number" id="opt-dpi" value="280" min="120" max="400" step="10" /></label>
+        <label>Workers <input type="number" id="opt-workers" value="6" min="1" max="16" /></label>
+        <label>Bleed
+          <select id="opt-bleed">
+            <option value="soft" selected>soft</option>
+            <option value="strong">strong</option>
+          </select>
+        </label>
+        <label class="chk"><input type="checkbox" id="opt-dewarp" /> Dewarp</label>
+        <label class="chk"><input type="checkbox" id="opt-cache" checked /> Use Cache</label>
+        <label class="out-dir-lbl">Output
+          <span class="path-pick">
+            <input type="text" id="opt-output-dir" placeholder="Output directory" />
+            <button id="btn-pick-output" class="btn sm">Browse…</button>
+          </span>
+        </label>
+      </div>
+
+      <div id="manual-path-row" class="card manual-row hidden">
+        <input type="text" id="manual-path-input" placeholder="Paste full path to a PDF file or folder (browser fallback mode)..." />
+        <button id="btn-manual-add-file" class="btn sm">Add File</button>
+        <button id="btn-manual-add-folder" class="btn sm">Add Folder</button>
+      </div>
+
+      <div class="card table-wrap">
+        <table class="queue-table">
+          <thead>
+            <tr>
+              <th>Document</th>
+              <th>Pages</th>
+              <th>Archetype</th>
+              <th>Status / Stage</th>
+              <th>Metrics</th>
+              <th>EPUBCheck</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="queue-tbody">
+            <tr><td colspan="7" class="empty-cell">No PDFs loaded yet. Click <strong>+ Add PDF Files</strong> or <strong>+ Add Folder</strong> to begin.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card log-card">
+        <div class="log-header">
+          <span>Live Pipeline Console</span>
+          <span id="log-stage-badge" class="pill">Idle</span>
+        </div>
+        <pre id="log-console" class="log-console"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 2: COMPARE & ONION SKIN -->
+    <section id="tab-compare" class="panel">
+      <div class="compare-controls card">
+        <div class="ctrl-row">
+          <label>Document
+            <select id="cmp-job"></select>
+          </label>
+          <label>Target
+            <select id="cmp-target-type">
+              <option value="page">PDF Page</option>
+              <option value="panorama">Panorama Spread</option>
+            </select>
+          </label>
+          <div id="cmp-page-nav" class="stepper">
+            <button id="btn-prev-page" class="btn sm">◀</button>
+            <input type="number" id="cmp-page" value="1" min="1" />
+            <span id="cmp-page-total" class="muted">/ 1</span>
+            <button id="btn-next-page" class="btn sm">▶</button>
+          </div>
+          <label id="cmp-pano-wrap" class="hidden">Spread
+            <select id="cmp-pano"></select>
+          </label>
+          <label>Layer A
+            <select id="cmp-layer-a">
+              <option value="raw" selected>Original PDF</option>
+              <option value="bgnorm">BG-Normalized Gray</option>
+              <option value="masked">Masked OCR Input</option>
+              <option value="overlay">Layout BBox Overlay</option>
+            </select>
+          </label>
+          <label>Layer B
+            <select id="cmp-layer-b">
+              <option value="overlay" selected>Layout BBox Overlay</option>
+              <option value="bgnorm">BG-Normalized Gray</option>
+              <option value="masked">Masked OCR Input</option>
+              <option value="epub">Reflowed EPUB Page</option>
+              <option value="raw">Original PDF</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="ctrl-row second">
+          <div class="seg" role="group" aria-label="View mode">
+            <button class="seg-btn active" data-mode="onion">Onion Skin</button>
+            <button class="seg-btn" data-mode="wipe">Split Curtain</button>
+            <button class="seg-btn" data-mode="side">Side by Side</button>
+          </div>
+
+          <div id="onion-controls" class="inline-ctrl">
+            <label>Opacity <input type="range" id="cmp-opacity" min="0" max="100" value="50" /> <span id="cmp-opacity-val">50%</span></label>
+            <label>Blend
+              <select id="cmp-blend">
+                <option value="normal" selected>Normal</option>
+                <option value="difference">Difference</option>
+                <option value="multiply">Multiply</option>
+                <option value="screen">Screen</option>
+              </select>
+            </label>
+            <button id="btn-blink" class="btn sm" title="Shortcut: Space">Blink A↔B</button>
+          </div>
+
+          <div class="inline-ctrl">
+            <button id="btn-zoom-out" class="btn sm">−</button>
+            <span id="cmp-zoom-val" class="zoom-lbl">100%</span>
+            <button id="btn-zoom-in" class="btn sm">+</button>
+            <button id="btn-zoom-reset" class="btn sm ghost">Fit</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="cmp-stage-shell" class="stage-shell card">
+        <div id="cmp-empty" class="empty-stage">Load a PDF in <strong>Queue &amp; Convert</strong> to inspect pages, bounding boxes, panoramas, and reflowed EPUB output with onion-skinning.</div>
+
+        <!-- Overlay / Onion / Wipe viewport -->
+        <div id="cmp-overlay-wrap" class="viewport hidden" tabindex="0">
+          <div id="cmp-stack" class="layer-stack">
+            <img id="img-a-ov" class="layer-media base" alt="Layer A" draggable="false" />
+            <div id="layer-b-clip" class="layer-b-clip">
+              <img id="img-b-ov" class="layer-media overlay" alt="Layer B" draggable="false" />
+              <iframe id="iframe-b-ov" class="layer-media overlay hidden" sandbox="" title="EPUB Preview"></iframe>
+            </div>
+            <div id="wipe-handle" class="wipe-handle hidden" aria-label="Drag split divider">
+              <div class="wipe-knob">↔</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Side-by-side viewport (exact locked dimensions + synced scroll/zoom) -->
+        <div id="cmp-side-wrap" class="side-wrap hidden">
+          <div class="side-pane" id="pane-a">
+            <div class="pane-tag" id="tag-a">Layer A</div>
+            <div class="pane-scroll" id="scroll-a">
+              <img id="img-a-side" class="side-media" alt="Layer A" draggable="false" />
+            </div>
+          </div>
+          <div class="side-pane" id="pane-b">
+            <div class="pane-tag" id="tag-b">Layer B</div>
+            <div class="pane-scroll" id="scroll-b">
+              <img id="img-b-side" class="side-media" alt="Layer B" draggable="false" />
+              <iframe id="iframe-b-side" class="side-media hidden" sandbox="" title="EPUB Preview"></iframe>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card info-strip">
+        <div id="cmp-metrics" class="metrics-row">
+          <span class="muted">Select a page to view OCR stats, detected figures, styles, links, and recovery diffs.</span>
+        </div>
+        <div class="overlay-legend small muted">
+          <span>Overlay key:</span>
+          <span class="pill" style="border-color:#3b82f6;color:#93c5fd;">Blue: text</span>
+          <span class="pill" style="border-color:#a855f7;color:#d8b4fe;">Purple: bold / heading</span>
+          <span class="pill" style="border-color:#06b6d4;color:#67e8f9;">Cyan: italic</span>
+          <span class="pill" style="border-color:#10b981;color:#6ee7b7;">Green: PDF link</span>
+          <span class="pill" style="border-color:#f59e0b;color:#fcd34d;">Amber: figure</span>
+          <span class="pill" style="border-color:#ef4444;color:#fca5a5;">Red: spaced letters</span>
+        </div>
+        <div id="cmp-recovery-pills" class="recovery-pills"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: TOOLSET & MODELS -->
+    <section id="tab-toolset" class="panel">
+      <div class="toolbar card">
+        <div>
+          <div class="section-title">Optimal Local Toolset &amp; ONNX Models</div>
+          <div class="muted small">Toolset directory: <code id="ts-dir">—</code></div>
+        </div>
+        <div class="btn-group">
+          <button id="btn-ts-refresh" class="btn">Verify Hashes</button>
+          <button id="btn-ts-download" class="btn accent">Fetch Missing Optimal Toolset</button>
+        </div>
+      </div>
+
+      <div id="ts-dl-bar-wrap" class="card hidden">
+        <div class="dl-row">
+          <span id="ts-dl-label">Downloading…</span>
+          <span id="ts-dl-pct">0%</span>
+        </div>
+        <div class="progress-track"><div id="ts-dl-fill" class="progress-fill"></div></div>
+      </div>
+
+      <div class="card extras-strip" id="ts-extras"></div>
+
+      <div id="ts-import-feedback" class="card hidden"></div>
+
+      <div class="card manual-row hidden" id="ts-manual-import-row">
+        <span id="ts-manual-import-lbl" class="muted small" style="align-self:center;white-space:nowrap;">Import file:</span>
+        <input type="text" id="ts-manual-import-path" placeholder="Paste local file path (.onnx / .traineddata / .zip / .jar)..." />
+        <label class="chk" style="white-space:nowrap;"><input type="checkbox" id="ts-allow-alt-hash" /> Allow alt ONNX hash</label>
+        <button id="btn-ts-manual-import-go" class="btn sm primary">Import</button>
+        <button id="btn-ts-manual-import-cancel" class="btn sm ghost">Cancel</button>
+      </div>
+
+      <div class="card table-wrap">
+        <table class="queue-table">
+          <thead>
+            <tr>
+              <th>Asset</th>
+              <th>License</th>
+              <th>Size</th>
+              <th>Sources / Mirror</th>
+              <th>Status</th>
+              <th>SHA-256</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="ts-assets-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="section-title">System Runtimes (External Official Installers)</div>
+        <div id="ts-externals" class="ext-grid"></div>
+      </div>
+
+      <div class="card log-card">
+        <div class="log-header">
+          <span>Toolset Diagnostics &amp; Debug Log <span class="muted small">(<code>toolset_debug.jsonl</code>)</span></span>
+          <div class="btn-group">
+            <button id="btn-ts-log-refresh" class="btn sm">Refresh Log</button>
+            <button id="btn-ts-log-clear" class="btn sm ghost">Clear Log</button>
+          </div>
+        </div>
+        <pre id="ts-debug-log" class="log-console"></pre>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -59,8 +59,9 @@ h1, h2, h3 {
   break-after: avoid;
   margin: 1.4em 0 0.8em 0;
 }
-h1 { font-size: 1.45em; letter-spacing: 0.03em; }
-h2 { font-size: 1.15em; font-weight: normal; font-style: italic; }
+h1 { font-size: 1.5em; font-weight: bold; letter-spacing: 0.02em; }
+h2 { font-size: 1.22em; font-weight: bold; font-style: normal; }
+h3 { font-size: 1.05em; font-weight: bold; font-style: normal; text-align: left; }
 p {
   margin: 0 0 0.35em 0;
   text-indent: 1.35em;

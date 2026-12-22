@@ -39,7 +39,7 @@ def roman_to_int(s: str) -> int | None:
 @dataclass
 class CleanParagraph:
     text: str
-    kind: str = "p"  # "p" | "h1" | "h2" | "footnote" | "pagebreak" | "caption"
+    kind: str = "p"  # "p" | "h1" | "h2" | "h3" | "footnote" | "pagebreak" | "caption"
     pdf_page: int = 0
     printed_page: int | None = None
     footnote_num: str | None = None
@@ -47,6 +47,10 @@ class CleanParagraph:
     y0: float | None = None
     x1: float | None = None
     y1: float | None = None
+    is_bold: bool = False
+    is_italic: bool = False
+    font_size: float | None = None
+    style_runs: list[tuple[str, bool, bool]] | None = None
 
 
 @dataclass
@@ -165,10 +169,43 @@ def _join_lines_into_paragraphs(
                 py0 = round(min(b.y0 for b in cur_boxes), 1) if cur_boxes else None
                 px1 = round(max(b.x1 for b in cur_boxes), 1) if cur_boxes else None
                 py1 = round(max(b.y1 for b in cur_boxes), 1) if cur_boxes else None
+                alpha_l = [(b, max(1, sum(1 for c in b.text if c.isalpha()))) for b in cur_boxes if any(c.isalpha() for c in b.text)]
+                if alpha_l:
+                    tot_al = sum(cnt for _b, cnt in alpha_l)
+                    p_bold = (sum(cnt for b, cnt in alpha_l if b.is_bold) / tot_al) >= 0.60
+                    p_italic = (sum(cnt for b, cnt in alpha_l if b.is_italic) / tot_al) >= 0.60
+                else:
+                    p_bold = False
+                    p_italic = False
+                fs_list = [b.font_size for b in cur_boxes if b.font_size > 0]
+                p_fs = round(float(np.median(fs_list)), 1) if fs_list else None
+                p_runs: list[tuple[str, bool, bool]] | None = None
+                if any(getattr(b, "style_runs", None) for b in cur_boxes):
+                    acc_runs: list[list] = []
+                    for b_i, bx in enumerate(cur_boxes):
+                        bx_runs = bx.style_runs if getattr(bx, "style_runs", None) else [[bx.text, bx.is_bold, bx.is_italic]]
+                        for r_i, rr in enumerate(bx_runs):
+                            rt, rb, ri = str(rr[0]), bool(rr[1]), bool(rr[2])
+                            if not rt:
+                                continue
+                            if b_i > 0 and r_i == 0 and acc_runs:
+                                prev_t = str(acc_runs[-1][0])
+                                if prev_t.endswith("-") and not prev_t.endswith("--") and rt[:1].isalpha():
+                                    acc_runs[-1][0] = prev_t[:-1]
+                                else:
+                                    acc_runs[-1][0] = prev_t + " "
+                            if acc_runs and acc_runs[-1][1] == rb and acc_runs[-1][2] == ri:
+                                acc_runs[-1][0] = str(acc_runs[-1][0]) + rt
+                            else:
+                                acc_runs.append([rt, rb, ri])
+                    if len({(r[1], r[2]) for r in acc_runs if str(r[0]).strip()}) > 1:
+                        p_runs = [(str(r[0]), bool(r[1]), bool(r[2])) for r in acc_runs]
                 paras.append(
                     CleanParagraph(
                         text=cleaned, kind="p", pdf_page=pdf_page, printed_page=printed_page,
                         x0=px0, y0=py0, x1=px1, y1=py1,
+                        is_bold=p_bold, is_italic=p_italic, font_size=p_fs,
+                        style_runs=p_runs,
                     )
                 )
         cur_text = ""
@@ -190,9 +227,14 @@ def _join_lines_into_paragraphs(
         prev_short = (prev.x1 - base_left) < 0.80 * col_w
         prev_term = bool(re.search(r"[.!?…»\"”:]\s*$", prev.text.strip()))
         big_gap = dy > med_pitch * 1.55
+        style_break = (
+            (prev.is_bold != ln.is_bold and (prev.is_bold or len(ln.text.strip()) <= 110))
+            or (abs(float(ln.font_size or 0) - float(prev.font_size or 0)) >= 3.0 and (prev.font_size or 0) > 0 and (ln.font_size or 0) > 0)
+        )
 
         new_para = (
             big_gap
+            or style_break
             or (indented and (prev_short or prev_term))
             or (prev_short and prev_term and not re.match(r"^[a-záéíóúñ]", txt))
         )
@@ -256,15 +298,31 @@ def _stitch_two_paragraphs(last: CleanParagraph, first: CleanParagraph, normaliz
     starts_cont = ft[0].islower() or lt.endswith("-")
     if not (ends_open and starts_cont):
         return False
+    dehyph = False
     if lt.endswith("-") and not lt.endswith("--") and ft[0].isalpha():
         m_l = re.search(r"([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+)-$", lt)
         m_r = re.match(r"^([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+)", ft)
         if m_l and m_r and normalizer.can_dehyphenate(m_l.group(1), m_r.group(1)):
             last.text = lt[:-1] + ft
+            dehyph = True
         else:
             last.text = lt + ft
     else:
         last.text = lt + " " + ft
+    if last.style_runs or first.style_runs:
+        l_runs = list(last.style_runs) if last.style_runs else [(lt, last.is_bold, last.is_italic)]
+        f_runs = list(first.style_runs) if first.style_runs else [(ft, first.is_bold, first.is_italic)]
+        sep = "" if lt.endswith("-") else " "
+        if dehyph and l_runs and l_runs[-1][0].endswith("-"):
+            l_runs[-1] = (l_runs[-1][0][:-1], l_runs[-1][1], l_runs[-1][2])
+        if sep:
+            l_runs[-1] = (l_runs[-1][0] + sep, l_runs[-1][1], l_runs[-1][2])
+        for rt, rb, ri in f_runs:
+            if l_runs and l_runs[-1][1] == rb and l_runs[-1][2] == ri:
+                l_runs[-1] = (l_runs[-1][0] + rt, rb, ri)
+            else:
+                l_runs.append((rt, rb, ri))
+        last.style_runs = l_runs
     return True
 
 
@@ -385,6 +443,27 @@ def clean_pages_and_infer_offset(
                 footnotes=all_fns,
             )
         )
+
+    # Promote genuine bold/larger headings to `h2` / `h3` using book-wide body font median
+    body_fs_samples = [
+        p.font_size
+        for cp in cleaned_pages
+        for p in cp.body_paragraphs
+        if p.font_size and p.font_size > 0 and not p.is_bold and len(p.text) >= 40
+    ]
+    if body_fs_samples:
+        med_body_fs = float(np.median(body_fs_samples))
+        for cp in cleaned_pages:
+            for p in cp.body_paragraphs:
+                if p.kind != "p" or not p.is_bold or not p.font_size:
+                    continue
+                t_st = p.text.strip()
+                if not t_st or len(t_st) > 140 or t_st.endswith((",", ";")):
+                    continue
+                if p.font_size >= med_body_fs * 1.15:
+                    p.kind = "h2"
+                elif p.font_size >= med_body_fs * 0.94:
+                    p.kind = "h3"
     return cleaned_pages, offset
 
 

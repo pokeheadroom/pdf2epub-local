@@ -66,8 +66,15 @@ from .normalize import (
     strip_leader_noise,
 )
 from .ocr import LineBox, load_or_run_ocr, ocr_toc_margin_hints
-from .pdf_backend import extract_native_page_images, open_pdf
+from .pdf_backend import (
+    extract_native_page_images,
+    extract_page_links,
+    extract_pdf_bookmarks,
+    extract_pdfminer_lines,
+    open_pdf,
+)
 from .recovery import (
+    detect_letter_spacing_anomaly,
     detect_superscript_callouts_in_page,
     escalate_masked_lines_with_rapidocr,
     recover_toc_page_lines,
@@ -94,6 +101,96 @@ from .vision import (
 
 def _esc(s: str) -> str:
     return html.escape(s or "", quote=True)
+
+
+def _recover_embedded_lines_if_spaced(
+    pdf_path: Path,
+    doc: Any,
+    pno: int,
+    emb_lines: list[LineBox],
+    figures: list[ExtractedFigure],
+    pw_pt: float,
+    ph_pt: float,
+    normalizer: SpanishNormalizer,
+    *,
+    is_two_col: bool = False,
+) -> tuple[list[LineBox], dict[str, Any] | None]:
+    """Guard embedded vector text lines against spaced-letter/duplicate-bigram fragmentation.
+
+    Escalates flagged pages to `pdfminer.six` LAParams extraction, then 240-DPI masked
+    Tesseract/RapidOCR consensus if fragmentation persists.
+    """
+    raw_txt = "\n".join(ln.text for ln in emb_lines)
+    anom = detect_letter_spacing_anomaly(raw_txt, normalizer)
+    if not anom["flagged"]:
+        return emb_lines, None
+
+    before_sample = re.sub(r"\s+", " ", raw_txt)[:120]
+    from .bootstrap import record_tool_event
+
+    # Fallback 1: pdfminer.six LAParams line clustering
+    try:
+        pm_raw = extract_pdfminer_lines(pdf_path, pno - 1)
+        pm_lines = [
+            LineBox(
+                x0=rl.x0, y0=rl.y0, x1=rl.x1, y1=rl.y1, text=rl.text,
+                conf=100.0, block_id=rl.block_id, par_id=rl.par_id, font_size=rl.font_size,
+            )
+            for rl in pm_raw
+        ]
+        pm_txt = "\n".join(ln.text for ln in pm_lines)
+        if pm_lines and not detect_letter_spacing_anomaly(pm_txt, normalizer)["flagged"]:
+            ev = {
+                "pdf_page": pno,
+                "zone": "letter_spacing_anomaly",
+                "baseline_score": anom["single_alpha_ratio"],
+                "baseline_conf": 100.0,
+                "winner_recipe": "pdfminer_laparams",
+                "winner_score": detect_letter_spacing_anomaly(pm_txt, normalizer)["single_alpha_ratio"],
+                "winner_conf": 100.0,
+                "reasons": anom["reasons"],
+                "before_sample": before_sample,
+                "after_sample": re.sub(r"\s+", " ", pm_txt)[:120],
+            }
+            record_tool_event("recovery", "warn", "letter_spacing_anomaly", f"p.{pno} repaired via pdfminer_laparams ({', '.join(anom['reasons'])})")
+            return pm_lines, ev
+    except Exception as exc:
+        record_tool_event("recovery", "warn", "pdfminer_fallback_failed", f"p.{pno}: {exc}")
+
+    # Fallback 2: 240-DPI render + mask native figures white + Tesseract (+ RapidOCR consensus)
+    rgb240 = render_page_rgb(doc, pno - 1, dpi=240)
+    mask_boxes = [fg.bbox_px for fg in figures]
+    ocr_lines = ocr_masked_canvas(
+        rgb240, mask_boxes, int(round(pw_pt)), int(round(ph_pt)), pw_pt, ph_pt,
+        lang="spa", is_narrow_sidebar=is_two_col,
+    )
+    winner = "ocr_masked_fallback"
+    if ocr_lines and should_escalate_hybrid_page(ocr_lines, normalizer):
+        gray240 = normalize_background_gray(rgb240, sigma=31.0, suppress_bleed=True, bleed_strength="soft")
+        ocr_lines, ro_ev = escalate_masked_lines_with_rapidocr(
+            gray240, pw_pt, ph_pt, ocr_lines, normalizer, pdf_page=pno,
+        )
+        if ro_ev and ro_ev.get("winner_recipe"):
+            winner = f"ocr_masked+{ro_ev['winner_recipe']}"
+
+    ocr_txt = "\n".join(ln.text for ln in ocr_lines)
+    if ocr_lines and not detect_letter_spacing_anomaly(ocr_txt, normalizer)["flagged"]:
+        ev = {
+            "pdf_page": pno,
+            "zone": "letter_spacing_anomaly",
+            "baseline_score": anom["single_alpha_ratio"],
+            "baseline_conf": 100.0,
+            "winner_recipe": winner,
+            "winner_score": detect_letter_spacing_anomaly(ocr_txt, normalizer)["single_alpha_ratio"],
+            "winner_conf": round(sum(l.conf for l in ocr_lines) / max(1, len(ocr_lines)), 1),
+            "reasons": anom["reasons"],
+            "before_sample": before_sample,
+            "after_sample": re.sub(r"\s+", " ", ocr_txt)[:120],
+        }
+        record_tool_event("recovery", "warn", "letter_spacing_anomaly", f"p.{pno} repaired via {winner} ({', '.join(anom['reasons'])})")
+        return ocr_lines, ev
+
+    return emb_lines, None
 
 
 def _worker_render_fxl_plate(args: tuple[str, int, str, int, int, int]) -> int:
@@ -663,6 +760,8 @@ def convert_visual_photo_book(
     doc = open_pdf(pdf_path)
     try:
         n = len(doc)
+        born_dig_frac = sum(1 for p in forensics.pages if p.born_digital_text) / max(1, n)
+        key_ocr_mode = "auto" if born_dig_frac >= 0.80 else "always"
         key_pages = sorted({
             i for i in range(n)
             if i < 16 or i >= n - 6 or forensics.pages[i].role in ("toc", "colophon", "back_cover")
@@ -673,7 +772,7 @@ def convert_visual_photo_book(
             key_pages,
             ocr_cache,
             normalizer,
-            mode="always",
+            mode=key_ocr_mode,
             dpi=240,
             lang="spa",
             workers=min(workers, 8),
@@ -1042,8 +1141,24 @@ def convert_reflowable_book(
             margin_hints_by_page=margin_hints,
             page_heights_by_page=toc_heights,
         )
+        bookmarks_used = 0
+        if not toc_entries:
+            bms = extract_pdf_bookmarks(doc)
+            if bms:
+                toc_entries = [
+                    TocEntry(
+                        title=bt,
+                        printed_page=max(1, bp - offset),
+                        pdf_page=bp,
+                        level=min(2, bl),
+                    )
+                    for bl, bt, bp in bms
+                    if 1 <= bp <= n
+                ]
+                bookmarks_used = len(toc_entries)
         print(
-            f"  [TOC] Detected {len(toc_pnos)} chapter-TOC pages (excluded {len(name_index_pnos)} name-index pages) -> {len(toc_entries)} entries",
+            f"  [TOC] Detected {len(toc_pnos)} chapter-TOC pages (excluded {len(name_index_pnos)} name-index pages) -> {len(toc_entries)} entries"
+            + (f" (from PDF bookmarks: {bookmarks_used})" if bookmarks_used else ""),
             flush=True,
         )
 
@@ -1345,6 +1460,8 @@ def convert_hybrid_illustrated_book(
     doc = open_pdf(pdf_path)
     try:
         n = len(doc)
+        born_dig_frac = sum(1 for p in forensics.pages if p.born_digital_text) / max(1, n)
+        key_ocr_mode = "auto" if born_dig_frac >= 0.80 else "always"
         key_pages = sorted({
             i for i in range(n)
             if i < 16 or i >= n - 6 or forensics.pages[i].role in ("toc", "colophon", "back_cover")
@@ -1355,7 +1472,7 @@ def convert_hybrid_illustrated_book(
             key_pages,
             ocr_cache,
             normalizer,
-            mode="always",
+            mode=key_ocr_mode,
             dpi=240,
             lang="spa",
             workers=min(workers, 8),
@@ -1409,6 +1526,23 @@ def convert_hybrid_illustrated_book(
                     offset_votes.append((i + 1) - f)
         offset = max(set(offset_votes), key=offset_votes.count) if offset_votes else 2
         toc_entries = parse_printed_toc(toc_pages_info, normalizer, offset=offset, page_heights_by_page=toc_heights)
+        bookmarks_used = 0
+        if not toc_entries:
+            bms = extract_pdf_bookmarks(doc)
+            if bms:
+                toc_entries = [
+                    TocEntry(
+                        title=bt,
+                        printed_page=max(1, bp - offset),
+                        pdf_page=bp,
+                        level=min(2, bl),
+                    )
+                    for bl, bt, bp in bms
+                    if 1 <= bp <= n
+                ]
+                bookmarks_used = len(toc_entries)
+                if bookmarks_used:
+                    print(f"  [TOC] Using {bookmarks_used} embedded PDF bookmarks as chapters", flush=True)
 
         # Phase A: fast layout detection (or lossless native XObject extraction on `native_separated` pages!)
         # Phase B: parallel 240-DPI masked Tesseract 5 OCR (KI-08!)
@@ -1461,16 +1595,41 @@ def convert_hybrid_illustrated_book(
                     from .ocr import extract_embedded_lines
 
                     _pw2, _ph2, emb_lines = extract_embedded_lines(doc, pno - 1)
+                    emb_lines, rec_ev = _recover_embedded_lines_if_spaced(
+                        pdf_path, doc, pno, emb_lines, figures, float(pw_pt), float(ph_pt),
+                        normalizer, is_two_col=(page_prof.cols_est >= 2),
+                    )
                     hres = HybridPageResult(
                         pdf_page=pno, width_pt=round(float(pw_pt), 1), height_pt=round(float(ph_pt), 1),
                         img_w=int(round(float(pw_pt))), img_h=int(round(float(ph_pt))),
                         is_two_col=(page_prof.cols_est >= 2), figures=figures, lines=emb_lines,
                         layer_mode="native_separated",
+                        recovery_event=rec_ev,
                     )
                     hybrid_pages[pno] = hres
                     save_hybrid_cache_line(hybrid_cache_path, hres)
                     native_extracted_pages += 1
                     continue
+
+                if page_prof.layer_mode == "native_text_only" and page_prof.chars >= 20:
+                    from .ocr import extract_embedded_lines
+
+                    _pw2, _ph2, emb_lines = extract_embedded_lines(doc, pno - 1)
+                    emb_lines, rec_ev = _recover_embedded_lines_if_spaced(
+                        pdf_path, doc, pno, emb_lines, [], float(pw_pt), float(ph_pt),
+                        normalizer, is_two_col=(page_prof.cols_est >= 2),
+                    )
+                    if emb_lines:
+                        hres = HybridPageResult(
+                            pdf_page=pno, width_pt=round(float(pw_pt), 1), height_pt=round(float(ph_pt), 1),
+                            img_w=int(round(float(pw_pt))), img_h=int(round(float(ph_pt))),
+                            is_two_col=(page_prof.cols_est >= 2), figures=[], lines=emb_lines,
+                            layer_mode="native_text_only",
+                            recovery_event=rec_ev,
+                        )
+                        hybrid_pages[pno] = hres
+                        save_hybrid_cache_line(hybrid_cache_path, hres)
+                        continue
 
                 rgb = render_page_rgb(doc, pno - 1, dpi=150)
                 if rgb.shape[1] > max_page_width:
@@ -1617,7 +1776,16 @@ def convert_hybrid_illustrated_book(
                         stitched_panos[pno] = pano
                         consumed_odd_pnos.add(pno + 1)
 
-        # Build chapter buckets keyed by Sumario TOC entries (falling back to single body stream)
+        # Extract internal PDF link annotations on native digital pages (for bidirectional `[N]` <-> `«` notes)
+        pdf_links_by_pno: dict[int, list[dict[str, Any]]] = {}
+        if born_dig_frac >= 0.50:
+            for p_prof in forensics.pages:
+                if p_prof.layer_mode in ("native_text_only", "native_separated"):
+                    p_links = extract_page_links(doc, p_prof.pdf_page - 1)
+                    if p_links:
+                        pdf_links_by_pno[p_prof.pdf_page] = p_links
+
+        # Build chapter buckets keyed by Sumario TOC / PDF bookmarks (falling back to single body stream)
         toc_starts: list[tuple[int, str]] = []
         for te in toc_entries:
             if te.pdf_page and 1 <= te.pdf_page <= n:
@@ -1648,15 +1816,6 @@ def convert_hybrid_illustrated_book(
             ),
         ]
 
-        # Pre-seed original Sumario page
-        if toc_entries:
-            s_html = ['    <section><h1>Sumario</h1><ul class="toc-list">']
-            for te in toc_entries:
-                pg_str = f'<span class="toc-pg">{te.printed_page}</span>' if te.printed_page else ""
-                s_html.append(f'      <li>{_esc(te.title)}{pg_str}</li>')
-            s_html.append("    </ul></section>")
-            chapters.append(EpubChapter(id="sumario", filename="sumario.xhtml", title="Sumario", body_html="\n".join(s_html)))
-
         # Assign each body page to a chapter bucket
         first_toc_pno = toc_starts[0][0] if toc_starts else 1
         sections: list[dict[str, Any]] = []
@@ -1665,7 +1824,7 @@ def convert_hybrid_illustrated_book(
         for pno in sorted(hybrid_pages):
             if pno in consumed_odd_pnos:
                 continue
-            # Skip redundant front-matter leaves before first panoramic plate (keep p.6+ always)
+            # Skip redundant front-matter leaves before first panoramic plate or bookmark
             if pno < min(6, first_toc_pno):
                 continue
             if pno < first_toc_pno and pno not in stitched_panos and not hybrid_pages[pno].figures:
@@ -1679,11 +1838,48 @@ def convert_hybrid_illustrated_book(
         if cur["pages"]:
             sections.append(cur)
 
+        # Precompute exact pdf_page -> (chapter_file, printed_page) map for TOC & internal PDF link resolution
+        pdf_to_file: dict[int, str] = {}
+        pdf_to_printed: dict[int, int] = {}
+        toc_title_to_file: dict[tuple[int, str], str] = {}
+        for s_idx, sec in enumerate(sections, start=1):
+            cf = f"ch_{s_idx:03d}.xhtml"
+            for pno in sec["pages"]:
+                cp_tmp = cleaned_by_pno.get(pno)
+                pr_pg = cp_tmp.printed_page if (cp_tmp and cp_tmp.printed_page is not None) else max(1, pno - offset)
+                pdf_to_file[pno] = cf
+                pdf_to_printed[pno] = pr_pg
+            toc_title_to_file[(sec["pages"][0], sec["title"])] = cf
+
+        # Build linked Sumario / Índice page now that target chapter files are known
+        if toc_entries:
+            s_html = ['    <section><h1>Sumario</h1><ul class="toc-list">']
+            for te in toc_entries:
+                pg_str = f'<span class="toc-pg">{te.printed_page}</span>' if te.printed_page else ""
+                cls_li = ' class="lvl2"' if te.level == 2 else ""
+                t_file = None
+                if te.pdf_page is not None:
+                    t_file = pdf_to_file.get(te.pdf_page)
+                    if not t_file:
+                        nxt_p = next((p for p in sorted(pdf_to_file) if p >= te.pdf_page), None)
+                        t_file = pdf_to_file.get(nxt_p) if nxt_p is not None else None
+                if t_file:
+                    s_html.append(f'      <li{cls_li}><a href="{_esc(t_file)}">{_esc(te.title)}</a>{pg_str}</li>')
+                else:
+                    s_html.append(f'      <li{cls_li}>{_esc(te.title)}{pg_str}</li>')
+            s_html.append("    </ul></section>")
+            chapters.append(EpubChapter(id="sumario", filename="sumario.xhtml", title="Sumario", body_html="\n".join(s_html)))
+
         fig_counter = 0
         pano_counter = 0
         essay_pages_reflowed = 0
         mixed_pages_separated = 0
         total_body_words = 0
+        headings_emitted = 0
+        pdf_links_created = 0
+        used_noteref_ids: set[str] = set()
+        backlink_anchors: dict[int, tuple[str, str]] = {}  # dest_pdf_page -> (src_file, anchor_id)
+        emitted_pg_anchors: set[int] = set()
         seen_pl: set[int] = set()
         page_list: list[tuple[str, str]] = []
         nav_entries: list[tuple[str, str, int]] = [
@@ -1693,8 +1889,67 @@ def convert_hybrid_illustrated_book(
         if toc_entries:
             nav_entries.append(("Sumario", "sumario.xhtml", 1))
 
+        def _render_text_with_pdf_links(raw_text: str, pno: int, cur_file: str) -> str:
+            nonlocal pdf_links_created
+            esc_txt = _esc(raw_text)
+            p_links = pdf_links_by_pno.get(pno)
+            if not p_links:
+                return esc_txt
+            bracket_dest: dict[str, int] = {}
+            back_dest: int | None = None
+            for lk in p_links:
+                dp = lk.get("dest_page")
+                if not dp:
+                    continue
+                lt = re.sub(r"\s+", "", str(lk.get("text") or ""))
+                m_br = re.fullmatch(r"\[(\d{1,4}|\*)\]", lt)
+                if m_br:
+                    bracket_dest.setdefault(m_br.group(1), int(dp))
+                elif lt in ("<<", "«", "<"):
+                    back_dest = int(dp)
+            if bracket_dest:
+                def _sub_br(m: re.Match[str]) -> str:
+                    nonlocal pdf_links_created
+                    tok = m.group(1)
+                    dp = bracket_dest.get(tok)
+                    if not dp or dp not in pdf_to_file:
+                        return m.group(0)
+                    d_file = pdf_to_file[dp]
+                    d_pg = pdf_to_printed[dp]
+                    safe_tok = "star" if tok == "*" else tok
+                    nr_id = f"nr-{pno}-{safe_tok}"
+                    id_attr = ""
+                    if nr_id not in used_noteref_ids:
+                        used_noteref_ids.add(nr_id)
+                        id_attr = f' id="{nr_id}"'
+                        backlink_anchors.setdefault(dp, (cur_file, nr_id))
+                    pdf_links_created += 1
+                    return f'<a{id_attr} class="noteref" epub:type="noteref" role="doc-noteref" href="{_esc(d_file)}#pg_{d_pg}">[{tok}]</a>'
+                esc_txt = re.sub(r"\[(\d{1,4}|\*)\]", _sub_br, esc_txt)
+            if back_dest is not None and ("&lt;&lt;" in esc_txt or "«" in esc_txt):
+                tgt = backlink_anchors.get(pno)
+                if tgt:
+                    s_file, s_aid = tgt
+                    href = f"{s_file}#{s_aid}"
+                elif back_dest in pdf_to_file:
+                    href = f"{pdf_to_file[back_dest]}#pg_{pdf_to_printed[back_dest]}"
+                else:
+                    href = ""
+                if href:
+                    esc_txt_new, n_rep = re.subn(
+                        r"(?:&lt;&lt;|«)\s*$",
+                        f'<a class="fn-back" epub:type="backlink" role="doc-backlink" href="{_esc(href)}" aria-label="Volver">«</a>',
+                        esc_txt,
+                        count=1,
+                    )
+                    if n_rep:
+                        esc_txt = esc_txt_new
+                        pdf_links_created += n_rep
+            return esc_txt
+
         for s_idx, sec in enumerate(sections, start=1):
             fname = f"ch_{s_idx:03d}.xhtml"
+            sec_title_norm = strip_accents(sec["title"]).strip().lower()
             parts: list[str] = [f'    <h1>{_esc(sec["title"])}</h1>']
             sec_printed_pages: list[int] = []
             for pno in sec["pages"]:
@@ -1720,6 +1975,7 @@ def convert_hybrid_illustrated_book(
                 pb = ""
                 if printed_pg not in seen_pl:
                     seen_pl.add(printed_pg)
+                    emitted_pg_anchors.add(printed_pg)
                     pb = f'<span id="pg_{printed_pg}" epub:type="pagebreak" role="doc-pagebreak" aria-label="Página {printed_pg}"/>'
                     sec_printed_pages.append(printed_pg)
 
@@ -1766,8 +2022,40 @@ def convert_hybrid_illustrated_book(
                     for p_i, para in enumerate(paras):
                         tag_pb = pb if not emitted_pb else ""
                         emitted_pb = True
-                        cls = ' class="first"' if p_i == 0 else ""
-                        parts.append(f"    <p{cls}>{tag_pb}{_esc(para.text)}</p>")
+                        p_norm = strip_accents(para.text).strip().lower()
+                        if para.kind == "h2" and p_norm == sec_title_norm:
+                            if tag_pb:
+                                parts.append(f'    <p class="first">{tag_pb}</p>')
+                            _emit_inset_figs(p_i + 1)
+                            continue
+                        if para.style_runs and para.kind == "p":
+                            rendered_parts = []
+                            for r_txt, r_b, r_i in para.style_runs:
+                                chunk = _render_text_with_pdf_links(r_txt, pno, fname)
+                                if r_b and r_i:
+                                    chunk = f"<strong><em>{chunk}</em></strong>"
+                                elif r_b:
+                                    chunk = f"<strong>{chunk}</strong>"
+                                elif r_i:
+                                    chunk = f"<em>{chunk}</em>"
+                                rendered_parts.append(chunk)
+                            linked_inner = "".join(rendered_parts)
+                        else:
+                            linked_inner = _render_text_with_pdf_links(para.text, pno, fname)
+                        if para.kind == "h2":
+                            parts.append(f"    <h2>{tag_pb}{linked_inner}</h2>")
+                            headings_emitted += 1
+                        elif para.kind == "h3":
+                            parts.append(f"    <h3>{tag_pb}{linked_inner}</h3>")
+                            headings_emitted += 1
+                        else:
+                            cls = ' class="first"' if p_i == 0 else ""
+                            if not para.style_runs:
+                                if para.is_bold:
+                                    linked_inner = f"<strong>{linked_inner}</strong>"
+                                elif para.is_italic:
+                                    linked_inner = f"<em>{linked_inner}</em>"
+                            parts.append(f"    <p{cls}>{tag_pb}{linked_inner}</p>")
                         total_body_words += len(para.text.split())
                         _emit_inset_figs(p_i + 1)
 
@@ -1852,6 +2140,9 @@ def convert_hybrid_illustrated_book(
         "essay_pages_reflowed": essay_pages_reflowed,
         "mixed_pages_separated": mixed_pages_separated,
         "native_separated_pages": native_extracted_pages,
+        "bookmarks_used": bookmarks_used,
+        "headings_emitted": headings_emitted,
+        "pdf_links_created": pdf_links_created,
         "recovery_events_count": len(recovery_events),
         "recovery_events": recovery_events[:50],
         "total_body_words": total_body_words,
@@ -1922,9 +2213,13 @@ def run_pipeline(
             workers=workers, bleed_strength=bleed_strength,
             epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
         )
-    elif mode == "auto" and forensics.archetype == "visual_photo_book":
+    elif mode == "auto" and (
+        forensics.archetype == "visual_photo_book"
+        or forensics.layer_summary.get("has_native_separated_pages")
+    ):
         if is_layout_engine_available():
-            print("  [Route] visual_photo_book + rapid-layout available -> hybrid reflow + figure separation", flush=True)
+            reason_lbl = "visual_photo_book" if forensics.archetype == "visual_photo_book" else "native_separated_figures"
+            print(f"  [Route] {reason_lbl} + rapid-layout available -> hybrid reflow + figure separation", flush=True)
             res = convert_hybrid_illustrated_book(
                 pdf_path, out_epub, work_dir, forensics, normalizer,
                 workers=workers, bleed_strength=bleed_strength,
@@ -1953,6 +2248,12 @@ def run_pipeline(
         "metadata_issues": forensics.metadata_issues,
         "stats": forensics.stats,
     }
+    try:
+        from .recovery import audit_epub_text_quality
+
+        res["text_audit"] = audit_epub_text_quality(out_epub, normalizer, max_items=100)
+    except Exception as exc:
+        res["text_audit"] = {"ok": False, "error": str(exc)}
     if redact_paths:
         res = _redact_report_paths(res)
     report_path = out_epub.with_suffix(".report.json")

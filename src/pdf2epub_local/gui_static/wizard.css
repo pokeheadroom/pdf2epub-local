@@ -89,6 +89,20 @@ body { display: flex; flex-direction: column; overflow: hidden; }
   padding: 10px 12px; font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; line-height: 1.45; color: #c7d2e4; white-space: pre-wrap;
 }
 .err-box { background: rgba(239,68,68,0.12); border: 1px solid var(--danger); color: #fca5a5; padding: 10px 12px; border-radius: 8px; }
+.recov-card {
+  display: flex; flex-direction: column; gap: 8px;
+  background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.55);
+  border-radius: 10px; padding: 12px 14px;
+}
+.recov-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.recov-import-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.recov-import-row input[type="text"] {
+  flex: 1; min-width: 240px; background: var(--bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; font-size: 12px;
+  font-family: ui-monospace, Consolas, monospace;
+}
+.recov-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.btn.sm { padding: 6px 11px; font-size: 12px; }
 
 .done-badge {
   width: 68px; height: 68px; margin: 0 auto 10px; border-radius: 50%;

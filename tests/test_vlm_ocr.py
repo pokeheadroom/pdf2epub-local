@@ -132,9 +132,9 @@ class TestVlmOcrGuards(unittest.TestCase):
         ):
             self.assertIn(aid, by_id)
             self.assertTrue(by_id[aid].optional)
-        self.assertEqual(len(by_id["glm_ocr_q8_model"].sources), 2)
+        self.assertGreaterEqual(len(by_id["glm_ocr_q8_model"].sources), 4)
         self.assertEqual(by_id["glm_ocr_q8_model"].license, "MIT")
-        self.assertEqual(len(by_id["paddleocr_vl_16_model"].sources), 2)
+        self.assertGreaterEqual(len(by_id["paddleocr_vl_16_model"].sources), 3)
         self.assertEqual(get_preset("photographed-pages").ocr_engine, "auto")
         self.assertEqual(get_preset("born-digital").ocr_engine, "classic")
 

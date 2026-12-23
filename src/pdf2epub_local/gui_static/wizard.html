@@ -78,6 +78,24 @@
           <div class="progress-track"><div id="prog-fill" class="progress-fill"></div></div>
         </div>
         <pre id="wiz-log" class="wiz-log"></pre>
+        <div id="wiz-recovery-card" class="recov-card hidden">
+          <div class="recov-head">
+            <strong id="recov-title">Download failed</strong>
+            <span id="recov-meta" class="pill warn">Action needed</span>
+          </div>
+          <div id="recov-err" class="muted small" style="line-height:1.45;word-break:break-word;"></div>
+          <div class="recov-import-row">
+            <input type="text" id="recov-file-path" placeholder="Paste local file path or click Browse… to import manually" />
+            <button id="btn-recov-browse" class="btn sm">Browse…</button>
+            <label class="chk small"><input type="checkbox" id="recov-alt-hash" /> Allow alt hash</label>
+          </div>
+          <div class="recov-actions">
+            <button id="btn-recov-import" class="btn sm primary">Import Local File</button>
+            <button id="btn-recov-retry" class="btn sm">Retry Mirrors</button>
+            <button id="btn-recov-skip" class="btn sm">Skip This Tool</button>
+            <button id="btn-recov-skip-all" class="btn sm ghost">Skip Remaining &amp; Finish</button>
+          </div>
+        </div>
         <div id="wiz-error" class="err-box hidden"></div>
       </section>
 

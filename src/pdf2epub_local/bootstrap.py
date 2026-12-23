@@ -38,6 +38,8 @@ ALLOWED_DOWNLOAD_HOSTS = frozenset({
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
     "cdn.jsdelivr.net",
+    "fastly.jsdelivr.net",
+    "gcore.jsdelivr.net",
 })
 
 # Official CDN redirect suffixes used by ModelScope, Hugging Face Xet/LFS, and GitHub Releases
@@ -99,10 +101,21 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
                 verify_pinned_hash=True,
             ),
             ToolsetSource(
+                label="ModelScope API v1 (RapidAI v1.2.0)",
+                url="https://www.modelscope.cn/api/v1/models/RapidAI/RapidLayout/repo?Revision=v1.2.0&FilePath=onnx/pp_doc_layout/pp_doc_layoutv3.onnx",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
                 label="Hugging Face (PaddlePaddle official)",
                 url="https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_onnx/resolve/main/inference.onnx",
                 verify_pinned_hash=False,
                 note="Official PaddlePaddle ONNX export; verified via ONNX Runtime graph load.",
+            ),
+            ToolsetSource(
+                label="ModelScope (PaddlePaddle official)",
+                url="https://www.modelscope.cn/models/PaddlePaddle/PP-DocLayoutV3_onnx/resolve/master/inference.onnx",
+                verify_pinned_hash=False,
+                note="Official PaddlePaddle ONNX mirror; verified via ONNX Runtime graph load.",
             ),
             ToolsetSource(
                 label="ModelScope (RapidAI master)",
@@ -129,10 +142,21 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
                 verify_pinned_hash=True,
             ),
             ToolsetSource(
+                label="ModelScope API v1 (RapidAI v3.10.0)",
+                url="https://www.modelscope.cn/api/v1/models/RapidAI/RapidOCR/repo?Revision=v3.10.0&FilePath=onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
                 label="Hugging Face (PaddlePaddle official)",
                 url="https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.onnx",
                 verify_pinned_hash=False,
                 note="Official PaddlePaddle ONNX export (Apache-2.0); verified via ONNX Runtime graph load.",
+            ),
+            ToolsetSource(
+                label="ModelScope (PaddlePaddle official)",
+                url="https://www.modelscope.cn/models/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/master/inference.onnx",
+                verify_pinned_hash=False,
+                note="Official PaddlePaddle ONNX mirror; verified via ONNX Runtime graph load.",
             ),
             ToolsetSource(
                 label="ModelScope (RapidAI master)",
@@ -156,6 +180,11 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
             ToolsetSource(
                 label="ModelScope (RapidAI v3.10.0)",
                 url="https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/cls/ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="ModelScope API v1 (RapidAI v3.10.0)",
+                url="https://www.modelscope.cn/api/v1/models/RapidAI/RapidOCR/repo?Revision=v3.10.0&FilePath=onnx/PP-OCRv4/cls/ch_ppocr_mobile_v2.0_cls_mobile.onnx",
                 verify_pinned_hash=True,
             ),
             ToolsetSource(
@@ -186,6 +215,11 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
             ToolsetSource(
                 label="ModelScope (RapidAI v3.10.0)",
                 url="https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/latin_PP-OCRv5_rec_mobile.onnx",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="ModelScope API v1 (RapidAI v3.10.0)",
+                url="https://www.modelscope.cn/api/v1/models/RapidAI/RapidOCR/repo?Revision=v3.10.0&FilePath=onnx/PP-OCRv5/rec/latin_PP-OCRv5_rec_mobile.onnx",
                 verify_pinned_hash=True,
             ),
             ToolsetSource(
@@ -224,6 +258,16 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
                 verify_pinned_hash=True,
             ),
             ToolsetSource(
+                label="Fastly jsDelivr CDN",
+                url="https://fastly.jsdelivr.net/gh/tesseract-ocr/tessdata_fast@main/spa.traineddata",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="Gcore jsDelivr CDN",
+                url="https://gcore.jsdelivr.net/gh/tesseract-ocr/tessdata_fast@main/spa.traineddata",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
                 label="GitHub Direct (tessdata_fast)",
                 url="https://github.com/tesseract-ocr/tessdata_fast/raw/main/spa.traineddata",
                 verify_pinned_hash=True,
@@ -253,6 +297,16 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
                 verify_pinned_hash=True,
             ),
             ToolsetSource(
+                label="Fastly jsDelivr CDN",
+                url="https://fastly.jsdelivr.net/gh/tesseract-ocr/tessdata_fast@main/eng.traineddata",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="Gcore jsDelivr CDN",
+                url="https://gcore.jsdelivr.net/gh/tesseract-ocr/tessdata_fast@main/eng.traineddata",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
                 label="GitHub Direct (tessdata_fast)",
                 url="https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata",
                 verify_pinned_hash=True,
@@ -279,6 +333,16 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
             ToolsetSource(
                 label="jsDelivr CDN (tessdata_fast)",
                 url="https://cdn.jsdelivr.net/gh/tesseract-ocr/tessdata_fast@main/osd.traineddata",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="Fastly jsDelivr CDN",
+                url="https://fastly.jsdelivr.net/gh/tesseract-ocr/tessdata_fast@main/osd.traineddata",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="Gcore jsDelivr CDN",
+                url="https://gcore.jsdelivr.net/gh/tesseract-ocr/tessdata_fast@main/osd.traineddata",
                 verify_pinned_hash=True,
             ),
             ToolsetSource(
@@ -330,6 +394,22 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
                 url="https://www.modelscope.cn/models/ggml-org/GLM-OCR-GGUF/resolve/master/GLM-OCR-Q8_0.gguf",
                 verify_pinned_hash=True,
             ),
+            ToolsetSource(
+                label="ModelScope API v1 (ggml-org)",
+                url="https://www.modelscope.cn/api/v1/models/ggml-org/GLM-OCR-GGUF/repo?Revision=master&FilePath=GLM-OCR-Q8_0.gguf",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="Hugging Face (direct download)",
+                url="https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/GLM-OCR-Q8_0.gguf?download=true",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="Hugging Face (mradermacher GGUF)",
+                url="https://huggingface.co/mradermacher/GLM-OCR-GGUF/resolve/main/GLM-OCR.Q8_0.gguf",
+                verify_pinned_hash=False,
+                note="Alternate community Q8_0 GGUF export; verified via GGUF magic header.",
+            ),
         ),
         license="MIT",
         size_mb=906.4,
@@ -353,6 +433,16 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
             ToolsetSource(
                 label="ModelScope (ggml-org mirror)",
                 url="https://www.modelscope.cn/models/ggml-org/GLM-OCR-GGUF/resolve/master/mmproj-GLM-OCR-Q8_0.gguf",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="ModelScope API v1 (ggml-org)",
+                url="https://www.modelscope.cn/api/v1/models/ggml-org/GLM-OCR-GGUF/repo?Revision=master&FilePath=mmproj-GLM-OCR-Q8_0.gguf",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="Hugging Face (direct download)",
+                url="https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/mmproj-GLM-OCR-Q8_0.gguf?download=true",
                 verify_pinned_hash=True,
             ),
         ),
@@ -380,6 +470,16 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
                 url="https://www.modelscope.cn/models/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/master/PaddleOCR-VL-1.6-GGUF.gguf",
                 verify_pinned_hash=True,
             ),
+            ToolsetSource(
+                label="ModelScope API v1 (PaddlePaddle)",
+                url="https://www.modelscope.cn/api/v1/models/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/repo?Revision=master&FilePath=PaddleOCR-VL-1.6-GGUF.gguf",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="Hugging Face (direct download)",
+                url="https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/main/PaddleOCR-VL-1.6-GGUF.gguf?download=true",
+                verify_pinned_hash=True,
+            ),
         ),
         license="Apache-2.0",
         size_mb=892.4,
@@ -405,6 +505,16 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
                 url="https://www.modelscope.cn/models/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/master/PaddleOCR-VL-1.6-GGUF-mmproj.gguf",
                 verify_pinned_hash=True,
             ),
+            ToolsetSource(
+                label="ModelScope API v1 (PaddlePaddle)",
+                url="https://www.modelscope.cn/api/v1/models/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/repo?Revision=master&FilePath=PaddleOCR-VL-1.6-GGUF-mmproj.gguf",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="Hugging Face (direct download)",
+                url="https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/main/PaddleOCR-VL-1.6-GGUF-mmproj.gguf?download=true",
+                verify_pinned_hash=True,
+            ),
         ),
         license="Apache-2.0",
         size_mb=840.9,
@@ -428,6 +538,16 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
             ToolsetSource(
                 label="ModelScope (PaddlePaddle official)",
                 url="https://www.modelscope.cn/models/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/master/chat_template.jinja",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="ModelScope API v1 (PaddlePaddle)",
+                url="https://www.modelscope.cn/api/v1/models/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/repo?Revision=master&FilePath=chat_template.jinja",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="Hugging Face (direct download)",
+                url="https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/main/chat_template.jinja?download=true",
                 verify_pinned_hash=True,
             ),
         ),
@@ -1058,7 +1178,7 @@ def download_asset(
                 extra={"url": src_entry.url},
             )
             opener = urllib.request.build_opener(_AllowlistedRedirectHandler())
-            req = urllib.request.Request(src_entry.url, headers={"User-Agent": "pdf2epub-local/2.1.0"})
+            req = urllib.request.Request(src_entry.url, headers={"User-Agent": "pdf2epub-local/2.1.1"})
             downloaded = 0
             with opener.open(req, timeout=60) as resp, open(part, "wb") as out:
                 total = int(resp.headers.get("Content-Length") or 0)
@@ -1076,20 +1196,13 @@ def download_asset(
                             "total": total,
                             "pct": round(100.0 * downloaded / total, 1) if total > 0 else 0.0,
                         })
-            # Temporarily validate extension against asset.rel_dest suffix
-            val_path = part
-            if asset.rel_dest.endswith(".onnx"):
-                check_p = dest.with_suffix(".check.onnx")
+            # Rename `.part` -> `.check<ext>` so validate_asset_file() checks the REAL extension
+            # (.onnx, .traineddata, .zip, .gguf, .jinja, .jar — fixes v2.1.0 `.part` GGUF bug!).
+            val_ext = Path(asset.rel_dest).suffix.lower()
+            check_p = dest.with_suffix(".check" + val_ext) if val_ext else part
+            if check_p != part:
                 os.replace(part, check_p)
-                val_path = check_p
-            elif asset.rel_dest.endswith(".traineddata"):
-                check_p = dest.with_suffix(".check.traineddata")
-                os.replace(part, check_p)
-                val_path = check_p
-            elif asset.rel_dest.endswith(".zip"):
-                check_p = dest.with_suffix(".check.zip")
-                os.replace(part, check_p)
-                val_path = check_p
+            val_path = check_p
 
             ok, detail, digest = validate_asset_file(
                 asset,
@@ -1123,7 +1236,7 @@ def download_asset(
             }
         except Exception as exc:
             part.unlink(missing_ok=True)
-            for tmp_ext in (".check.onnx", ".check.traineddata", ".check.zip"):
+            for tmp_ext in (".check.onnx", ".check.traineddata", ".check.zip", ".check.gguf", ".check.jinja", ".check.jar"):
                 dest.with_suffix(tmp_ext).unlink(missing_ok=True)
             msg = f"{src_entry.label}: {exc}"
             errors.append(msg)

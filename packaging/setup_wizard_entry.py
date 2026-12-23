@@ -70,6 +70,7 @@ def launch_wizard(*, mode: str = "install", browser_only: bool = False) -> None:
             min_size=(820, 580),
             text_select=True,
         )
+        state._window = win
         state._window_close_cb = lambda: win.destroy()
         webview.start(gui="edgechromium" if sys.platform == "win32" else None)
     finally:

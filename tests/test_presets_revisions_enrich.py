@@ -313,7 +313,7 @@ class TestPresetsRevisionsAndEnrich(unittest.TestCase):
                 self.assertIn("update-modal", html_txt)
                 self.assertIn("opt-no-covers", html_txt)
                 self.assertIn("/favicon.svg", html_txt)
-                self.assertIn("v2.1.0", html_txt)
+                self.assertIn("v2.1.1", html_txt)
 
                 # GET /favicon.svg preserved
                 fav = urllib.request.urlopen(f"{base}/favicon.svg")

@@ -145,6 +145,33 @@
     }
   }
 
+  async function sendRecoveryAction(action, extra = {}) {
+    $("wiz-recovery-card").classList.add("hidden");
+    await fetch("/api/wizard/action", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action, ...extra }),
+    });
+    setTimeout(pollProgress, 250);
+  }
+
+  $("btn-recov-retry")?.addEventListener("click", () => sendRecoveryAction("retry"));
+  $("btn-recov-skip")?.addEventListener("click", () => sendRecoveryAction("skip"));
+  $("btn-recov-skip-all")?.addEventListener("click", () => sendRecoveryAction("skip_all"));
+  $("btn-recov-import")?.addEventListener("click", () => {
+    const fp = $("recov-file-path").value.trim();
+    if (!fp) { $("recov-file-path").focus(); return; }
+    sendRecoveryAction("import", { path: fp, allow_alt_hash: $("recov-alt-hash").checked });
+  });
+  $("btn-recov-browse")?.addEventListener("click", async () => {
+    const exts = (lastFailedAsset && lastFailedAsset.accepted_exts) || [];
+    const r = await fetch("/api/wizard/pick-file", { method: "POST", headers, body: JSON.stringify({ exts }) });
+    const data = await r.json();
+    if (data.path) $("recov-file-path").value = data.path;
+  });
+
+  let lastFailedAsset = null;
+
   async function pollProgress() {
     const r = await fetch("/api/wizard/progress", { headers: { "X-PDF2EPUB-Token": TOKEN } });
     const p = await r.json();
@@ -154,6 +181,18 @@
     const logEl = $("wiz-log");
     logEl.textContent = (p.logs || []).join("\n");
     logEl.scrollTop = logEl.scrollHeight;
+    if (p.status === "waiting_action" && p.failed_asset) {
+      lastFailedAsset = p.failed_asset;
+      const fa = p.failed_asset;
+      $("recov-title").textContent = `Could not download: ${fa.label || fa.asset_id}`;
+      const exts = (fa.accepted_exts || []).join(", ");
+      const shaHint = fa.sha256 ? ` · SHA-256 ${fa.sha256.slice(0, 12)}…` : "";
+      $("recov-meta").textContent = `${fa.mirror_count || 0} mirrors tried${exts ? " · " + exts : ""}${shaHint}`;
+      $("recov-err").textContent = `${fa.error || ""} — Expected file: ${fa.filename || fa.asset_id}. You can retry, import a local file manually, or skip and finish later in Toolset & Models.`;
+      $("wiz-recovery-card").classList.remove("hidden");
+      return;
+    }
+    $("wiz-recovery-card").classList.add("hidden");
     if (p.status === "error") {
       $("wiz-error").classList.remove("hidden");
       $("wiz-error").textContent = p.error || "Unknown error occurred.";
@@ -161,11 +200,16 @@
       return;
     }
     if (p.status === "done") {
+      const skipped = p.skipped_assets || [];
+      const skipTile = skipped.length
+        ? `<div class="done-tile" style="grid-column:1 / -1;border-color:rgba(245,158,11,0.45);"><strong>Skipped Tools (${skipped.length})</strong><div class="muted small">You can download or import manually anytime in <em>Toolset &amp; Models</em>: ${esc(skipped.join(", "))}</div></div>`
+        : "";
       $("done-details").innerHTML = `
         <div class="done-tile"><strong>Version Installed</strong><div class="muted small">v${esc(initData.version)}</div></div>
         <div class="done-tile"><strong>Selected Preset</strong><div class="muted small">${esc(selectedPreset)}</div></div>
         <div class="done-tile"><strong>Tools &amp; Progress Kept In</strong><div class="muted small" style="word-break:break-all;">${esc(initData.data_root)}</div></div>
-        <div class="done-tile"><strong>Future Updates</strong><div class="muted small">Click <em>Setup &amp; Updates</em> inside the app to update in-place without losing tools or job history.</div></div>`;
+        <div class="done-tile"><strong>Future Updates</strong><div class="muted small">Click <em>Setup &amp; Updates</em> inside the app to update in-place without losing tools or job history.</div></div>
+        ${skipTile}`;
       showStep(4);
       return;
     }

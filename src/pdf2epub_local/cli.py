@@ -410,6 +410,7 @@ def cmd_wizard(mode: str, browser: bool) -> None:
         import webview  # type: ignore
 
         win = webview.create_window("pdf2epub-local Setup Wizard", url=url, width=980, height=700, min_size=(820, 580))
+        state._window = win
         state._window_close_cb = lambda: win.destroy()
         webview.start()
     finally:

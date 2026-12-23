@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.1.1 — Fix `.gguf`/`.jinja` `.part` Validation Bug, Expanded Official Mirrors & Wizard Retry/Skip/Import Recovery
+
+### Fixed
+- **`.gguf` / `.jinja` download validation bug (`bootstrap.py`):** Replaced the hardcoded `.onnx`/`.traineddata`/`.zip` extension check in `download_asset()` with generic `Path(asset.rel_dest).suffix` renaming (`*.part` → `*.check<ext>`) so `GLM-OCR Q8_0`, `PaddleOCR-VL-1.6`, and `chat_template.jinja` validate cleanly on every mirror.
+
+### Added
+- **Expanded verified official mirrors (`bootstrap.py`, `ALLOWED_DOWNLOAD_HOSTS`):**
+  - `GLM-OCR Q8_0`: **5 mirrors** (`Hugging Face`, `ModelScope`, `ModelScope API v1`, `HF ?download=true`, and alternate `mradermacher/GLM-OCR-GGUF` verified by GGUF header); `mmproj`: **4 mirrors**.
+  - `PaddleOCR-VL-1.6` (`model`/`mmproj`/`chat_template.jinja`): **4 mirrors** each (added `ModelScope API v1` + `HF ?download=true`).
+  - `PP-DocLayoutV3` & `PP-OCRv6 Det Small`: **5 mirrors** each (added `ModelScope API v1` + official `ModelScope PaddlePaddle`).
+  - `PP-OCR Angle Cls` & `Latin PP-OCRv5 Rec`: **4 mirrors** each (added `ModelScope API v1`).
+  - `tessdata_fast` (`spa`, `eng`, `osd`): **5 mirrors** each (added `fastly.jsdelivr.net` & `gcore.jsdelivr.net`).
+- **Interactive Setup Wizard failure recovery (`wizard_server.py`, `wizard.html`, `wizard.css`, `wizard.js`, `gui_server.py`):** When any tool download fails, the wizard pauses cleanly instead of aborting and offers **`Import Local File`** (with native Windows file picker + manual path input + `Allow alt hash`), **`Retry Mirrors`**, **`Skip This Tool`** (summarized on Step 4 `Done`), and **`Skip Remaining & Finish`**.
+- **2 new regression unit tests** (`92/92` passing).
+
 ## 2.1.0 — Branded Setup Wizard, Hardware-Matched Tool Presets & In-Place Updater
 
 ### Added

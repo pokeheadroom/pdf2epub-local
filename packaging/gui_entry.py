@@ -85,6 +85,7 @@ def _launch_inapp_wizard(mode: str = "modify") -> int:
             min_size=(820, 580),
             text_select=True,
         )
+        state._window = win
         state._window_close_cb = lambda: win.destroy()
         webview.start(gui="edgechromium" if sys.platform == "win32" else None)
     finally:

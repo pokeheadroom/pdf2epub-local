@@ -187,10 +187,80 @@ class TestInstallerAndUpdater(unittest.TestCase):
                 self.assertEqual(saved["options"]["preset"], "born-digital")
                 req2 = urllib.request.Request(f"{base}/api/updates/status", headers={"X-PDF2EPUB-Token": state.token})
                 ust = json.loads(urllib.request.urlopen(req2).read().decode("utf-8"))
-                self.assertEqual(ust["version"], "2.1.0")
+                self.assertEqual(ust["version"], "2.1.1")
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+
+    def test_download_asset_gguf_and_jinja_validate_real_extension(self) -> None:
+        """Regression test for v2.1.0 bug where `.part` failed extension validation for `.gguf`/`.jinja`."""
+        import io
+        from pdf2epub_local.bootstrap import download_asset
+
+        for aid, payload, sha in (
+            ("glm_ocr_q8_model", b"GGUF" + b"\x00" * 64, "45bc244a6446aff850521dc41f18bc8d7105ad5f0c2c8c28af04e7cc4f4d50b1"),
+            ("paddleocr_vl_16_template", b"{{ messages }}", "1369e43952c7a84e834be95732d65111e96cbefe30aa32a4826eca344f5ef939"),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                class _Resp:
+                    headers = {"Content-Length": str(len(payload))}
+                    def __init__(self) -> None:
+                        self._b = io.BytesIO(payload)
+                    def read(self, n: int = -1) -> bytes:
+                        return self._b.read(n)
+                    def __enter__(self): return self
+                    def __exit__(self, *a): return None
+                class _Op:
+                    def open(self, req, timeout=60): return _Resp()
+                with mock.patch("urllib.request.build_opener", return_value=_Op()):
+                    with mock.patch("pdf2epub_local.bootstrap.compute_sha256", return_value=sha):
+                        res = download_asset(aid, Path(td), force=True)
+                self.assertEqual(res["status"], "downloaded")
+
+    def test_wizard_recovery_skip_and_import_local_file(self) -> None:
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_gguf = root / "local_glm.gguf"
+            fake_gguf.write_bytes(b"GGUF" + b"\x00" * 128)
+            ws = WizardState(mode="modify", install_dir=root / "app", data_root=root / "data")
+            ws.toolset_dir = root / "ts"
+
+            def _fake_dl(aid, *a, **kw):
+                if aid == "glm_ocr_q8_model":
+                    raise RuntimeError("Simulated mirror outage")
+                if aid == "glm_ocr_q8_mmproj":
+                    raise RuntimeError("Simulated mirror outage 2")
+                return {"status": "downloaded", "mirror": "mock"}
+
+            with mock.patch("pdf2epub_local.wizard_server.download_asset", side_effect=_fake_dl):
+                with mock.patch("pdf2epub_local.bootstrap.compute_sha256", return_value="45bc244a6446aff850521dc41f18bc8d7105ad5f0c2c8c28af04e7cc4f4d50b1"):
+                    ws.start_install({"preset": "custom", "groups": ["glm_ocr"]})
+                    for _ in range(40):
+                        if ws.progress["status"] == "waiting_action":
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(ws.progress["status"], "waiting_action")
+                    self.assertEqual(ws.progress["failed_asset"]["asset_id"], "glm_ocr_q8_model")
+
+                    # Import local file for first failed asset -> resumes to second
+                    ws.submit_action("import", path=str(fake_gguf))
+                    for _ in range(40):
+                        if ws.progress["status"] == "waiting_action" and ws.progress["failed_asset"]["asset_id"] == "glm_ocr_q8_mmproj":
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(ws.progress["failed_asset"]["asset_id"], "glm_ocr_q8_mmproj")
+
+                    # Skip second failed asset -> finishes cleanly listing skipped asset
+                    ws.submit_action("skip")
+                    for _ in range(40):
+                        if ws.progress["status"] == "done":
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(ws.progress["status"], "done")
+                    self.assertEqual(ws.progress["skipped_assets"], ["glm_ocr_q8_mmproj"])
+                    self.assertTrue((ws.toolset_dir / "models" / "glm_ocr" / "GLM-OCR-Q8_0.gguf").is_file())
 
 
 if __name__ == "__main__":

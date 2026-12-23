@@ -4,7 +4,7 @@
   <p><b>Conversor local y sin conexión de PDF y libros fotografiados a EPUB3.<br/>Extracción vectorial sin pérdidas para PDF digitales, <code>GLM-OCR Q8_0</code> (MIT) local por defecto para fotos y escaneos difíciles, cero nube, cero AGPL.</b></p>
   <p><a href="README.md">English</a> · <b>Español</b> · <a href="README_PT.md">Português</a> · <a href="README_FR.md">Français</a></p>
   <p>
-    <a href="https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.1.0"><img alt="Versión" src="https://img.shields.io/badge/versi%C3%B3n-v2.1.0-10b981?style=flat-square" /></a>
+    <a href="https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.1.1"><img alt="Versión" src="https://img.shields.io/badge/versi%C3%B3n-v2.1.1-10b981?style=flat-square" /></a>
     <a href="LICENSE"><img alt="Licencia" src="https://img.shields.io/badge/licencia-MIT-3b82f6?style=flat-square" /></a>
     <img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white" />
     <img alt="Plataforma" src="https://img.shields.io/badge/plataforma-Windows%20%7C%20Linux%20%7C%20macOS-475569?style=flat-square" />
@@ -79,9 +79,9 @@
 ## Instalación
 
 ### Instalador con asistente en Windows (recomendado)
-1. Descarga y ejecuta **`pdf2epub-local-Setup-v2.1.0-win-x64.exe`** desde [Releases](https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.1.0) (sin permisos de administrador).
+1. Descarga y ejecuta **`pdf2epub-local-Setup-v2.1.1-win-x64.exe`** desde [Releases](https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.1.1) (sin permisos de administrador).
 2. Selecciona **Recommended for This PC** (detecta compatibilidad `NVIDIA CUDA`, `Vulkan`, `Tesseract`, `Java` y espacio libre) o elige herramientas manualmente.
-3. En futuras versiones, usa **`Setup & Updates`** dentro de la app (`pdf2epub-local update`): tus modelos, diccionarios, ajustes e historial se conservan. *(También sigue disponible `pdf2epub-local-v2.1.0-win-x64-portable.zip` + `fetch_deps.bat`.)*
+3. En futuras versiones, usa **`Setup & Updates`** dentro de la app (`pdf2epub-local update`): tus modelos, diccionarios, ajustes e historial se conservan. *(También sigue disponible `pdf2epub-local-v2.1.1-win-x64-portable.zip` + `fetch_deps.bat`.)*
 
 ### Python / CLI / código fuente
 

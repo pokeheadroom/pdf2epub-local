@@ -1253,6 +1253,17 @@ def make_handler(state: GuiAppState, native_api: Any | None = None) -> type[Base
                     self._send_json({"options": state.save_options(body)})
                 elif path == "/api/wizard/start":
                     self._send_json({"started": state.get_wizard_state().start_install(body)})
+                elif path == "/api/wizard/action":
+                    self._send_json(
+                        state.get_wizard_state().submit_action(
+                            str(body.get("action", "")),
+                            path=str(body.get("path", "")),
+                            allow_alt_hash=bool(body.get("allow_alt_hash", False)),
+                        )
+                    )
+                elif path == "/api/wizard/pick-file":
+                    exts = [str(e) for e in (body.get("exts") or [])]
+                    self._send_json({"path": state.get_wizard_state().pick_local_file(exts)})
                 elif path == "/api/wizard/launch":
                     self._send_json({"ok": True})
                 elif path == "/api/updates/check":

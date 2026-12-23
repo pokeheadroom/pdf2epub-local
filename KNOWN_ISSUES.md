@@ -1,4 +1,8 @@
-# Known Issues, v2.1.0 Verification & Remaining Roadmap
+# Known Issues, v2.1.1 Verification & Remaining Roadmap
+
+## v2.1.1 Hotfix Summary
+
+- **`v2.1.1` verified (`92/92` unit tests passing):** Fixes the `v2.1.0` `.part` extension validation bug on `.gguf`/`.jinja` downloads, expands verified official mirrors across every asset (4–5 mirrors for `GLM-OCR`, `PaddleOCR-VL`, `PP-DocLayoutV3`, `RapidOCR`, and `tessdata_fast`), and adds interactive **`Retry Mirrors`**, **`Import Local File`**, **`Skip This Tool`**, and **`Skip Remaining & Finish`** recovery inside the Setup Wizard (with native Windows file picker).
 
 ## v2.1.0 Release Summary
 

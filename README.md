@@ -4,7 +4,7 @@
   <p><b>Offline-first local PDF &amp; photographed-book to EPUB3 converter.<br/>Fast lossless extraction for digital PDFs, local <code>GLM-OCR Q8_0</code> (MIT) default for hard scans &amp; photos, zero cloud calls, zero AGPL.</b></p>
   <p><b>English</b> · <a href="README_ES.md">Español</a> · <a href="README_PT.md">Português</a> · <a href="README_FR.md">Français</a></p>
   <p>
-    <a href="https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.1.0"><img alt="Release" src="https://img.shields.io/badge/release-v2.1.0-10b981?style=flat-square" /></a>
+    <a href="https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.1.1"><img alt="Release" src="https://img.shields.io/badge/release-v2.1.1-10b981?style=flat-square" /></a>
     <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square" /></a>
     <img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-475569?style=flat-square" />
@@ -19,7 +19,7 @@
 
 ## Features
 
-- **Branded Setup Wizard & In-Place Updater (`v2.1.0`):** Install once with **`pdf2epub-local-Setup-v2.1.0-win-x64.exe`** (per-user, zero Admin/UAC required) featuring hardware compatibility detection (`NVIDIA CUDA` vs `Vulkan` vs `CPU`), recommended tool presets, Start Menu/Desktop shortcuts, and an in-app **Setup & Updates** manager that verifies `SHA256SUMS.txt` and upgrades in-place with `.bak` rollback while preserving all downloaded models, dictionaries, settings, and job history.
+- **Branded Setup Wizard & In-Place Updater (`v2.1.1`):** Install once with **`pdf2epub-local-Setup-v2.1.1-win-x64.exe`** (per-user, zero Admin/UAC required) featuring hardware compatibility detection (`NVIDIA CUDA` vs `Vulkan` vs `CPU`), recommended tool presets, Start Menu/Desktop shortcuts, and an in-app **Setup & Updates** manager that verifies `SHA256SUMS.txt` and upgrades in-place with `.bak` rollback while preserving all downloaded models, dictionaries, settings, and job history.
 - **Smart Engine Routing (`--ocr-engine auto`):** Fast lossless vector extraction for born-digital PDFs, classic `Tesseract 5` + `RapidOCR` (`Latin PP-OCRv5` ONNX) consensus for standard CPU OCR, and **`GLM-OCR Q8_0` (1.37 GB, MIT)** as the **default local Vision-LLM engine** for photographed folders or low-readability scans — with **`PaddleOCR-VL-1.6` (1.73 GB, Apache-2.0)** available as an optional alternative on the same `llama.cpp` runtime.
 - **Auto Recommendation Prompt (GUI + CLI):** When `Engine` is set to `auto` and a job consists of photographed pages, low embedded text, or poor OCR confidence, `pdf2epub-local` actively prompts you to use or fetch **`GLM-OCR Q8_0`** instead of silently settling for degraded CPU OCR.
 - **Loop & Markup Safety Ladder:** Normalizes VLM LaTeX/HTML superscripts (`\(^{35}\)`, `<sup>12</sup>`), matches plain-digit `GLM-OCR` footnote markers (`confusión.21`, `gobierno". 35`, `[57]`), splits inline-merged notes, detects runaway/counting/bleed-through loops, retries gently flattened input, and falls back to non-autoregressive OCR when needed.
@@ -94,17 +94,17 @@
 
 ### 1. Windows Setup Wizard (Recommended — Install Once & Update In-Place)
 
-1. Download **`pdf2epub-local-Setup-v2.1.0-win-x64.exe`** from [Releases](https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.1.0) and launch it (per-user install, no Administrator prompt required).
+1. Download **`pdf2epub-local-Setup-v2.1.1-win-x64.exe`** from [Releases](https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.1.1) and launch it (per-user install, no Administrator prompt required).
 2. Choose **Recommended for This PC** (auto-detects `NVIDIA CUDA`, `Vulkan`, `Tesseract`, `Java`, and free disk space) or customize individual tools (`Core ONNX`, `tessdata_fast`, `EPUBCheck 5.4.0`, `GLM-OCR Q8_0`, `PaddleOCR-VL-1.6`, `CUDA 12.4`, `Vulkan`).
 3. Finish to create Start Menu / Desktop shortcuts and launch the app. For future versions, click **`Setup & Updates`** inside the app (or run `pdf2epub-local update`) — your models, dictionaries, settings, and conversion history stay intact!
 
-> *Prefer a zero-install folder?* **`pdf2epub-local-v2.1.0-win-x64-portable.zip`** + `fetch_deps.bat` is still published alongside every release (zero `.onnx`/`.gguf` weights bundled).
+> *Prefer a zero-install folder?* **`pdf2epub-local-v2.1.1-win-x64-portable.zip`** + `fetch_deps.bat` is still published alongside every release (zero `.onnx`/`.gguf` weights bundled).
 
 ### 2. Python / CLI / Source Install (Windows, Linux, macOS)
 
 ```bash
 # From release wheel (core CLI)
-pip install pdf2epub_local-2.1.0-py3-none-any.whl
+pip install pdf2epub_local-2.1.1-py3-none-any.whl
 
 # Recommended extras: layer check + ONNX figure separation + RapidOCR + Desktop GUI
 pip install "pdf2epub-local[inspect,layout,neural-ocr,gui]"

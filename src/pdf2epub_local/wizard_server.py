@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .bootstrap import download_asset, get_default_toolset_dir, inspect_toolset
+from .bootstrap import ASSET_MANIFEST, download_asset, get_default_toolset_dir, import_local_asset, inspect_toolset
 from .install_state import (
     TOOL_GROUPS,
     TOOL_PRESETS,
@@ -95,17 +95,51 @@ class WizardState:
         self.caps = detect_system_capabilities(self.data_root)
         self.lock = threading.RLock()
         self.running = False
+        self._action_event = threading.Event()
+        self._pending_action: dict[str, Any] | None = None
+        self._window: Any = None
         self.progress: dict[str, Any] = {
-            "status": "idle",  # idle | running | done | error
+            "status": "idle",  # idle | running | waiting_action | done | error
             "phase": "",
             "label": "",
             "pct": 0.0,
             "steps": [],
             "logs": [],
+            "skipped_assets": [],
+            "failed_asset": None,
             "error": "",
             "installed_exe": "",
         }
         self._window_close_cb: Any = None
+
+    def submit_action(self, action: str, *, path: str = "", allow_alt_hash: bool = False) -> dict[str, Any]:
+        """Resolve a paused `waiting_action` failure prompt (retry | skip | skip_all | import)."""
+        act = (action or "").strip().lower()
+        if act not in ("retry", "skip", "skip_all", "import"):
+            return {"ok": False, "error": f"Unknown action: {act}"}
+        with self.lock:
+            if self.progress.get("status") != "waiting_action" or not self.progress.get("failed_asset"):
+                return {"ok": False, "error": "Wizard is not waiting for recovery action."}
+            self._pending_action = {"action": act, "path": path, "allow_alt_hash": bool(allow_alt_hash)}
+            self._action_event.set()
+        return {"ok": True}
+
+    def pick_local_file(self, exts: list[str] | None = None) -> str:
+        if self._window is None:
+            return ""
+        try:
+            import webview  # type: ignore
+
+            pats = ";".join(f"*{e}" for e in (exts or []))
+            ftypes = (f"Model / Tool Files ({pats})", "All files (*.*)") if pats else ("All files (*.*)",)
+            res = self._window.create_file_dialog(
+                webview.FileDialog.OPEN if hasattr(webview, "FileDialog") else webview.OPEN_DIALOG,
+                allow_multiple=False,
+                file_types=ftypes,
+            )
+            return str(res[0]) if res else ""
+        except Exception:
+            return ""
 
     def _log(self, msg: str, *, phase: str | None = None, label: str | None = None, pct: float | None = None) -> None:
         with self.lock:
@@ -155,6 +189,8 @@ class WizardState:
             if self.running:
                 return False
             self.running = True
+            self._action_event.clear()
+            self._pending_action = None
             self.progress = {
                 "status": "running",
                 "phase": "starting",
@@ -162,6 +198,8 @@ class WizardState:
                 "pct": 0.0,
                 "steps": [],
                 "logs": [],
+                "skipped_assets": [],
+                "failed_asset": None,
                 "error": "",
                 "installed_exe": "",
             }
@@ -259,21 +297,133 @@ class WizardState:
 
                 done_weight = 1.0
 
-                # Step 2: Fetch selected tools/models into persistent toolset_dir
+                # Step 2: Fetch selected tools/models with interactive Retry / Skip / Import Local File recovery
+                asset_map = {a.asset_id: a for a in ASSET_MANIFEST}
+                skipped_assets: list[str] = []
+                skip_remaining = False
                 for idx, aid in enumerate(asset_ids, start=1):
+                    if skip_remaining:
+                        skipped_assets.append(aid)
+                        self._log(f"[{idx}/{len(asset_ids)}] [SKIPPED] {aid}")
+                        done_weight += 1.0
+                        continue
                     base_pct = (done_weight / total_weight) * 100.0
                     span_pct = (1.0 / total_weight) * 100.0
-                    self._log(f"[{idx}/{len(asset_ids)}] Checking/fetching {aid}…", phase="tools", label=f"Tool {idx}/{len(asset_ids)}: {aid}", pct=base_pct)
-                    res = download_asset(
-                        aid,
-                        self.toolset_dir,
-                        force=False,
-                        progress_cb=lambda ev, bp=base_pct, sp=span_pct: self._set_live_pct(
-                            ev.get("label", aid), bp + (float(ev.get("pct", 0.0)) / 100.0) * sp
-                        ),
-                    )
-                    self._log(f"  -> {aid}: {res.get('status')} ({res.get('mirror') or res.get('source') or 'ok'})")
+                    meta = asset_map.get(aid)
+                    while True:
+                        self._log(f"[{idx}/{len(asset_ids)}] Checking/fetching {aid}…", phase="tools", label=f"Tool {idx}/{len(asset_ids)}: {aid}", pct=base_pct)
+                        try:
+                            res = download_asset(
+                                aid,
+                                self.toolset_dir,
+                                force=False,
+                                progress_cb=lambda ev, bp=base_pct, sp=span_pct: self._set_live_pct(
+                                    ev.get("label", aid), bp + (float(ev.get("pct", 0.0)) / 100.0) * sp
+                                ),
+                            )
+                            self._log(f"  -> {aid}: {res.get('status')} ({res.get('mirror') or res.get('source') or 'ok'})")
+                            break
+                        except Exception as exc:
+                            err_msg = str(exc)
+                            self._log(f"  [WARN] {aid} failed: {err_msg}")
+                            with self.lock:
+                                self._action_event.clear()
+                                self._pending_action = None
+                                self.progress.update({
+                                    "status": "waiting_action",
+                                    "label": f"Paused on {meta.label if meta else aid}",
+                                    "error": err_msg,
+                                    "failed_asset": {
+                                        "asset_id": aid,
+                                        "label": meta.label if meta else aid,
+                                        "filename": meta.filename if meta else aid,
+                                        "description": meta.description if meta else "",
+                                        "accepted_exts": list(meta.accepted_exts) if meta else [],
+                                        "sha256": meta.sha256 if meta else "",
+                                        "mirror_count": len(meta.sources) if meta else 0,
+                                        "error": err_msg,
+                                    },
+                                })
+                            self._action_event.wait()
+                            with self.lock:
+                                act_obj = dict(self._pending_action or {"action": "skip"})
+                                self._pending_action = None
+                                self.progress.update({"status": "running", "error": "", "failed_asset": None})
+                            act = act_obj["action"]
+                            if act == "retry":
+                                self._log(f"  -> Retrying mirrors for {aid}…")
+                                continue
+                            if act == "import":
+                                try:
+                                    ires = import_local_asset(
+                                        aid,
+                                        act_obj.get("path", ""),
+                                        self.toolset_dir,
+                                        allow_alt_hash=bool(act_obj.get("allow_alt_hash", False)),
+                                    )
+                                    self._log(f"  -> {aid}: imported local file ({ires.get('detail', 'OK')})")
+                                    break
+                                except Exception as iexc:
+                                    self._log(f"  [ERROR] Import rejected for {aid}: {iexc}")
+                                    with self.lock:
+                                        self._action_event.clear()
+                                        self._pending_action = None
+                                        self.progress.update({
+                                            "status": "waiting_action",
+                                            "label": f"Import rejected for {meta.label if meta else aid}",
+                                            "error": str(iexc),
+                                            "failed_asset": {
+                                                "asset_id": aid,
+                                                "label": meta.label if meta else aid,
+                                                "filename": meta.filename if meta else aid,
+                                                "description": meta.description if meta else "",
+                                                "accepted_exts": list(meta.accepted_exts) if meta else [],
+                                                "sha256": meta.sha256 if meta else "",
+                                                "mirror_count": len(meta.sources) if meta else 0,
+                                                "error": str(iexc),
+                                            },
+                                        })
+                                    # Loop back into waiting cleanly without re-downloading immediately
+                                    self._action_event.wait()
+                                    with self.lock:
+                                        act2 = dict(self._pending_action or {"action": "skip"})
+                                        self._pending_action = None
+                                        self.progress.update({"status": "running", "error": "", "failed_asset": None})
+                                    if act2["action"] == "skip":
+                                        skipped_assets.append(aid)
+                                        self._log(f"  -> [SKIPPED] {aid}")
+                                        break
+                                    if act2["action"] == "skip_all":
+                                        skipped_assets.append(aid)
+                                        skip_remaining = True
+                                        self._log(f"  -> [SKIPPED] {aid} (skipping remaining)")
+                                        break
+                                    if act2["action"] == "import":
+                                        try:
+                                            ires = import_local_asset(
+                                                aid,
+                                                act2.get("path", ""),
+                                                self.toolset_dir,
+                                                allow_alt_hash=bool(act2.get("allow_alt_hash", False)),
+                                            )
+                                            self._log(f"  -> {aid}: imported local file ({ires.get('detail', 'OK')})")
+                                            break
+                                        except Exception as iexc2:
+                                            self._log(f"  [ERROR] Import rejected again: {iexc2}")
+                                    continue
+                            if act == "skip":
+                                skipped_assets.append(aid)
+                                self._log(f"  -> [SKIPPED] {aid} (you can fetch/import it later in Toolset & Models)")
+                                break
+                            if act == "skip_all":
+                                skipped_assets.append(aid)
+                                skip_remaining = True
+                                self._log(f"  -> [SKIPPED] {aid} (skipping remaining tools)")
+                                break
                     done_weight += 1.0
+
+                with self.lock:
+                    self.progress["skipped_assets"] = skipped_assets
 
                 # Step 3: Persist install_state.json so future updates remember choices & progress!
                 hist = list(self.saved.get("history") or [])
@@ -409,6 +559,17 @@ def make_wizard_handler(state: WizardState) -> type[BaseHTTPRequestHandler]:
             body = json.loads(self.rfile.read(n).decode("utf-8")) if 0 < n < 1_000_000 else {}
             if path == "/api/wizard/start":
                 self._send_json({"started": state.start_install(body)})
+            elif path == "/api/wizard/action":
+                self._send_json(
+                    state.submit_action(
+                        str(body.get("action", "")),
+                        path=str(body.get("path", "")),
+                        allow_alt_hash=bool(body.get("allow_alt_hash", False)),
+                    )
+                )
+            elif path == "/api/wizard/pick-file":
+                exts = [str(e) for e in (body.get("exts") or [])]
+                self._send_json({"path": state.pick_local_file(exts)})
             elif path == "/api/wizard/launch":
                 self._send_json({"ok": state.launch_installed_app()})
             else:

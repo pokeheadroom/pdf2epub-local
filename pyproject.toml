@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdf2epub-local"
-version = "0.6.1"
+version = "1.0.0"
 description = "Zero-LLM local PDF/scan-to-EPUB3 converter combining permissive PDFium/pdfminer forensics, OpenCV preprocessing, Tesseract 5 OCR, geometric layout reconstruction, Spanish dictionary repair, TextRank description fallback, and EPUBCheck validation."
 readme = "README.md"
 license = "MIT"
@@ -13,7 +13,7 @@ requires-python = ">=3.11"
 authors = [{ name = "pokeheadroom" }]
 keywords = ["pdf", "epub", "epub3", "ocr", "tesseract", "scanned-books", "layout-analysis", "spanish", "offline"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: End Users/Desktop",
     "Programming Language :: Python :: 3",

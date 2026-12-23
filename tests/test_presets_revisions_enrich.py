@@ -1,0 +1,285 @@
+"""Unit tests for presets, review-export/apply-revisions, genre dicts, and metadata enrichment."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+from click.testing import CliRunner
+from PIL import Image, ImageDraw
+
+from pdf2epub_local.cli import main
+from pdf2epub_local.forensics import inspect_pdf
+from pdf2epub_local.image_folder import assemble_images_to_pdf
+from pdf2epub_local.metadata_enrich import BookMetadataRecord, enrich_epub_metadata
+from pdf2epub_local.presets import PRESET_NAMES, get_preset, resolve_preset_options
+from pdf2epub_local.revisions import (
+    apply_revisions_to_epub,
+    export_review_flags,
+    load_genre_dictionary,
+)
+
+
+def _build_minimal_epub(path: Path) -> None:
+    opf = """<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:12345678-1234-5678-1234-567812345678</dc:identifier>
+    <dc:title>Draft_scan</dc:title>
+    <dc:language>es</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch_001.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>"""
+    ch1 = """<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><title>Capítulo 1</title></head>
+<body>
+  <p>El moyimiento del EZLN en Chiapas y las xOrmas organizativas del neozapatismo.</p>
+</body>
+</html>"""
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr("OEBPS/content.opf", opf.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/ch_001.xhtml", ch1.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+
+
+class TestPresetsRevisionsAndEnrich(unittest.TestCase):
+    def test_presets_and_override_precedence(self) -> None:
+        self.assertIn("auto", PRESET_NAMES)
+        self.assertIn("scanned-no-ocr", PRESET_NAMES)
+        self.assertIn("photographed-pages", PRESET_NAMES)
+        self.assertIn("born-digital", PRESET_NAMES)
+
+        p = get_preset("photographed-pages")
+        self.assertTrue(p.no_covers)
+        self.assertTrue(p.photo_bleed_clip)
+        self.assertEqual(p.mode, "reflow")
+
+        merged = resolve_preset_options("photographed-pages", {"dpi": 300, "no_covers": False, "mode": None})
+        self.assertEqual(merged["dpi"], 300)
+        self.assertFalse(merged["no_covers"])
+        self.assertEqual(merged["mode"], "reflow")
+
+    def test_review_export_apply_revisions_and_genre_dict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            epub = root / "sample.epub"
+            flags_path = root / "review_flags.json"
+            revised = root / "revised.epub"
+            dict_dir = root / "dicts"
+            _build_minimal_epub(epub)
+
+            exported = export_review_flags(epub, flags_path, genre_tags=["historia_mexico"], dict_dir=dict_dir)
+            tokens = {f["token"]: f for f in exported["flags"]}
+            self.assertIn("moyimiento", tokens)
+            self.assertIn("xOrmas", tokens)
+            self.assertIn("EZLN", tokens)
+            self.assertEqual(tokens["xOrmas"]["category"], "mixed_case_artifact")
+            self.assertTrue(tokens["EZLN"]["estimated_real_word"])
+
+            # Simulate an external LLM/agent resolving the flags
+            for f in exported["flags"]:
+                if f["token"] == "moyimiento":
+                    f["resolution"] = {"action": "replace", "replacement": "movimiento", "add_to_genre_dict": ""}
+                elif f["token"] == "xOrmas":
+                    f["resolution"] = {"action": "replace", "replacement": "formas", "add_to_genre_dict": ""}
+                elif f["token"] in ("EZLN", "neozapatismo"):
+                    f["resolution"] = {"action": "keep_and_learn", "replacement": "", "add_to_genre_dict": "historia_mexico"}
+            flags_path.write_text(json.dumps(exported, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            res = apply_revisions_to_epub(epub, flags_path, revised, dict_dir=dict_dir, default_genre="historia_mexico")
+            self.assertEqual(res["applied_replacements"], 2)
+            self.assertIn("historia_mexico.json", res["updated_genre_dictionaries"])
+
+            with zipfile.ZipFile(revised, "r") as zf:
+                self.assertEqual(zf.namelist()[0], "mimetype")
+                html = zf.read("OEBPS/ch_001.xhtml").decode("utf-8")
+                self.assertIn("movimiento", html)
+                self.assertIn("formas", html)
+                self.assertNotIn("moyimiento", html)
+
+            # Verify learned terms are recognized on subsequent runs
+            learned = load_genre_dictionary(["historia_mexico"], dict_dir=dict_dir)
+            self.assertIn("ezln", learned)
+            recheck = export_review_flags(revised, genre_tags=["historia_mexico"], dict_dir=dict_dir)
+            self.assertNotIn("EZLN", {f["token"] for f in recheck["flags"]})
+
+    def test_enrich_existing_epub_metadata_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            epub = root / "existing.epub"
+            out = root / "enriched.epub"
+            _build_minimal_epub(epub)
+
+            rec = BookMetadataRecord(
+                title="EZLN: análisis marxista de una lucha",
+                authors=["Rubén Rivera Álvarez"],
+                isbn="9786070000001",
+                publisher="Centro Marx",
+                description="Análisis histórico y político del movimiento neozapatista en Chiapas.",
+                subjects=["Historia de México", "Marxismo"],
+                cover_url=None,
+                source="test_fixture",
+            )
+            res = enrich_epub_metadata(epub, out, metadata=rec, fetch_cover=False, overwrite_existing=True)
+            self.assertTrue(res["enriched"])
+            self.assertIn("title", res["updated_fields"])
+            self.assertIn("description", res["updated_fields"])
+
+            with zipfile.ZipFile(out, "r") as zf:
+                opf = zf.read("OEBPS/content.opf").decode("utf-8")
+                self.assertIn("EZLN: análisis marxista de una lucha", opf)
+                self.assertIn("Rubén Rivera Álvarez", opf)
+                self.assertIn("Historia de México", opf)
+                self.assertIn("urn:isbn:9786070000001", opf)
+
+    def test_forensics_no_covers_flag_and_cli_presets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            imgs = []
+            for i in range(3):
+                p = root / f"p{i+1}.jpg"
+                im = Image.new("RGB", (600, 900), (242, 240, 235))
+                draw = ImageDraw.Draw(im)
+                for y in range(100, 750, 35):
+                    draw.rectangle([70, y, 530, y + 12], fill=(20, 20, 20))
+                im.save(p, format="JPEG", quality=90)
+                imgs.append(p)
+            pdf = root / "nocover.pdf"
+            assemble_images_to_pdf(imgs, pdf, dpi=200)
+            f = inspect_pdf(pdf, sample_metrics_all=True, no_covers=True)
+            self.assertEqual([pg.role for pg in f.pages], ["body_1col", "body_1col", "body_1col"])
+
+        runner = CliRunner()
+        r = runner.invoke(main, ["presets"])
+        self.assertEqual(r.exit_code, 0)
+        self.assertIn("photographed-pages", r.output)
+
+
+    def test_recurring_entity_registry_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            epub = root / "hist.epub"
+            flags_path = root / "flags.json"
+            revised = root / "revised.epub"
+            dict_dir = root / "dicts"
+            _build_minimal_epub(epub)
+            # Inject recurring org + historical figure OCR aliases
+            with zipfile.ZipFile(epub, "r") as zin:
+                items = {n: zin.read(n) for n in zin.namelist()}
+            items["OEBPS/ch_001.xhtml"] = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+                "<p>El gzLn y el EZLN fueron analizados por LeBor y EZLN en Chiapas.</p>"
+                "</body></html>"
+            ).encode("utf-8")
+            with zipfile.ZipFile(epub, "w") as zout:
+                zout.writestr("mimetype", items["mimetype"], compress_type=zipfile.ZIP_STORED)
+                for k, v in items.items():
+                    if k != "mimetype":
+                        zout.writestr(k, v, compress_type=zipfile.ZIP_DEFLATED)
+
+            exported = export_review_flags(epub, flags_path, genre_tags=["historia_mexico"], dict_dir=dict_dir)
+            self.assertGreaterEqual(exported["recurring_entity_count"], 1)
+            exported["entity_registry"] = [
+                {"canonical": "EZLN", "entity_type": "organization", "aliases": ["gzLn"], "no_translate": True},
+                {"canonical": "LeBot", "entity_type": "historical_figure", "aliases": ["LeBor"], "no_translate": True},
+            ]
+            flags_path.write_text(json.dumps(exported, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            res = apply_revisions_to_epub(epub, flags_path, revised, dict_dir=dict_dir, default_genre="historia_mexico")
+            self.assertEqual(res["applied_entity_normalizations"], 2)
+            with zipfile.ZipFile(revised, "r") as zf:
+                body = zf.read("OEBPS/ch_001.xhtml").decode("utf-8")
+                self.assertIn("LeBot", body)
+                self.assertNotIn("LeBor", body)
+                self.assertNotIn("gzLn", body)
+
+
+    def test_sensitivity_profiles_and_cli_default(self) -> None:
+        from pdf2epub_local.revisions import SENSITIVITY_PROFILES
+
+        self.assertIn("balanced", SENSITIVITY_PROFILES)
+        self.assertIn("strict", SENSITIVITY_PROFILES)
+        self.assertIn("relaxed", SENSITIVITY_PROFILES)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            epub = root / "sens.epub"
+            _build_minimal_epub(epub)
+            strict_res = export_review_flags(epub, sensitivity="strict", dict_dir=root / "d")
+            bal_res = export_review_flags(epub, sensitivity="balanced", dict_dir=root / "d")
+            rel_res = export_review_flags(epub, sensitivity="relaxed", dict_dir=root / "d")
+
+            self.assertEqual(bal_res["sensitivity"], "balanced")
+            self.assertGreaterEqual(strict_res["total_flags"], bal_res["total_flags"])
+            self.assertGreaterEqual(bal_res["total_flags"], rel_res["total_flags"])
+
+            # CLI default sensitivity should be balanced
+            runner = CliRunner()
+            out_json = root / "cli_flags.json"
+            r = runner.invoke(main, ["review-export", str(epub), "-o", str(out_json)])
+            self.assertEqual(r.exit_code, 0, r.output)
+            payload = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(payload["sensitivity"], "balanced")
+            self.assertFalse(payload["verify_entities"])
+
+    def test_verify_entities_via_wikidata_mocked(self) -> None:
+        from unittest.mock import patch
+        from pdf2epub_local.revisions import verify_entities_via_wikidata
+
+        fake_hits = {
+            "Yvon Le Bot": {
+                "authority": "wikidata",
+                "authority_id": "wikidata:Q3574120",
+                "label": "Yvon Le Bot",
+                "description": "sociólogo francés",
+                "concepturi": "http://www.wikidata.org/entity/Q3574120",
+                "aliases": [],
+                "candidates": [{"authority_id": "wikidata:Q3574120", "label": "Yvon Le Bot", "description": "sociólogo francés"}],
+                "verified": True,
+            },
+            "EZLN": {
+                "authority": "wikidata",
+                "authority_id": "wikidata:Q188590",
+                "label": "Ejército Zapatista de Liberación Nacional",
+                "description": "grupo guerrillero mexicano",
+                "concepturi": "http://www.wikidata.org/entity/Q188590",
+                "aliases": [],
+                "candidates": [
+                    {"authority_id": "wikidata:Q188590", "label": "Ejército Zapatista de Liberación Nacional", "description": "grupo guerrillero mexicano"},
+                    {"authority_id": "wikidata:Q999999", "label": "EZLN alt", "description": "disambiguation"},
+                ],
+                "verified": True,
+            },
+        }
+
+        def _fake_lookup(name: str, *, language: str = "es", timeout: float = 8.0):
+            return fake_hits.get(name)
+
+        entities = [
+            {"canonical": "Yvon Le Bot", "entity_type": "historical_figure", "recurrence_count": 4, "no_translate": True},
+            {"canonical": "EZLN", "entity_type": "organization", "recurrence_count": 26, "no_translate": True},
+            {"canonical": "UnknownOcrToken", "entity_type": "historical_figure", "recurrence_count": 2, "no_translate": True},
+        ]
+        with patch("pdf2epub_local.revisions.verify_entity_wikidata", side_effect=_fake_lookup):
+            out = verify_entities_via_wikidata(entities, language="es", delay_s=0.0)
+
+        self.assertTrue(out[0]["verified"])
+        self.assertEqual(out[0]["authority_id"], "wikidata:Q3574120")
+        self.assertEqual(out[0]["notes"], "sociólogo francés")
+        self.assertTrue(out[1]["verified"])
+        self.assertEqual(len(out[1]["authority_candidates"]), 2)
+        self.assertNotIn("verified", out[2])
+
+
+if __name__ == "__main__":
+    unittest.main()

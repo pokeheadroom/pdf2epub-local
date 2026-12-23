@@ -184,11 +184,11 @@ def compute_image_metrics_from_rgb(rgb: np.ndarray) -> dict[str, float]:
     }
 
 
-def _classify_page_role(p: PageProfile, idx: int, n_pages: int, text: str) -> str:
+def _classify_page_role(p: PageProfile, idx: int, n_pages: int, text: str, *, no_covers: bool = False) -> str:
     pno = idx + 1
-    if pno == 1:
+    if not no_covers and pno == 1:
         return "cover"
-    if pno == n_pages:
+    if not no_covers and pno == n_pages:
         has_endnote_body = (
             p.chars >= 60
             and p.photo_score < 0.14
@@ -225,13 +225,17 @@ def _classify_page_role(p: PageProfile, idx: int, n_pages: int, text: str) -> st
             return "illustration_map"
         if len(t_strip) >= 8:
             return "section_divider"
+        if p.chars == 0:
+            # Image-only scan with no embedded OCR text layer yet, but
+            # high-contrast ink (std_gray >= 10.0) — treat as scanned text.
+            return "body_1col"
         return "blank"
     if p.cols_est >= 2:
         return "body_2col"
     return "body_1col"
 
 
-def inspect_pdf(pdf_path: Path, sample_metrics_all: bool = True) -> BookForensics:
+def inspect_pdf(pdf_path: Path, sample_metrics_all: bool = True, *, no_covers: bool = False) -> BookForensics:
     pdf_path = Path(pdf_path)
     fingerprint = compute_pdf_fingerprint(pdf_path)
     layer_report = run_pdf_layer_check(pdf_path)
@@ -334,7 +338,7 @@ def inspect_pdf(pdf_path: Path, sample_metrics_all: bool = True) -> BookForensic
                 text_sample=re.sub(r"\s+", " ", txt.strip())[:180],
                 layer_mode=p_layer_mode,
             )
-            pp.role = _classify_page_role(pp, idx, n_pages, txt)
+            pp.role = _classify_page_role(pp, idx, n_pages, txt, no_covers=no_covers)
             if pp.role == "photo_plate":
                 photo_heavy_count += 1
             elif pp.role == "mixed_spread":
@@ -350,9 +354,19 @@ def inspect_pdf(pdf_path: Path, sample_metrics_all: bool = True) -> BookForensic
         empty_frac = sum(1 for p in pages if p.chars < 100) / max(1, n_pages)
         born_digital_frac = sum(1 for p in pages if p.born_digital_text) / max(1, n_pages)
 
+        is_unocred_text_scan = (
+            total_words == 0
+            and photo_frac < 0.15
+            and sum(1 for p in pages if p.role == "body_1col") >= max(1, int(0.40 * n_pages))
+        )
         if (
             (photo_frac >= 0.25 and avg_chars < 2600)
-            or (empty_frac >= 0.12 and avg_chars < 2100 and not (born_digital_frac >= 0.80 and photo_frac < 0.10))
+            or (
+                empty_frac >= 0.12
+                and avg_chars < 2100
+                and not (born_digital_frac >= 0.80 and photo_frac < 0.10)
+                and not is_unocred_text_scan
+            )
             or (median_w / max(1.0, median_h) >= 0.78 and photo_frac >= 0.15)
         ):
             archetype = "visual_photo_book"

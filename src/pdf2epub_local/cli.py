@@ -9,8 +9,13 @@ from pathlib import Path
 
 import click
 
+from . import __version__
 from .forensics import inspect_pdf
+from .image_folder import convert_image_folder_to_epub
+from .metadata_enrich import enrich_epub_metadata
 from .pipeline import run_pipeline
+from .presets import PRESET_NAMES, list_presets_metadata, resolve_preset_options
+from .revisions import apply_revisions_to_epub, export_review_flags
 from .validator import validate_epub
 
 
@@ -19,16 +24,24 @@ def _default_workers() -> int:
 
 
 @click.group()
+@click.version_option(version=__version__)
 def main() -> None:
     """Zero-LLM local PDF/scan-to-EPUB3 converter."""
+
+
+@main.command("presets")
+def cmd_presets() -> None:
+    """List available conversion configuration presets."""
+    click.echo(json.dumps(list_presets_metadata(), ensure_ascii=False, indent=2))
 
 
 @main.command("inspect")
 @click.argument("pdf_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("-o", "--output", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Save forensic JSON report.")
-def cmd_inspect(pdf_path: Path, output: Path | None) -> None:
+@click.option("--no-covers", is_flag=True, help="Do not treat first/last pages as cover/back_cover.")
+def cmd_inspect(pdf_path: Path, output: Path | None, no_covers: bool) -> None:
     """Run multi-layer PDF forensics and classify archetype."""
-    report = inspect_pdf(pdf_path, sample_metrics_all=True)
+    report = inspect_pdf(pdf_path, sample_metrics_all=True, no_covers=no_covers)
     data = asdict(report)
     if output:
         data["path"] = pdf_path.name
@@ -62,53 +75,171 @@ def cmd_preflight(pdf_path: Path, output: Path | None) -> None:
 
 
 @main.command("convert")
-@click.argument("pdf_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument("input_path", type=click.Path(exists=True, dir_okay=True, file_okay=True, path_type=Path))
 @click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path), help="Output EPUB3 path.")
 @click.option("-w", "--work-dir", type=click.Path(file_okay=False, path_type=Path), default=None, help="Cache/intermediate work directory.")
-@click.option("--mode", type=click.Choice(["auto", "reflow", "hybrid", "fxl"]), default="auto", show_default=True)
-@click.option("--ocr", "ocr_mode", type=click.Choice(["always", "auto", "embedded"]), default="always", show_default=True)
-@click.option("--dpi", type=int, default=280, show_default=True)
+@click.option("--preset", type=click.Choice(list(PRESET_NAMES)), default="auto", show_default=True, help="Configuration preset (explicit flags override preset defaults).")
+@click.option("--mode", type=click.Choice(["auto", "reflow", "hybrid", "fxl"]), default=None)
+@click.option("--ocr", "ocr_mode", type=click.Choice(["always", "auto", "embedded"]), default=None)
+@click.option("--dpi", type=int, default=None)
 @click.option("--workers", type=int, default=None, help="Parallel worker count (defaults to CPU count - 2, capped at 8).")
 @click.option("--no-cache", is_flag=True, help="Recompute forensics instead of reading cached forensics.json.")
-@click.option("--dewarp", is_flag=True, help="Enable polynomial baseline straightening for warped book-spine scans.")
-@click.option("--bleed-clean", type=click.Choice(["soft", "strong"]), default="soft", show_default=True)
+@click.option("--dewarp/--no-dewarp", default=None, help="Enable polynomial baseline straightening for warped book-spine scans.")
+@click.option("--bleed-clean", type=click.Choice(["soft", "strong"]), default=None)
+@click.option("--no-covers/--with-covers", "no_covers", default=None, help="Do not treat first/last pages as cover/back_cover.")
+@click.option("--no-photo-preprocess", is_flag=True, help="Disable OpenCV photo scan cleanup when converting an image folder.")
+@click.option("--keep-blank-pages", is_flag=True, help="Keep detected blank pages instead of skipping them when converting an image folder.")
+@click.option("--recursive", is_flag=True, help="Discover images recursively inside subdirectories when converting an image folder.")
+@click.option("--export-review", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Export low-confidence & historical/cultural OOV review_flags.json after build.")
+@click.option("--genre", "genres", multiple=True, help="Genre tag(s) for loading custom dictionaries and tagging review_flags.json.")
 @click.option("--tessdata-dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None, help="Path containing osd.traineddata.")
 @click.option("--epubcheck-jar", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Path to epubcheck.jar.")
 @click.option("--keep-paths", is_flag=True, help="Store absolute local paths in report.json (redacted to basenames by default).")
 def cmd_convert(
-    pdf_path: Path,
+    input_path: Path,
     output: Path,
     work_dir: Path | None,
-    mode: str,
-    ocr_mode: str,
-    dpi: int,
+    preset: str,
+    mode: str | None,
+    ocr_mode: str | None,
+    dpi: int | None,
     workers: int | None,
     no_cache: bool,
-    dewarp: bool,
-    bleed_clean: str,
+    dewarp: bool | None,
+    bleed_clean: str | None,
+    no_covers: bool | None,
+    no_photo_preprocess: bool,
+    keep_blank_pages: bool,
+    recursive: bool,
+    export_review: Path | None,
+    genres: tuple[str, ...],
     tessdata_dir: Path | None,
     epubcheck_jar: Path | None,
     keep_paths: bool,
 ) -> None:
-    """Convert a PDF (scanned or born-digital) to a validated EPUB3 without LLM AI."""
-    wd = work_dir or (output.parent / "_work" / output.stem)
-    res = run_pipeline(
-        pdf_path,
-        output,
-        wd,
-        mode=mode,
-        ocr_mode=ocr_mode,
-        dpi=dpi,
-        workers=workers if workers is not None else _default_workers(),
-        use_cache=not no_cache,
-        do_dewarp=dewarp,
-        bleed_strength=bleed_clean,
-        epubcheck_jar=epubcheck_jar,
-        tessdata_dir=tessdata_dir,
-        redact_paths=not keep_paths,
+    """Convert a PDF or folder of scanned/photographed page images to a validated EPUB3 without LLM AI."""
+    cfg = resolve_preset_options(
+        preset,
+        {
+            "mode": mode,
+            "ocr_mode": ocr_mode,
+            "dpi": dpi,
+            "do_dewarp": dewarp,
+            "bleed_strength": bleed_clean,
+            "no_covers": no_covers,
+            "preprocess_photos": False if no_photo_preprocess else None,
+            "skip_blank_pages": False if keep_blank_pages else None,
+        },
     )
+    wd = work_dir or (output.parent / "_work" / output.stem)
+    if input_path.is_dir():
+        res = convert_image_folder_to_epub(
+            input_path,
+            output,
+            wd,
+            mode=cfg["mode"],
+            ocr_mode=cfg["ocr_mode"],
+            dpi=cfg["dpi"],
+            workers=workers if workers is not None else _default_workers(),
+            use_cache=not no_cache,
+            preprocess_photos=cfg["preprocess_photos"],
+            skip_blank_pages=cfg["skip_blank_pages"],
+            photo_bleed_clip=cfg["photo_bleed_clip"],
+            no_covers=cfg["no_covers"],
+            do_dewarp=cfg["do_dewarp"],
+            bleed_strength=cfg["bleed_strength"],
+            epubcheck_jar=epubcheck_jar,
+            tessdata_dir=tessdata_dir,
+            redact_paths=not keep_paths,
+            recursive=recursive,
+        )
+    else:
+        res = run_pipeline(
+            input_path,
+            output,
+            wd,
+            mode=cfg["mode"],
+            ocr_mode=cfg["ocr_mode"],
+            dpi=cfg["dpi"],
+            workers=workers if workers is not None else _default_workers(),
+            use_cache=not no_cache,
+            do_dewarp=cfg["do_dewarp"],
+            bleed_strength=cfg["bleed_strength"],
+            epubcheck_jar=epubcheck_jar,
+            tessdata_dir=tessdata_dir,
+            redact_paths=not keep_paths,
+            no_covers=cfg["no_covers"],
+        )
+
+    if export_review is not None and output.exists():
+        rev = export_review_flags(output, export_review, genre_tags=list(genres) or None)
+        click.echo(f"  [Review] Exported {rev['total_flags']} flags ({rev['counts_by_category']}) -> {export_review.name}")
+
     ec = res.get("epubcheck", {})
     if not ec.get("ok") and not ec.get("skipped"):
+        raise SystemExit(1)
+
+
+@main.command("review-export")
+@click.argument("epub_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path), help="Output review_flags.json path.")
+@click.option("--genre", "genres", multiple=True, help="Genre tag(s) for custom dictionary lookup.")
+@click.option("--dict-dir", type=click.Path(file_okay=False, path_type=Path), default=None, help="Custom genre dictionary directory.")
+@click.option("--max-flags", type=int, default=500, show_default=True)
+@click.option("--sensitivity", type=click.Choice(["balanced", "strict", "relaxed"]), default="balanced", show_default=True, help="Dictionary review sensitivity (default: balanced).")
+@click.option("--verify-entities", is_flag=True, help="Opt-in Wikidata CC0 authority verification for recurring historical figures & organizations.")
+def cmd_review_export(epub_path: Path, output: Path, genres: tuple[str, ...], dict_dir: Path | None, max_flags: int, sensitivity: str, verify_entities: bool) -> None:
+    """Export low-confidence & historical/cultural OOV tokens from an EPUB3 for external LLM/agent review."""
+    res = export_review_flags(epub_path, output, genre_tags=list(genres) or None, dict_dir=dict_dir, max_flags=max_flags, sensitivity=sensitivity, verify_entities=verify_entities)
+    click.echo(json.dumps({
+        "epub": res["epub"],
+        "total_flags": res["total_flags"],
+        "counts_by_category": res["counts_by_category"],
+        "output": output.name,
+    }, ensure_ascii=False, indent=2))
+
+
+@main.command("apply-revisions")
+@click.argument("epub_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--flags", "flags_json", required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Resolved review_flags.json file.")
+@click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path), help="Output revised EPUB3 path.")
+@click.option("--genre", default=None, help="Default genre dictionary to learn verified words into.")
+@click.option("--dict-dir", type=click.Path(file_okay=False, path_type=Path), default=None, help="Custom genre dictionary directory.")
+def cmd_apply_revisions(epub_path: Path, flags_json: Path, output: Path, genre: str | None, dict_dir: Path | None) -> None:
+    """Apply resolved review_flags.json edits back into an EPUB3 and update genre dictionaries."""
+    res = apply_revisions_to_epub(epub_path, flags_json, output, dict_dir=dict_dir, default_genre=genre)
+    click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+@main.command("enrich")
+@click.argument("epub_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path), help="Output enriched EPUB3 path.")
+@click.option("--isbn", default=None, help="ISBN-10 or ISBN-13 for Open Library / Google Books lookup.")
+@click.option("--title", default=None, help="Override book title query.")
+@click.option("--author", default=None, help="Override author query.")
+@click.option("--no-cover", is_flag=True, help="Skip fetching/embedding cover image.")
+@click.option("--overwrite", is_flag=True, help="Overwrite existing title/creator/description fields in OPF.")
+def cmd_enrich(
+    epub_path: Path,
+    output: Path,
+    isbn: str | None,
+    title: str | None,
+    author: str | None,
+    no_cover: bool,
+    overwrite: bool,
+) -> None:
+    """Enrich any existing or newly built EPUB3 with Open Library / Google Books metadata, genres, synopsis, and cover."""
+    res = enrich_epub_metadata(
+        epub_path,
+        output,
+        isbn=isbn,
+        title=title,
+        author=author,
+        fetch_cover=not no_cover,
+        overwrite_existing=overwrite,
+    )
+    click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    if not res.get("enriched"):
         raise SystemExit(1)
 
 

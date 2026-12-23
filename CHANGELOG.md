@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.0 — Image-Folder Pipeline, Presets, Iterative Review, Wikidata Authority Verification & Metadata Enrichment
+
+### Added
+- **Image-folder-to-EPUB3 pipeline (`image_folder.py`, `cli.py convert`):** Passing a directory of photographed/scanned book pages directly to `pdf2epub-local convert` performs natural sort, EXIF auto-orient, portrait rotation, HSV blue-pen cleanup, morphological illumination flattening, border-finger suppression, pre-stretch blank-page detection, Sauvola-guided thin-paper bleed-through suppression, `cv2.fitLine` deskew, and 240-DPI PDF assembly before running the reflowable EPUB 3 pipeline.
+- **Named configuration presets (`presets.py`, `cli.py presets`, `--preset`):** Added `auto`, `scanned-no-ocr`, `photographed-pages`, and `born-digital` presets with explicit CLI flag override precedence.
+- **Coherence review export, iterative revision & genre dictionaries (`revisions.py`, `cli.py review-export`, `cli.py apply-revisions`):** Exports low-confidence OCR suspects and out-of-vocabulary historical/cultural terms with page/paragraph context into `review_flags.json`, tracks recurring figures and organizations in `entity_registry` (`no_translate: true` + book-wide OCR alias normalization), applies approved edits back into the EPUB 3, and saves verified terms/entities into reusable genre-scoped JSON dictionaries (`~/.pdf2epub_local/dictionaries/`).
+- **Configurable review sensitivity (`--sensitivity`):** Added `balanced` (default), `strict`, and `relaxed` profiles in `SENSITIVITY_PROFILES`.
+- **Opt-in Wikidata CC0 historical-entity verification (`--verify-entities`, `--authority-lang`):** Queries Wikidata's free CC0 `wbsearchentities` API (no API key, polite throttling, top-3 disambiguation candidates). Strictly opt-in; default conversion remains 100% offline and zero-LLM.
+- **Opt-in metadata enrichment (`metadata_enrich.py`, `cli.py enrich`):** Fetches ISBN/title/author metadata, synopses, `dc:subject` genres, and covers over HTTPS from Open Library and Google Books for new or existing EPUB 3 files (with `https://` scheme guard).
+- **No-cover flow guard (`--no-covers` in `forensics.py`, `pipeline.py`):** Keeps the final body page of photographed/body-only chapters inside chapter flow rather than misclassifying it as `back_cover_info.xhtml`.
+- **CLI `--version` option (`cli.py`):** Reports package version from `pdf2epub_local.__version__`.
+- **11 new unit tests** (`77/77` passing).
+
+### Fixed
+- **Un-OCR'd image-only scan forensics (`forensics.py`):** Routes image-only scan pages lacking an embedded text layer as `body_1col` / `text_reflowable_1col` instead of `blank` or `visual_photo_book` (fixed-layout).
+- **Preserved `v0.6.1` Windows packaging & branding:** Keeps `scripts/fetch_deps.bat`, `--setup-download-all` headless toolset setup, and the monochromatic eye-on-page `.ico`/`.svg` executable icon and GUI favicon (explicitly collecting `image_folder`, `presets`, `revisions`, `metadata_enrich`, and `preflight` in PyInstaller).
+
 ## 0.6.1 — Born-Digital Typography, Sumario Offset, Final Endnote Leaf & Live GUI Links Polish
 
 ### Fixed

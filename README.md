@@ -1,16 +1,16 @@
-# `pdf2epub-local` (v0.6.1)
+# `pdf2epub-local` (v1.0.0)
 
-Zero-LLM, 100% local PDF/scan-to-EPUB3 converter engineered from real-world tests on archival scanned books (dense two-column chronicles with footnotes, single-column memoirs with corrupted PDF metadata and bleed-through, large-format photography books with essays, inset ads, reproduced newspaper pages, and panoramic spreads) and born-digital illustrated books with embedded bookmarks, typography, and bidirectional notes.
+Zero-LLM, 100% local PDF/image-folder-to-EPUB3 converter engineered from real-world tests on archival scanned books (dense two-column chronicles with footnotes, single-column memoirs with corrupted PDF metadata and bleed-through, large-format photography books with essays, inset ads, reproduced newspaper pages, and panoramic spreads), photographed book-page folders, and born-digital illustrated books with embedded bookmarks, typography, and bidirectional notes.
 
 - **License:** MIT (source code) — uses permissive `pypdfium2` (Apache-2.0/BSD-3) + `pdfminer.six` (MIT) + optional `pdf-inspector` (MIT) + optional `rapid-layout` `PP_DOC_LAYOUTV3` ONNX (Apache-2.0) + optional `rapidocr` Latin `PP-OCRv5` ONNX (Apache-2.0) + optional `pywebview` (BSD-3), with **zero AGPL dependencies**. The bundled Spanish frequency list `es_50k.txt` is redistributed under **CC BY-SA 4.0** (see [`NOTICE.md`](NOTICE.md)).
-- **Privacy & Offline First:** No cloud APIs, no telemetry, no LLM calls, no `shell=True`, and `report.json` redacts absolute local filesystem paths to basenames by default.
-- **Empirical results, failures & next steps:** See [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) for verified `v0.6.1` outcomes and archival audit notes.
+- **Privacy & Offline First:** Core conversion has no cloud APIs, no telemetry, no LLM calls, no `shell=True`, and `report.json` redacts absolute local filesystem paths to basenames by default. Optional Wikidata entity verification (`--verify-entities`) and Open Library / Google Books enrichment (`enrich`) are strictly opt-in HTTPS requests.
+- **Empirical results, failures & next steps:** See [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) for verified benchmark outcomes and archival audit notes.
 
-## Release Downloads (`v0.6.1`)
+## Release Downloads (`v1.0.0`)
 
-- `pdf2epub-local-v0.6.1-win-x64-portable.zip` — standalone Windows desktop GUI executable with monochrome eye-on-page icon and `fetch_deps.bat` (zero ONNX weights bundled; multi-source toolset fetcher + local file import included)
-- `pdf2epub_local-0.6.1-py3-none-any.whl` — installable Python wheel
-- `pdf2epub_local-0.6.1.tar.gz` — source distribution
+- `pdf2epub-local-v1.0.0-win-x64-portable.zip` — standalone Windows desktop GUI executable with monochrome eye-on-page icon and `fetch_deps.bat` (zero ONNX weights bundled; multi-source toolset fetcher + local file import included)
+- `pdf2epub_local-1.0.0-py3-none-any.whl` — installable Python wheel
+- `pdf2epub_local-1.0.0.tar.gz` — source distribution
 - `SHA256SUMS.txt` — SHA-256 checksums
 
 ## Benchmark Results on Reference Corpus (All 4 Pass W3C EPUBCheck v5.4.0)
@@ -35,7 +35,7 @@ On Windows, run **`fetch_deps.bat`** (included inside the portable release zip a
 
 ```bash
 # Core install (MIT source + CC BY-SA 4.0 es_50k.txt)
-pip install pdf2epub_local-0.6.1-py3-none-any.whl
+pip install pdf2epub_local-1.0.0-py3-none-any.whl
 
 # Recommended extras: layer check + ONNX figure separation + Latin PP-OCRv5 + Desktop GUI
 pip install "pdf2epub-local[inspect,layout,neural-ocr,gui]"
@@ -46,9 +46,15 @@ External user-installed tools: **Tesseract OCR 5** (`spa`, `eng`, `osd`) and opt
 ## Usage
 
 ```bash
+pdf2epub-local --version
+pdf2epub-local presets
 pdf2epub-local preflight "book.pdf" -o preflight.json
 pdf2epub-local inspect "book.pdf" -o forensics.json
-pdf2epub-local convert "book.pdf" -o "out/book.epub" --mode auto --ocr always
+pdf2epub-local convert "book.pdf" -o "out/book.epub" --preset auto
+pdf2epub-local convert "./photos_folder" -o "out/book.epub" --preset photographed-pages
+pdf2epub-local review-export "out/book.epub" -o review_flags.json --genre historia_mexico --sensitivity balanced --verify-entities
+pdf2epub-local apply-revisions "out/book.epub" --flags review_flags.json -o "out/book_revised.epub" --genre historia_mexico
+pdf2epub-local enrich "out/book_revised.epub" -o "out/book_final.epub" --isbn 978...
 pdf2epub-local audit "out/book.epub"
 pdf2epub-local validate "out/book.epub"
 pdf2epub-local setup --download-all
@@ -59,6 +65,10 @@ pdf2epub-local gui
 
 | Module | Role |
 |---|---|
+| `image_folder.py` | Photographed/scanned page-folder ingestion: natural sort, EXIF orient, blue-pen HSV cleanup, illumination flattening, blank detection, bleed-through suppression, deskew, PDF assembly |
+| `presets.py` | Named config presets (`auto`, `scanned-no-ocr`, `photographed-pages`, `born-digital`) with explicit CLI override precedence |
+| `revisions.py` | Coherence review export (`balanced`/`strict`/`relaxed`), recurring entity registry + alias normalization, opt-in Wikidata CC0 lookup, revision applicator, genre JSON dictionaries |
+| `metadata_enrich.py` | Opt-in HTTPS Open Library / Google Books metadata, synopsis, `dc:subject`, and cover enrichment |
 | `pdf_backend.py` | Permissive `pypdfium2` + `pdfminer.six` abstraction: charbox whole-word assembly (zero kerning stutter), inline bold/italic/font-size extraction, PDF bookmarks, internal/external PDF link extraction, lossless `extract_native_page_images()`, and `extract_pdfminer_lines()` fallback |
 | `preflight.py` | Fast zero-OCR pre-flight estimator (archetype, routing, OCR-page estimate, bookmarks, links, bold headings, spacing anomalies) |
 | `layer_check.py` | `pdf-inspector` (MIT) wrapper + per-page `native_separated` vs `flattened_raster` classifier |
@@ -80,4 +90,4 @@ pdf2epub-local gui
 python -m unittest discover -s tests -v
 ```
 
-`66/66` unit tests pass. See [`SECURITY.md`](SECURITY.md) for the offline/zero-LLM threat model and pre-release audit checklist.
+`77/77` unit tests pass. See [`SECURITY.md`](SECURITY.md) for the offline/zero-LLM threat model and pre-release audit checklist.

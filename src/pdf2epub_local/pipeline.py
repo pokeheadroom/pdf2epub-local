@@ -954,6 +954,7 @@ def convert_reflowable_book(
     bleed_strength: str = "soft",
     epubcheck_jar: Path | None = None,
     tessdata_dir: Path | None = None,
+    no_covers: bool = False,
 ) -> dict[str, Any]:
     """Reflowable EPUB3 with cached OCR, 2-col layout, footnotes, margin TOC recovery & upright plates."""
     t0 = time.time()
@@ -1052,7 +1053,7 @@ def convert_reflowable_book(
                     col_pages[pno] = t
 
         front_texts = {pno: ocr_pages[pno].plain_text() for pno in sorted(ocr_pages) if pno <= 20}
-        back_lines = ocr_pages[n].lines if n in ocr_pages else []
+        back_lines = [] if no_covers else (ocr_pages[n].lines if n in ocr_pages else [])
         meta = extract_metadata_cascade(forensics, doc, back_lines, front_texts, col_pages, normalizer)
 
         title_text = "\n".join(ocr_pages[p].plain_text() for p in range(6, 10) if p in ocr_pages)
@@ -1207,7 +1208,7 @@ def convert_reflowable_book(
             and forensics.pages[-1].photo_score < 0.14
             and forensics.pages[-1].role != "back_cover"
         )
-        last_body_pno = n if has_endnote_last_reflow else (n - 1)
+        last_body_pno = n if (has_endnote_last_reflow or no_covers) else (n - 1)
         for pno in range(n - 1, max(1, n - 10), -1):
             if pno in toc_pnos or pno in name_index_pnos:
                 last_body_pno = pno - 1
@@ -1382,7 +1383,7 @@ def convert_reflowable_book(
             nav_entries.append(("Índice original", "original_index.xhtml", 1))
             toc_landmark_href = "original_index.xhtml"
 
-        if meta.description:
+        if meta.description and not no_covers:
             bc_html = make_synopsis_html(meta) + f'\n    <p class="back-note">Generado localmente sin LLM (pdf2epub-local). Origen: {_esc(meta.archive_url or pdf_path.name)}.</p>'
             chapters.append(EpubChapter(id="backnote", filename="back_cover_info.xhtml", title="Contraportada", body_html=bc_html))
             nav_entries.append(("Contraportada", "back_cover_info.xhtml", 1))
@@ -2217,6 +2218,7 @@ def run_pipeline(
     epubcheck_jar: Path | None = None,
     tessdata_dir: Path | None = None,
     redact_paths: bool = True,
+    no_covers: bool = False,
 ) -> dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
     print(f"\n=== pdf2epub-local: {pdf_path.name} ===", flush=True)
@@ -2226,7 +2228,7 @@ def run_pipeline(
     if forensics is not None:
         print(f"  [Forensics] Loaded from cache (pages={forensics.n_pages}, archetype={forensics.archetype})", flush=True)
     else:
-        forensics = inspect_pdf(pdf_path, sample_metrics_all=True)
+        forensics = inspect_pdf(pdf_path, sample_metrics_all=True, no_covers=no_covers)
         save_forensics_cache(forensics, forensics_cache)
         print(
             f"  [Forensics] pages={forensics.n_pages}, MRC={forensics.is_mrc_pdf}, archetype={forensics.archetype}, stats={forensics.stats}",
@@ -2271,6 +2273,7 @@ def run_pipeline(
             ocr_mode=ocr_mode, dpi=dpi, workers=workers,
             do_dewarp=do_dewarp, bleed_strength=bleed_strength,
             epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
+            no_covers=no_covers,
         )
     res["forensics_summary"] = {
         "n_pages": forensics.n_pages,

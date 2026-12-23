@@ -1,4 +1,9 @@
-# Known Issues, v0.6.1 Verification & Remaining Roadmap
+# Known Issues, v1.0.0 Verification & Remaining Roadmap
+
+## v1.0.0 Release Summary
+
+- **`v1.0.0` verified (`77/77` unit tests passing):** Adds photographed/scanned image-folder pipeline (`convert <dir>`), named presets (`auto`, `scanned-no-ocr`, `photographed-pages`, `born-digital`), coherence review export (`--sensitivity balanced|strict|relaxed`), entity registry + alias normalization, opt-in Wikidata CC0 entity verification (`--verify-entities`), opt-in Open Library / Google Books enrichment (`enrich`, with `https://` scheme guard), `--no-covers`, un-OCR'd image-only scan forensics fix, and CLI `--version`, while preserving `v0.6.1` `fetch_deps.bat`, `--setup-download-all`, and the monochromatic eye-on-page `.ico`/`.svg` branding.
+- **Note on CLI naming:** Directory conversion is unified directly under `pdf2epub-local convert <folder> -o book.epub --preset photographed-pages` (no separate `convert-images` subcommand).
 
 ## v0.6.1 Verified Polish & Post-Handoff Features
 

@@ -46,7 +46,7 @@ class TestBootstrapAndGuiServer(unittest.TestCase):
         for asset in ASSET_MANIFEST:
             ways = len(asset.sources) + (1 if asset.accepted_exts else 0)
             self.assertGreaterEqual(ways, 2, f"{asset.asset_id} lacks >=2 acquisition ways")
-            if asset.category != "epubcheck":
+            if asset.category not in ("epubcheck", "vlm_runtime"):
                 self.assertGreaterEqual(len(asset.sources), 2, f"{asset.asset_id} lacks >=2 download mirrors")
 
     def test_safe_extract_zip_rejects_traversal(self) -> None:

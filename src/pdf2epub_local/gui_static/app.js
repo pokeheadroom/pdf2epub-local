@@ -91,6 +91,7 @@
     if (!p) return;
     if (p.mode) $("opt-mode").value = p.mode;
     if (p.ocr_mode) $("opt-ocr").value = p.ocr_mode;
+    if (p.ocr_engine && $("opt-engine")) $("opt-engine").value = p.ocr_engine;
     if (p.dpi) $("opt-dpi").value = String(p.dpi);
     const bleed = p.bleed_strength || p.bleed_clean;
     if (bleed) $("opt-bleed").value = bleed;
@@ -139,6 +140,7 @@
       preset: $("opt-preset").value,
       mode: $("opt-mode").value,
       ocr_mode: $("opt-ocr").value,
+      ocr_engine: $("opt-engine") ? $("opt-engine").value : "auto",
       dpi: parseInt($("opt-dpi").value, 10) || 280,
       workers: parseInt($("opt-workers").value, 10) || 4,
       bleed_clean: $("opt-bleed").value,
@@ -297,7 +299,7 @@
         const bPre = document.createElement("button");
         bPre.className = "btn sm";
         bPre.textContent = "Pre-flight";
-        bPre.disabled = j.input_kind === "image_folder";
+        bPre.disabled = j.input_kind === "image_folder" && !j.has_inspect_pdf;
         bPre.onclick = async () => {
           bPre.disabled = true;
           try {
@@ -305,13 +307,13 @@
             showPreflightCard(pf, j.job_id);
             await pollState();
           } finally {
-            bPre.disabled = j.input_kind === "image_folder";
+            bPre.disabled = j.input_kind === "image_folder" && !j.has_inspect_pdf;
           }
         };
         const bInsp = document.createElement("button");
         bInsp.className = "btn sm";
         bInsp.textContent = "Inspect";
-        bInsp.disabled = j.input_kind === "image_folder";
+        bInsp.disabled = j.input_kind === "image_folder" && !j.has_inspect_pdf;
         bInsp.onclick = () => {
           activeJobId = j.job_id;
           syncJobSelector();
@@ -374,8 +376,9 @@
 
     const cur = jobs.find((j) => j.job_id === activeJobId);
     if (cur) {
-      $("cmp-page").max = Math.max(1, cur.n_pages || 1);
-      $("cmp-page-total").textContent = `/ ${cur.n_pages || 1}`;
+      const totalPages = Math.max(1, cur.kept_pages || cur.n_pages || 1);
+      $("cmp-page").max = totalPages;
+      $("cmp-page-total").textContent = `/ ${totalPages}`;
       const psel = $("cmp-pano");
       const oldP = psel.value;
       psel.innerHTML = "";
@@ -736,7 +739,7 @@
       });
 
       tr.innerHTML = `
-        <td><strong>${escapeHtml(a.label)}</strong><div class="muted small">${escapeHtml(a.description)}</div></td>
+        <td><strong>${escapeHtml(a.label)}</strong>${a.optional ? ' <span class="pill info">optional</span>' : ""}<div class="muted small">${escapeHtml(a.description)}</div></td>
         <td><span class="pill">${escapeHtml(a.license)}</span></td>
         <td>${a.size_mb.toFixed(1)} MB</td>
         <td class="src-cell"></td>
@@ -786,6 +789,7 @@
 
     renderToolsetLog(data.debug_log || []);
     $("btn-ts-download").disabled = !(data.missing_asset_ids || []).length;
+    if ($("btn-ts-download-vlm")) $("btn-ts-download-vlm").disabled = !(data.missing_optional_ids || []).length;
   }
 
   $("btn-ts-manual-import-go").addEventListener("click", async () => {
@@ -811,6 +815,10 @@
   $("btn-ts-refresh").addEventListener("click", () => loadToolset(true));
   $("btn-ts-download").addEventListener("click", async () => {
     await apiPost("/api/toolset/download", {});
+    pollToolsetDownload();
+  });
+  $("btn-ts-download-vlm")?.addEventListener("click", async () => {
+    await apiPost("/api/toolset/download", { include_vlm: true });
     pollToolsetDownload();
   });
 

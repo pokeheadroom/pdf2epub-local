@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.0 — Primary `PaddleOCR-VL-1.6` Photo Engine, Loop/LaTeX Guards & Classic `v1.0.2` Photo/Layout Fixes
+
+### Added
+- **Optional primary Vision-LLM engine for photographed books (`vlm_ocr.py`, `--ocr-engine auto|vlm|classic`):** Integrates Apache-2.0 `PaddlePaddle/PaddleOCR-VL-1.6-GGUF` via managed loopback-only (`127.0.0.1`) `llama.cpp` `llama-server` (`CUDA 12.4` or lightweight `Vulkan` alternative, zero PyTorch/WSL2/cloud APIs). `photographed-pages` (`ocr_engine="auto"`) uses `PaddleOCR-VL-1.6` automatically when installed in Tab 3 and falls back cleanly to classic OCR otherwise.
+- **Deterministic VLM markup normalization & 3-tier anti-loop ladder (`vlm_ocr.py`):**
+  - Converts LaTeX/HTML superscripts (`\(^{35}\)`, `$^{40}$`, `<sup>12</sup>`, `^{49}`) to Unicode superscripts prior to footnote linking so they become live bidirectional `noteref` links.
+  - Detects consecutive token loops, 2–6-word n-gram loops, repeated LaTeX math lines, monotonic counting runs, runaway page lengths, and low-dictionary bleed-through hallucinations.
+  - Runs raw VLM (`repeat_penalty=1.08`) → gentle illumination-flattened VLM retry (`temperature=0.15`, `repeat_penalty=1.22`) → non-autoregressive `RapidOCR` Latin `PP-OCRv5` / Tesseract fallback per affected page, logging provenance in `recovery_events`.
+- **Tab 3 optional VLM fetcher (`bootstrap.py`, `cli.py setup --include-vlm`, GUI `Fetch Optional VLM (CUDA)`):** Added optional pinned SHA-256 assets for `PaddleOCR-VL-1.6-GGUF` model/mmproj/`chat_template.jinja` (dual Hugging Face + ModelScope mirrors) plus `llama.cpp` `b13642` CUDA 12.4 / `cudart` / Vulkan (`29.7 MB`) zips, with GGUF magic-header and ZIP CRC validation.
+- **Classic photo & layout fixes (rolled up from `v1.0.2` work):**
+  - Single-pass gentle photo flattening (`51×51` close, no Sauvola ink erosion, no `gamma=1.35`, no `215` hard floor) + skipped second `normalize_background_gray()` pass inside `ocr.py` + `skip_photo_plates` guard preventing gray text pages from bloating EPUBs (`4.61 MB → 0.40 MB`) or skipping `pg_1`–`pg_5`.
+  - Artifact-aware OCR scoring, deskew on/off retry, `Det.unclip_ratio=2.0`, parallel Stage-2 `RapidOCR` Latin `PP-OCRv5` consensus wired into `reflow` mode (persisting upgrades back to `ocr_cache.jsonl`), and fingerprinted `ocr_cache.meta.json`.
+  - Per-chapter unique footnote ID deduplication (`fn-29-2`, `fn-29-2-2` — eliminates `RSC-005`), Title-Case running header stripping (`Introducción 5`), piecewise monotonic folio anchors, `toc_entries` fuzzy chapter splitting, and duplicate-heading guard.
+  - GUI `_resolve_job_pdf(job)` resolving `*_scans.pdf` on finished image-folder jobs so `Compare & Onion Skin` and `Pre-flight` work cleanly with `kept_pages` vs `source_pages`, plus `Engine` dropdown (`auto`/`vlm`/`classic`).
+- **4 new unit tests** (`82/82` passing).
+
+### Changed
+- Updated branding subtitle from `"Zero-LLM"` to `"Offline-First · Local OCR & Optional PaddleOCR-VL-1.6 · Permissive EPUB3"` to accurately reflect the optional local Vision-LLM backend while keeping core conversion 100% local and permissive.
+
 ## 1.0.1 — Desktop GUI Image-Folder, Preset & No-Covers Wiring
 
 ### Added

@@ -96,6 +96,13 @@ def _is_header_or_folio_line(
             or ("..." in t and len(t) <= 95)
             or (". . ." in t and len(t) <= 95)
             or (folio is not None and len(t) <= 85 and upper_share >= 0.45)
+            or (
+                folio is not None
+                and len(t) <= 85
+                and not t.endswith((",", ";", "-", "—"))
+                and bool(re.match(r"^\d{1,4}\s+[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]|[A-Za-zÁÉÍÓÚÜÑáéíóúüñ].*\s+\d{1,4}$", t))
+                and len(t.split()) <= 11
+            )
         ):
             return True, folio
     if yc > 0.905 * ph:
@@ -392,6 +399,22 @@ def clean_pages_and_infer_offset(
                     bottom_counts[norm_key] += 1
     repeated_footers = {k for k, v in bottom_counts.items() if v >= 3}
 
+    # Pass 0b: detect repeating top-margin running headers (including Title-Case & mixed-case!)
+    top_counts: Counter[str] = Counter()
+    for pno in sorted(ocr_pages):
+        res = ocr_pages[pno]
+        seen_top: set[str] = set()
+        for ln in res.lines:
+            yc = 0.5 * (ln.y0 + ln.y1)
+            if res.height > 0 and yc < 0.088 * res.height:
+                raw_t = ln.text.strip()
+                norm_top = re.sub(r"[^a-záéíóúüñ\s]+", " ", raw_t.lower())
+                norm_top = re.sub(r"\s+", " ", norm_top).strip()
+                if 4 <= len(norm_top) <= 75 and norm_top not in seen_top:
+                    seen_top.add(norm_top)
+                    top_counts[norm_top] += 1
+    repeated_headers = {k for k, v in top_counts.items() if v >= 3}
+
     raw_cleaned: list[tuple[PageTextResult, str, int | None, list[LineBox]]] = []
     offset_votes: Counter[int] = Counter()
 
@@ -410,7 +433,14 @@ def clean_pages_and_infer_offset(
         page_med_fs = float(np.median(body_fs_vals)) if body_fs_vals else 0.0
         for ln in res.lines:
             is_hf, f = _is_header_or_folio_line(ln, res.width, res.height, page_med_fs=page_med_fs)
-            if not is_hf and repeated_footers and (0.5 * (ln.y0 + ln.y1)) > 0.905 * res.height:
+            yc_ln = 0.5 * (ln.y0 + ln.y1)
+            if not is_hf and repeated_headers and res.height > 0 and yc_ln < 0.088 * res.height:
+                if not (ln.is_bold and page_med_fs > 0 and ln.font_size >= page_med_fs * 1.20):
+                    nk_t = re.sub(r"\s+", " ", re.sub(r"[^a-záéíóúüñ\s]+", " ", ln.text.strip().lower())).strip()
+                    if nk_t in repeated_headers:
+                        is_hf = True
+                        f = _extract_folio_from_line(ln.text)
+            if not is_hf and repeated_footers and yc_ln > 0.905 * res.height:
                 nk = re.sub(r"[\d\s]+", " ", ln.text.strip().lower()).strip()
                 if nk in repeated_footers:
                     is_hf = True
@@ -433,14 +463,42 @@ def clean_pages_and_infer_offset(
         if best_cnt >= 5:
             offset = best_diff
 
+    # Build confident monotonic folio anchors for piecewise printed-page resolution
+    # (prevents single-global-offset drift when blank or missing leaves were skipped!)
+    anchors: list[tuple[int, int]] = []
+    if offset is not None:
+        raw_anchors = [
+            (res.pdf_page, folio)
+            for res, _hdr, folio, _bl in raw_cleaned
+            if folio is not None and 1 <= folio <= 2000 and abs((res.pdf_page - folio) - offset) <= 5
+        ]
+        for apno, afol in raw_anchors:
+            if not anchors or (apno > anchors[-1][0] and afol >= anchors[-1][1] and (afol - anchors[-1][1]) <= (apno - anchors[-1][0]) + 3):
+                anchors.append((apno, afol))
+
     cleaned_pages: list[CleanedPage] = []
     for res, hdr, folio, body_lines in raw_cleaned:
         pno = res.pdf_page
         printed = folio
-        if offset is not None and (printed is None or abs((pno - printed) - offset) > 1):
-            inferred = pno - offset
-            if inferred >= 1:
-                printed = inferred
+        if offset is not None:
+            if printed is not None and 1 <= printed <= 2000 and abs((pno - printed) - offset) <= 4:
+                # Verify local consistency against nearest anchor when available
+                near = min(anchors, key=lambda a: abs(a[0] - pno)) if anchors else None
+                if near is not None and abs((printed - near[1]) - (pno - near[0])) <= 2:
+                    pass  # trust true printed folio!
+                elif abs((pno - printed) - offset) > 1:
+                    inferred = pno - offset
+                    if inferred >= 1:
+                        printed = inferred
+            else:
+                # Interpolate from nearest monotonic anchor (handles skipped/blank leaves!)
+                prev_a = [a for a in anchors if a[0] <= pno]
+                if prev_a:
+                    inferred = prev_a[-1][1] + (pno - prev_a[-1][0])
+                else:
+                    inferred = pno - offset
+                if inferred >= 1:
+                    printed = inferred
 
         gutter = detect_column_gutter(body_lines, res.width, res.height) if (is_two_col_book or len(body_lines) >= 24) else None
         all_paras: list[CleanParagraph] = []

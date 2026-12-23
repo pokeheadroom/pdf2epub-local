@@ -1,16 +1,16 @@
-# `pdf2epub-local` (v1.0.1)
+# `pdf2epub-local` (v1.1.0)
 
-Zero-LLM, 100% local PDF/image-folder-to-EPUB3 converter engineered from real-world tests on archival scanned books (dense two-column chronicles with footnotes, single-column memoirs with corrupted PDF metadata and bleed-through, large-format photography books with essays, inset ads, reproduced newspaper pages, and panoramic spreads), photographed book-page folders, and born-digital illustrated books with embedded bookmarks, typography, and bidirectional notes.
+Offline-first, 100% local PDF/image-folder-to-EPUB3 converter combining classic CPU OCR (`Tesseract 5` + `RapidOCR` Latin `PP-OCRv5` ONNX consensus) with an **optional primary Vision-LLM OCR engine (`PaddleOCR-VL-1.6-GGUF`, Apache-2.0)** via loopback `llama.cpp` server for photographed book pages — zero cloud calls, zero telemetry, zero AGPL dependencies.
 
 - **License:** MIT (source code) — uses permissive `pypdfium2` (Apache-2.0/BSD-3) + `pdfminer.six` (MIT) + optional `pdf-inspector` (MIT) + optional `rapid-layout` `PP_DOC_LAYOUTV3` ONNX (Apache-2.0) + optional `rapidocr` Latin `PP-OCRv5` ONNX (Apache-2.0) + optional `pywebview` (BSD-3), with **zero AGPL dependencies**. The bundled Spanish frequency list `es_50k.txt` is redistributed under **CC BY-SA 4.0** (see [`NOTICE.md`](NOTICE.md)).
 - **Privacy & Offline First:** Core conversion has no cloud APIs, no telemetry, no LLM calls, no `shell=True`, and `report.json` redacts absolute local filesystem paths to basenames by default. Optional Wikidata entity verification (`--verify-entities`) and Open Library / Google Books enrichment (`enrich`) are strictly opt-in HTTPS requests.
 - **Empirical results, failures & next steps:** See [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) for verified benchmark outcomes and archival audit notes.
 
-## Release Downloads (`v1.0.1`)
+## Release Downloads (`v1.1.0`)
 
-- `pdf2epub-local-v1.0.1-win-x64-portable.zip` — standalone Windows desktop GUI executable with monochrome eye-on-page icon and `fetch_deps.bat` (zero ONNX weights bundled; multi-source toolset fetcher + local file import included)
-- `pdf2epub_local-1.0.1-py3-none-any.whl` — installable Python wheel
-- `pdf2epub_local-1.0.1.tar.gz` — source distribution
+- `pdf2epub-local-v1.1.0-win-x64-portable.zip` — standalone Windows desktop GUI executable with monochrome eye-on-page icon and `fetch_deps.bat` (zero ONNX/GGUF weights bundled; multi-source toolset fetcher + optional `PaddleOCR-VL-1.6-GGUF` & `llama.cpp` CUDA/Vulkan fetcher + local file import included)
+- `pdf2epub_local-1.1.0-py3-none-any.whl` — installable Python wheel
+- `pdf2epub_local-1.1.0.tar.gz` — source distribution
 - `SHA256SUMS.txt` — SHA-256 checksums
 
 ## Benchmark Results on Reference Corpus (All 4 Pass W3C EPUBCheck v5.4.0)
@@ -35,7 +35,7 @@ On Windows, run **`fetch_deps.bat`** (included inside the portable release zip a
 
 ```bash
 # Core install (MIT source + CC BY-SA 4.0 es_50k.txt)
-pip install pdf2epub_local-1.0.1-py3-none-any.whl
+pip install pdf2epub_local-1.1.0-py3-none-any.whl
 
 # Recommended extras: layer check + ONNX figure separation + Latin PP-OCRv5 + Desktop GUI
 pip install "pdf2epub-local[inspect,layout,neural-ocr,gui]"
@@ -51,13 +51,14 @@ pdf2epub-local presets
 pdf2epub-local preflight "book.pdf" -o preflight.json
 pdf2epub-local inspect "book.pdf" -o forensics.json
 pdf2epub-local convert "book.pdf" -o "out/book.epub" --preset auto
-pdf2epub-local convert "./photos_folder" -o "out/book.epub" --preset photographed-pages
+pdf2epub-local convert "./photos_folder" -o "out/book.epub" --preset photographed-pages --ocr-engine auto
 pdf2epub-local review-export "out/book.epub" -o review_flags.json --genre historia_mexico --sensitivity balanced --verify-entities
 pdf2epub-local apply-revisions "out/book.epub" --flags review_flags.json -o "out/book_revised.epub" --genre historia_mexico
 pdf2epub-local enrich "out/book_revised.epub" -o "out/book_final.epub" --isbn 978...
 pdf2epub-local audit "out/book.epub"
 pdf2epub-local validate "out/book.epub"
 pdf2epub-local setup --download-all
+pdf2epub-local setup --include-vlm   # optional: PaddleOCR-VL-1.6-GGUF + llama.cpp CUDA runtime
 pdf2epub-local gui
 ```
 
@@ -65,7 +66,8 @@ pdf2epub-local gui
 
 | Module | Role |
 |---|---|
-| `image_folder.py` | Photographed/scanned page-folder ingestion: natural sort, EXIF orient, blue-pen HSV cleanup, illumination flattening, blank detection, bleed-through suppression, deskew, PDF assembly |
+| `vlm_ocr.py` | Optional local `PaddleOCR-VL-1.6-GGUF` engine via loopback `127.0.0.1` `llama-server`: LaTeX/HTML superscript normalization (`\(^{35}\)` → `³⁵`), 5-rule repetition/counting-loop detector, and 3-tier recovery ladder (raw VLM → gentle-flat retry w/ `repeat_penalty=1.22` → non-autoregressive `RapidOCR`/Tesseract fallback) |
+| `image_folder.py` | Photographed/scanned page-folder ingestion: prefers `PaddleOCR-VL-1.6` when installed (`--ocr-engine auto|vlm`), or single-pass gentle flattening (`51×51` close, zero Sauvola ink wipe) + classic OCR consensus |
 | `presets.py` | Named config presets (`auto`, `scanned-no-ocr`, `photographed-pages`, `born-digital`) with explicit CLI override precedence |
 | `revisions.py` | Coherence review export (`balanced`/`strict`/`relaxed`), recurring entity registry + alias normalization, opt-in Wikidata CC0 lookup, revision applicator, genre JSON dictionaries |
 | `metadata_enrich.py` | Opt-in HTTPS Open Library / Google Books metadata, synopsis, `dc:subject`, and cover enrichment |
@@ -90,4 +92,4 @@ pdf2epub-local gui
 python -m unittest discover -s tests -v
 ```
 
-`78/78` unit tests pass. See [`SECURITY.md`](SECURITY.md) for the offline/zero-LLM threat model and pre-release audit checklist.
+`82/82` unit tests pass. See [`SECURITY.md`](SECURITY.md) for the offline/local threat model and pre-release audit checklist.

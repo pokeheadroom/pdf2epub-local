@@ -416,7 +416,7 @@ def _detect_chapter_heading(text: str) -> tuple[bool, str, str | None]:
     m2 = re.match(r"^([IVX]{1,4})\.\s*([“\"'].{8,140})$", t)
     if m2 and roman_to_int(m2.group(1)):
         return True, f"{m2.group(1)}. {m2.group(2).strip()}", None
-    if re.match(r"^(INTRODUCCI[OÓ]N|PR[OÓ]LOGO|PRESENTACI[OÓ]N|LAS\s+MANIOBRAS\s+Y\s+LOS\s+ACTOS|AP[EÉ]NDICE|EP[IÍ]LOGO|NOTAS\s+FINALES)$", t, re.I):
+    if re.match(r"^(INTRODUCCI[OÓ]N|PR[OÓ]LOGO|PRESENTACI[OÓ]N|LAS\s+MANIOBRAS\s+Y\s+LOS\s+ACTOS|ANEXO|BIBLIOGRAF[IÍ]A(?:\s+Y\s+FUENTES(?:\s+DE\s+CONSULTA)?)?|AP[EÉ]NDICE|EP[IÍ]LOGO|NOTAS\s+FINALES)$", t, re.I):
         return True, t.title(), None
     return False, "", None
 
@@ -735,13 +735,24 @@ def _render_paragraphs_html(
     if footnotes:
         parts.append('    <section class="footnotes" epub:type="footnotes">')
         parts.append("      <h2>Notas</h2>")
+        seen_fn_ids: set[str] = set()
+        used_back_keys: set[tuple[int, str]] = set()
         for idx, fn in enumerate(footnotes, start=1):
             label = fn.footnote_num or str(idx)
+            base_id = f"fn-{fn.pdf_page}-{label}"
+            fn_id = base_id
+            dup_n = 2
+            while fn_id in seen_fn_ids:
+                fn_id = f"{base_id}-{dup_n}"
+                dup_n += 1
+            seen_fn_ids.add(fn_id)
             back = ""
-            if (fn.pdf_page, label) in linked_keys:
+            fn_key = (fn.pdf_page, label)
+            if fn_key in linked_keys and fn_key not in used_back_keys:
+                used_back_keys.add(fn_key)
                 back = f' <a class="fn-back" href="#fnref-{fn.pdf_page}-{_esc(label)}" aria-label="Volver">↩</a>'
             parts.append(
-                f'      <aside class="footnote" id="fn-{fn.pdf_page}-{_esc(label)}" epub:type="footnote">'
+                f'      <aside class="footnote" id="{_esc(fn_id)}" epub:type="footnote">'
                 f'<p><strong>{_esc(label)}.</strong> {_esc(fn.text)}{back}</p></aside>'
             )
         parts.append("    </section>")
@@ -955,6 +966,8 @@ def convert_reflowable_book(
     epubcheck_jar: Path | None = None,
     tessdata_dir: Path | None = None,
     no_covers: bool = False,
+    skip_bg_norm: bool = False,
+    skip_photo_plates: bool = False,
 ) -> dict[str, Any]:
     """Reflowable EPUB3 with cached OCR, 2-col layout, footnotes, margin TOC recovery & upright plates."""
     t0 = time.time()
@@ -994,7 +1007,49 @@ def convert_reflowable_book(
             do_dewarp=do_dewarp,
             bleed_strength=bleed_strength,
             tessdata_dir=tessdata_dir,
+            skip_bg_norm=skip_bg_norm,
         )
+
+        # Stage-2 RapidOCR Latin PP-OCRv5 + token-level consensus on flagged reflow pages
+        reflow_recovery_events: list[dict[str, Any]] = []
+        esc_jobs_r: list[tuple[str, int, list[list[int]], int, int, float, float, list[dict[str, Any]]]] = []
+        for pno, res_p in sorted(ocr_pages.items()):
+            if res_p.source.startswith("ia_embedded") or res_p.source == "rapidocr_onnx" or not res_p.lines:
+                continue
+            if should_escalate_hybrid_page(res_p.lines, normalizer):
+                esc_jobs_r.append((
+                    str(pdf_path), pno, [], int(res_p.width) or 1, int(res_p.height) or 1,
+                    res_p.width, res_p.height, [asdict(l) for l in res_p.lines],
+                ))
+        if esc_jobs_r:
+            esc_workers_r = max(1, min(workers, 4, len(esc_jobs_r)))
+            print(
+                f"  [OCR] Stage-2 RapidOCR consensus on {len(esc_jobs_r)} flagged reflow pages (workers={esc_workers_r})...",
+                flush=True,
+            )
+            esc_out_r: list[tuple[int, list[dict[str, Any]], dict[str, Any] | None]] = []
+            if esc_workers_r > 1:
+                with ProcessPoolExecutor(max_workers=esc_workers_r) as pool:
+                    for fut_r in as_completed([pool.submit(_worker_hybrid_rapidocr_escalate, ej) for ej in esc_jobs_r]):
+                        esc_out_r.append(fut_r.result())
+            else:
+                for ej in esc_jobs_r:
+                    esc_out_r.append(_worker_hybrid_rapidocr_escalate(ej))
+            upgraded_any = False
+            for p_e, l_dicts_e, ev_e in sorted(esc_out_r, key=lambda x: x[0]):
+                if ev_e is not None:
+                    win_l = [LineBox(**ld) for ld in l_dicts_e]
+                    ocr_pages[p_e].lines = win_l
+                    ocr_pages[p_e].source = str(ev_e.get("winner_recipe", "rapidocr_consensus"))
+                    ocr_pages[p_e].score_selected = float(ev_e.get("winner_score", ocr_pages[p_e].score_selected))
+                    reflow_recovery_events.append(ev_e)
+                    upgraded_any = True
+            if upgraded_any:
+                # Persist upgraded consensus lines back into ocr_cache.jsonl so GUI Compare matches EPUB!
+                with ocr_cache.open("w", encoding="utf-8") as fh_u:
+                    for pno_u in sorted(ocr_pages):
+                        fh_u.write(json.dumps(asdict(ocr_pages[pno_u]), ensure_ascii=False) + "\n")
+            print(f"  [OCR] Stage-2 upgraded {len(reflow_recovery_events)}/{len(esc_jobs_r)} reflow pages", flush=True)
 
         cover_info = save_cover_image(doc, work_dir / "cover.jpg", page_index=0, max_width=1200, jpeg_quality=88)
         cover_bytes = Path(cover_info["path"]).read_bytes()
@@ -1024,7 +1079,12 @@ def convert_reflowable_book(
                 continue
             res_p = ocr_pages[cp.pdf_page]
             rgb_fn = render_page_rgb(doc, cp.pdf_page - 1, dpi=dpi)
-            gray_fn = normalize_background_gray(rgb_fn, sigma=31.0, suppress_bleed=True, bleed_strength=bleed_strength)
+            if skip_bg_norm:
+                import cv2 as _cv2
+
+                gray_fn = _cv2.cvtColor(rgb_fn, _cv2.COLOR_RGB2GRAY) if rgb_fn.ndim == 3 else rgb_fn.copy()
+            else:
+                gray_fn = normalize_background_gray(rgb_fn, sigma=31.0, suppress_bleed=True, bleed_strength=bleed_strength)
             if abs(getattr(res_p, "deskew_angle", 0.0) or 0.0) >= 0.05:
                 gray_fn, _ = estimate_and_deskew(gray_fn, max_angle=3.0, step=0.25)
             new_lines, n_inj = detect_superscript_callouts_in_page(
@@ -1086,7 +1146,7 @@ def convert_reflowable_book(
                 toc_pages_info.append((p.pdf_page, ocr_pages[p.pdf_page].lines, ocr_pages[p.pdf_page].width))
                 toc_heights[p.pdf_page] = ocr_pages[p.pdf_page].height
 
-        recovery_events: list[dict[str, Any]] = []
+        recovery_events: list[dict[str, Any]] = list(reflow_recovery_events)
         margin_hints: dict[int, dict[str, list[tuple[float, str]]]] = {}
         if 1 <= len(toc_pages_info) <= 3:
             for pno, _lns, _pw in toc_pages_info:
@@ -1173,34 +1233,41 @@ def convert_reflowable_book(
 
         # Preserve illustration/map/photo plates using dual-angle 90/270 caption scoring (fixes KI-01!)
         plate_assets_by_pdf_page: dict[int, tuple[str, str]] = {}
-        for p in forensics.pages:
-            if p.role in ("illustration_map", "photo_plate") and p.pdf_page not in (1, n):
-                if p.photo_score < 0.18 and p.chars < 20:
-                    continue
-                rgb_tmp = render_page_rgb(doc, p.pdf_page - 1, dpi=180)
-                osd_rot = detect_orientation_osd(normalize_background_gray(rgb_tmp), tessdata_dir=tessdata_dir)
-                rot, recovered_cap = resolve_plate_orientation_dual_angle(rgb_tmp, osd_rot, normalizer, lang="spa")
-                plate_jpg = work_dir / f"plate_p{p.pdf_page:03d}.jpg"
-                save_plate_image(doc, p.pdf_page - 1, plate_jpg, max_width=1400, dpi=200, jpeg_quality=85, rotate_cw=rot, trim_borders=True)
-                href = f"images/plate_{p.pdf_page:03d}.jpg"
-                assets.append(EpubAsset(id=f"plate-{p.pdf_page:03d}", href=href, media_type="image/jpeg", data=plate_jpg.read_bytes()))
+        if not skip_photo_plates:
+            for p in forensics.pages:
+                if p.role in ("illustration_map", "photo_plate") and p.pdf_page not in (1, n):
+                    if p.photo_score < 0.18 and p.chars < 20:
+                        continue
+                    rgb_tmp = render_page_rgb(doc, p.pdf_page - 1, dpi=180)
+                    osd_rot = detect_orientation_osd(normalize_background_gray(rgb_tmp), tessdata_dir=tessdata_dir)
+                    rot, recovered_cap = resolve_plate_orientation_dual_angle(rgb_tmp, osd_rot, normalizer, lang="spa")
+                    plate_jpg = work_dir / f"plate_p{p.pdf_page:03d}.jpg"
+                    save_plate_image(doc, p.pdf_page - 1, plate_jpg, max_width=1400, dpi=200, jpeg_quality=85, rotate_cw=rot, trim_borders=True)
+                    href = f"images/plate_{p.pdf_page:03d}.jpg"
+                    assets.append(EpubAsset(id=f"plate-{p.pdf_page:03d}", href=href, media_type="image/jpeg", data=plate_jpg.read_bytes()))
 
-                raw_cap = recovered_cap
-                if not raw_cap and rot == 0 and p.pdf_page in ocr_pages:
-                    raw_cap = re.sub(r"\s+", " ", ocr_pages[p.pdf_page].plain_text()).strip()[:160]
+                    raw_cap = recovered_cap
+                    if not raw_cap and rot == 0 and p.pdf_page in ocr_pages:
+                        raw_cap = re.sub(r"\s+", " ", ocr_pages[p.pdf_page].plain_text()).strip()[:160]
 
-                if is_plausible_caption(raw_cap, normalizer, min_dict_hit=0.55):
-                    cap = raw_cap
-                else:
-                    cap = f"Lámina / mapa (p. {p.pdf_page})"
-                plate_assets_by_pdf_page[p.pdf_page] = (href, cap)
+                    if is_plausible_caption(raw_cap, normalizer, min_dict_hit=0.55):
+                        cap = raw_cap
+                    else:
+                        cap = f"Lámina / mapa (p. {p.pdf_page})"
+                    plate_assets_by_pdf_page[p.pdf_page] = (href, cap)
 
         skip_roles = {"cover", "back_cover", "ia_boilerplate", "blank", "colophon"}
         first_body_pno = 1
-        for p in forensics.pages:
-            if p.pdf_page >= 8 and p.role in ("body_1col", "body_2col") and p.pdf_page not in toc_pnos:
-                first_body_pno = p.pdf_page
-                break
+        if skip_photo_plates:
+            for p in forensics.pages:
+                if p.pdf_page >= 8 and p.role not in skip_roles and p.pdf_page not in toc_pnos:
+                    first_body_pno = p.pdf_page
+                    break
+        else:
+            for p in forensics.pages:
+                if p.pdf_page >= 8 and p.role in ("body_1col", "body_2col") and p.pdf_page not in toc_pnos:
+                    first_body_pno = p.pdf_page
+                    break
         has_endnote_last_reflow = bool(
             forensics.pages
             and forensics.pages[-1].born_digital_text
@@ -1238,6 +1305,29 @@ def convert_reflowable_book(
                 continue
             if te.pdf_page and te.pdf_page not in toc_by_pdf_page:
                 toc_by_pdf_page[te.pdf_page] = te
+
+        def _match_toc_entry_for_para(text_val: str, pdf_pno: int, used_titles: set[str]) -> TocEntry | None:
+            cand = strip_leader_noise(text_val).strip()
+            if not cand or len(cand) > 130 or not toc_entries:
+                return None
+            from rapidfuzz import fuzz as _rf_fuzz
+
+            c_low = strip_accents(cand.lower())
+            best_te: TocEntry | None = None
+            best_sc = 0.0
+            for te in toc_entries:
+                if te.title in used_titles:
+                    continue
+                if te.pdf_page and abs(te.pdf_page - pdf_pno) > 4:
+                    continue
+                t_low = strip_accents(te.title.lower())
+                if len(t_low) < 4:
+                    continue
+                sc = float(_rf_fuzz.token_set_ratio(c_low, t_low))
+                if sc >= 76.0 and sc > best_sc and len(c_low) <= max(len(t_low) * 2.1, len(t_low) + 25):
+                    best_sc = sc
+                    best_te = te
+            return best_te
 
         chapters: list[EpubChapter] = [
             EpubChapter(
@@ -1283,6 +1373,8 @@ def convert_reflowable_book(
             if cur_sec["paras"] or cur_sec["plates"]:
                 sec_list.append(dict(cur_sec))
 
+        used_toc_split_titles: set[str] = set()
+        seen_ch_heading_norms: set[str] = set()
         for cp in body_pages:
             te_here = toc_by_pdf_page.get(cp.pdf_page)
             forced_split = False
@@ -1298,11 +1390,25 @@ def convert_reflowable_book(
                         "printed_pages": [],
                         "pdf_pages": [],
                     }
+                    used_toc_split_titles.add(te_here.title)
                     forced_split = True
 
             for para in cp.body_paragraphs:
                 is_h, h_main, h_sub = _detect_chapter_heading(para.text)
+                if not is_h and not forced_split and len(cur_sec["pdf_pages"]) >= 2:
+                    te_m = _match_toc_entry_for_para(para.text, cp.pdf_page, used_toc_split_titles)
+                    if te_m is not None:
+                        is_h = True
+                        h_main = te_m.title
+                        h_sub = None
+                        used_toc_split_titles.add(te_m.title)
                 if is_h and not forced_split:
+                    h_norm_k = re.sub(r"[^a-z0-9]+", " ", strip_accents(h_main.lower())).strip()
+                    # Avoid splitting again on a repeating unstripped running header like `Anexo` or `Bibliografía`
+                    if h_norm_k in seen_ch_heading_norms and len(cur_sec["pdf_pages"]) < 6:
+                        cur_sec["paras"].append(para)
+                        continue
+                    seen_ch_heading_norms.add(h_norm_k)
                     _flush_sec()
                     full_t = f"{h_main}. {h_sub}" if h_sub else h_main
                     h_paras = [CleanParagraph(text=h_main, kind="h1", pdf_page=cp.pdf_page, printed_page=cp.printed_page)]
@@ -1566,7 +1672,7 @@ def convert_hybrid_illustrated_book(
         fig_dir.mkdir(parents=True, exist_ok=True)
         hybrid_cache_path = work_dir / "hybrid_cache.jsonl"
         hybrid_pages = load_hybrid_cache(hybrid_cache_path)
-        recovery_events: list[dict[str, Any]] = []
+        recovery_events: list[dict[str, Any]] = list(reflow_recovery_events)
         native_extracted_pages = 0
 
         skip_roles = {"cover", "back_cover", "ia_boilerplate", "blank", "colophon"}
@@ -2219,6 +2325,8 @@ def run_pipeline(
     tessdata_dir: Path | None = None,
     redact_paths: bool = True,
     no_covers: bool = False,
+    skip_bg_norm: bool = False,
+    skip_photo_plates: bool = False,
 ) -> dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
     print(f"\n=== pdf2epub-local: {pdf_path.name} ===", flush=True)
@@ -2274,6 +2382,8 @@ def run_pipeline(
             do_dewarp=do_dewarp, bleed_strength=bleed_strength,
             epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
             no_covers=no_covers,
+            skip_bg_norm=skip_bg_norm,
+            skip_photo_plates=skip_photo_plates,
         )
     res["forensics_summary"] = {
         "n_pages": forensics.n_pages,

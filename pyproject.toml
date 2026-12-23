@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdf2epub-local"
-version = "1.0.1"
+version = "1.1.0"
 description = "Zero-LLM local PDF/scan-to-EPUB3 converter combining permissive PDFium/pdfminer forensics, OpenCV preprocessing, Tesseract 5 OCR, geometric layout reconstruction, Spanish dictionary repair, TextRank description fallback, and EPUBCheck validation."
 readme = "README.md"
 license = "MIT"

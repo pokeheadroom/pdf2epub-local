@@ -24,6 +24,7 @@ hiddenimports = [
     "pdf2epub_local.bootstrap",
     "pdf2epub_local.pipeline",
     "pdf2epub_local.image_folder",
+    "pdf2epub_local.vlm_ocr",
     "pdf2epub_local.presets",
     "pdf2epub_local.revisions",
     "pdf2epub_local.metadata_enrich",

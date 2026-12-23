@@ -1,4 +1,13 @@
-# Known Issues, v1.0.1 Verification & Remaining Roadmap
+# Known Issues, v1.1.0 Verification & Remaining Roadmap
+
+## v1.1.0 Release Summary
+
+- **`v1.1.0` verified (`82/82` unit tests passing):** Integrates optional primary **`PaddleOCR-VL-1.6-GGUF`** (Apache-2.0) via loopback `llama-server` (`CUDA 12.4` / `Vulkan`) for photographed book pages alongside all classic photo/consensus/layout/GUI fixes:
+  - Fixed VLM `\(^{35}\)` / `^{40}` LaTeX superscript leaks via `normalize_vlm_markup()` (10 affected pages in full-book testing converted straight into live bidirectional superscript links).
+  - Fixed VLM bleed-through/doodle repetition loops (`p. 2`, `p. 6`, `p. 139` in the raw prototype) via `repeat_penalty`, 5-rule `detect_vlm_repetition_loop()`, gentle-flat retry, and non-autoregressive `RapidOCR`/Tesseract single-page fallback.
+  - Fixed classic `RSC-005` duplicate footnote IDs (`fn-29-2`), `4.61 MB` false-plate bloat, stale `ocr_cache.jsonl` reuse, `pg_1`–`pg_5` skipped pages, Title-Case running header stripping, and GUI `Compare & Onion Skin` `*_scans.pdf` routing (`kept_pages` vs `source_pages`).
+  - Why `IteraCompute/Unlimited-OCR-2-MXFP4` was skipped: English/Chinese-focused (no Spanish specialization) and requires Linux/WSL2 `vLLM`/`SGLang`, whereas `PaddleOCR-VL-1.6-GGUF` is multilingual (incl. Spanish), Apache-2.0, and runs natively on Windows.
+- **Note on installers:** Windows builds ship as a portable `.zip` (zero bundled `.onnx`/`.gguf` weights) with multi-source Tab 3 / `fetch_deps.bat` fetching; `.msi`/setup installers are not built yet in this repo.
 
 ## v1.0.1 Release Summary
 

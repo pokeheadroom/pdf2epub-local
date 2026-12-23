@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="pdf2epub-token" content="__SESSION_TOKEN__" />
-  <title>pdf2epub-local — Zero-LLM PDF to EPUB3</title>
+  <title>pdf2epub-local — Offline-First PDF &amp; Photo to EPUB3</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -13,8 +13,8 @@
     <div class="brand">
       <img class="logo-mark" src="/static/favicon.svg" alt="pdf2epub-local" width="34" height="34" />
       <div>
-        <div class="brand-name">pdf2epub-local <span class="pill ver">v1.0.1</span></div>
-        <div class="brand-sub">Zero-LLM · Offline-First · Permissive ONNX &amp; EPUB3</div>
+        <div class="brand-name">pdf2epub-local <span class="pill ver">v1.1.0</span></div>
+        <div class="brand-sub">Offline-First · Local OCR &amp; Optional PaddleOCR-VL-1.6 · Permissive EPUB3</div>
       </div>
     </div>
     <nav class="tabs" role="tablist">
@@ -69,6 +69,13 @@
             <option value="reflow">reflow</option>
             <option value="hybrid">hybrid (ONNX figures)</option>
             <option value="fxl">fxl (fixed layout)</option>
+          </select>
+        </label>
+        <label>Engine
+          <select id="opt-engine" title="Photo/image-folder OCR engine (auto prefers PaddleOCR-VL-1.6 when installed)">
+            <option value="auto" selected>auto</option>
+            <option value="vlm">vlm (PaddleOCR-VL-1.6)</option>
+            <option value="classic">classic (Tesseract+RapidOCR)</option>
           </select>
         </label>
         <label>OCR
@@ -263,7 +270,8 @@
         </div>
         <div class="btn-group">
           <button id="btn-ts-refresh" class="btn">Verify Hashes</button>
-          <button id="btn-ts-download" class="btn accent">Fetch Missing Optimal Toolset</button>
+          <button id="btn-ts-download-vlm" class="btn">Fetch Optional VLM (CUDA)</button>
+          <button id="btn-ts-download" class="btn accent">Fetch Missing Core Toolset</button>
         </div>
       </div>
 

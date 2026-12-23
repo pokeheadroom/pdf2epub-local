@@ -78,6 +78,7 @@ class ToolsetAsset:
     extract_zip: bool = False
     description: str = ""
     accepted_exts: tuple[str, ...] = ()
+    optional: bool = False
 
     @property
     def url(self) -> str:
@@ -312,6 +313,144 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
         accepted_exts=(".zip", ".jar"),
         description="Official W3C EPUB3 validator (download zip or import local .zip / epubcheck.jar).",
     ),
+    ToolsetAsset(
+        asset_id="paddleocr_vl_16_model",
+        label="PaddleOCR-VL-1.6 (GGUF)",
+        category="vlm_model",
+        filename="PaddleOCR-VL-1.6-GGUF.gguf",
+        rel_dest="models/paddleocr_vl_16/PaddleOCR-VL-1.6-GGUF.gguf",
+        sources=(
+            ToolsetSource(
+                label="Hugging Face (PaddlePaddle official)",
+                url="https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/main/PaddleOCR-VL-1.6-GGUF.gguf",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="ModelScope (PaddlePaddle official)",
+                url="https://www.modelscope.cn/models/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/master/PaddleOCR-VL-1.6-GGUF.gguf",
+                verify_pinned_hash=True,
+            ),
+        ),
+        license="Apache-2.0",
+        size_mb=892.4,
+        sha256="f3ae46ec885050acf4b3d31944431e1fd90d50664fb09126af4a3c050ba14ee8",
+        accepted_exts=(".gguf",),
+        optional=True,
+        description="Optional primary Vision-LLM OCR model for photographed book pages (multilingual incl. Spanish).",
+    ),
+    ToolsetAsset(
+        asset_id="paddleocr_vl_16_mmproj",
+        label="PaddleOCR-VL-1.6 Vision Projector (mmproj)",
+        category="vlm_model",
+        filename="PaddleOCR-VL-1.6-GGUF-mmproj.gguf",
+        rel_dest="models/paddleocr_vl_16/PaddleOCR-VL-1.6-GGUF-mmproj.gguf",
+        sources=(
+            ToolsetSource(
+                label="Hugging Face (PaddlePaddle official)",
+                url="https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/main/PaddleOCR-VL-1.6-GGUF-mmproj.gguf",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="ModelScope (PaddlePaddle official)",
+                url="https://www.modelscope.cn/models/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/master/PaddleOCR-VL-1.6-GGUF-mmproj.gguf",
+                verify_pinned_hash=True,
+            ),
+        ),
+        license="Apache-2.0",
+        size_mb=840.9,
+        sha256="204d757d7610d9b3faab10d506d69e5b244e32bf765e2bab2d0167e65e0a058a",
+        accepted_exts=(".gguf",),
+        optional=True,
+        description="Matching multimodal vision projector required alongside PaddleOCR-VL-1.6 (GGUF).",
+    ),
+    ToolsetAsset(
+        asset_id="paddleocr_vl_16_template",
+        label="PaddleOCR-VL-1.6 Chat Template",
+        category="vlm_model",
+        filename="chat_template.jinja",
+        rel_dest="models/paddleocr_vl_16/chat_template.jinja",
+        sources=(
+            ToolsetSource(
+                label="Hugging Face (PaddlePaddle official)",
+                url="https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/main/chat_template.jinja",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="ModelScope (PaddlePaddle official)",
+                url="https://www.modelscope.cn/models/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/master/chat_template.jinja",
+                verify_pinned_hash=True,
+            ),
+        ),
+        license="Apache-2.0",
+        size_mb=0.01,
+        sha256="1369e43952c7a84e834be95732d65111e96cbefe30aa32a4826eca344f5ef939",
+        accepted_exts=(".jinja",),
+        optional=True,
+        description="Required prompt template for llama-server --jinja with PaddleOCR-VL-1.6.",
+    ),
+    ToolsetAsset(
+        asset_id="llama_server_cuda",
+        label="llama.cpp Server (Windows CUDA 12.4)",
+        category="vlm_runtime",
+        filename="llama-b13642-bin-win-cuda-12.4-x64.zip",
+        rel_dest="llama/llama-b13642-bin-win-cuda-12.4-x64.zip",
+        sources=(
+            ToolsetSource(
+                label="GitHub Releases (ggml-org/llama.cpp b13642)",
+                url="https://github.com/ggml-org/llama.cpp/releases/download/b13642/llama-b13642-bin-win-cuda-12.4-x64.zip",
+                verify_pinned_hash=True,
+            ),
+        ),
+        license="MIT",
+        size_mb=390.8,
+        sha256="0bd93a63cb6f7bdaf1e2d30bccce1588f92619a384e9ae48468dfacf44ab8087",
+        extract_zip=True,
+        accepted_exts=(".zip",),
+        optional=True,
+        description="Optional local NVIDIA GPU runtime for PaddleOCR-VL-1.6 (pair with CUDA runtime zip below).",
+    ),
+    ToolsetAsset(
+        asset_id="llama_cudart_cuda",
+        label="llama.cpp CUDA 12.4 Runtime DLLs",
+        category="vlm_runtime",
+        filename="cudart-llama-bin-win-cuda-12.4-x64.zip",
+        rel_dest="llama/cudart-llama-bin-win-cuda-12.4-x64.zip",
+        sources=(
+            ToolsetSource(
+                label="GitHub Releases (ggml-org/llama.cpp b13642)",
+                url="https://github.com/ggml-org/llama.cpp/releases/download/b13642/cudart-llama-bin-win-cuda-12.4-x64.zip",
+                verify_pinned_hash=True,
+            ),
+        ),
+        license="NVIDIA Redistributable",
+        size_mb=373.3,
+        sha256="8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
+        extract_zip=True,
+        accepted_exts=(".zip",),
+        optional=True,
+        description="CUDA 12.4 runtime DLLs extracted alongside llama.cpp CUDA server.",
+    ),
+    ToolsetAsset(
+        asset_id="llama_server_vulkan",
+        label="llama.cpp Server (Windows Vulkan x64)",
+        category="vlm_runtime",
+        filename="llama-b13642-bin-win-vulkan-x64.zip",
+        rel_dest="llama/llama-b13642-bin-win-vulkan-x64.zip",
+        sources=(
+            ToolsetSource(
+                label="GitHub Releases (ggml-org/llama.cpp b13642)",
+                url="https://github.com/ggml-org/llama.cpp/releases/download/b13642/llama-b13642-bin-win-vulkan-x64.zip",
+                verify_pinned_hash=True,
+            ),
+        ),
+        license="MIT",
+        size_mb=29.7,
+        sha256="bc28e0f0d391e16449a807cea6ff3ab49b036aaab85c621f5e629d81a30db3b8",
+        extract_zip=True,
+        accepted_exts=(".zip",),
+        optional=True,
+        description="Lightweight Vulkan GPU runtime alternative for AMD/Intel/NVIDIA GPUs (29.7 MB).",
+    ),
 )
 
 EXTERNAL_TOOLS: tuple[dict[str, str], ...] = (
@@ -517,6 +656,19 @@ def validate_asset_file(
         ok_fmt, fmt_msg = _verify_traineddata(path)
     elif asset.category == "epubcheck":
         ok_fmt, fmt_msg = _verify_epubcheck_jar(path) if ext == ".jar" else _verify_epubcheck_zip(path)
+    elif asset.category == "vlm_model" and ext == ".gguf":
+        with path.open("rb") as fh:
+            hdr = fh.read(4)
+        ok_fmt = hdr == b"GGUF"
+        fmt_msg = "GGUF header OK" if ok_fmt else "File does not start with GGUF magic header"
+    elif asset.category == "vlm_runtime" and ext == ".zip":
+        if not zipfile.is_zipfile(path):
+            ok_fmt, fmt_msg = False, "File is not a valid ZIP archive"
+        else:
+            with zipfile.ZipFile(path, "r") as zf:
+                bad = zf.testzip()
+            ok_fmt = bad is None
+            fmt_msg = "llama.cpp ZIP archive OK" if ok_fmt else f"Corrupt ZIP entry: {bad}"
     else:
         ok_fmt, fmt_msg = True, "File present"
 
@@ -595,6 +747,21 @@ def resolve_asset_path(asset: ToolsetAsset, toolset_dir: Path) -> tuple[Path | N
             return jar, src
         cli = shutil.which("epubcheck")
         return (Path(cli), "system") if cli else (None, "missing")
+    if asset.category == "vlm_runtime":
+        ldir = toolset_dir / "llama"
+        exe_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
+        if ldir.exists():
+            # Distinguish CUDA runtime DLL zip vs server binary zip cleanly via marker file
+            if asset.asset_id == "llama_cudart_cuda":
+                for p in ldir.rglob("cudart64*.dll"):
+                    if p.is_file():
+                        return p, "toolset"
+            else:
+                for p in ldir.rglob(exe_name):
+                    if p.is_file():
+                        return p, "toolset"
+        cli = shutil.which("llama-server")
+        return (Path(cli), "system") if (cli and asset.asset_id != "llama_cudart_cuda") else (None, "missing")
     managed = toolset_dir / asset.rel_dest
     if managed.is_file():
         return managed, "toolset"
@@ -615,6 +782,7 @@ def inspect_toolset(toolset_dir: Path | None = None, verify_hashes: bool = False
     td = toolset_dir or get_default_toolset_dir()
     assets_out: list[dict[str, Any]] = []
     missing_ids: list[str] = []
+    missing_optional_ids: list[str] = []
     for asset in ASSET_MANIFEST:
         found, src = resolve_asset_path(asset, td)
         sha_ok: bool | None = None
@@ -633,7 +801,10 @@ def inspect_toolset(toolset_dir: Path | None = None, verify_hashes: bool = False
                     if not sha_ok:
                         record_tool_event(asset.asset_id, "warn", "verify_mismatch", verify_msg, toolset_dir=td)
         else:
-            missing_ids.append(asset.asset_id)
+            if asset.optional:
+                missing_optional_ids.append(asset.asset_id)
+            else:
+                missing_ids.append(asset.asset_id)
         item = {
             "asset_id": asset.asset_id,
             "label": asset.label,
@@ -648,6 +819,7 @@ def inspect_toolset(toolset_dir: Path | None = None, verify_hashes: bool = False
             "size_mb": asset.size_mb,
             "sha256": asset.sha256,
             "extract_zip": asset.extract_zip,
+            "optional": asset.optional,
             "description": asset.description,
             "installed": found is not None and sha_ok is not False,
             "source": src,
@@ -682,6 +854,7 @@ def inspect_toolset(toolset_dir: Path | None = None, verify_hashes: bool = False
         "log_path": str(get_toolset_log_path(td)),
         "assets": assets_out,
         "missing_asset_ids": missing_ids,
+        "missing_optional_ids": missing_optional_ids,
         "python_extras": extras,
         "onnx_providers": ort_providers,
         "external_tools": externals_out,
@@ -819,7 +992,7 @@ def download_asset(
                 extra={"url": src_entry.url},
             )
             opener = urllib.request.build_opener(_AllowlistedRedirectHandler())
-            req = urllib.request.Request(src_entry.url, headers={"User-Agent": "pdf2epub-local/1.0.1"})
+            req = urllib.request.Request(src_entry.url, headers={"User-Agent": "pdf2epub-local/1.1.0"})
             downloaded = 0
             with opener.open(req, timeout=60) as resp, open(part, "wb") as out:
                 total = int(resp.headers.get("Content-Length") or 0)
@@ -901,11 +1074,17 @@ def download_optimal_toolset(
     *,
     force: bool = False,
     source_index: int | None = None,
+    include_vlm: bool = False,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch all missing (or explicitly requested) optimal toolset assets."""
     td = toolset_dir or get_default_toolset_dir()
-    targets = asset_ids if asset_ids else [a.asset_id for a in ASSET_MANIFEST]
+    if asset_ids:
+        targets = asset_ids
+    elif include_vlm:
+        targets = [a.asset_id for a in ASSET_MANIFEST if a.asset_id != "llama_server_vulkan"]
+    else:
+        targets = [a.asset_id for a in ASSET_MANIFEST if not a.optional]
     results: list[dict[str, Any]] = []
     for aid in targets:
         res = download_asset(aid, td, force=force, source_index=source_index, progress_cb=progress_cb)

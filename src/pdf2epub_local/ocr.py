@@ -90,6 +90,16 @@ def get_optional_rapidocr(intra_op_num_threads: int | None = None) -> Any | None
             "Rec.ocr_version": OCRVersion.PPOCRV5,
             "Rec.model_type": ModelType.MOBILE,
         }
+        unclip_env = os.environ.get("PDF2EPUB_RAPIDOCR_UNCLIP", "").strip()
+        if unclip_env:
+            try:
+                uv = float(unclip_env)
+                if 1.2 <= uv <= 3.0:
+                    base_params["Det.unclip_ratio"] = uv
+            except ValueError:
+                pass
+        else:
+            base_params["Det.unclip_ratio"] = 2.0
         for param_key, fname in (
             ("Det.model_path", "PP-OCRv6_det_small.onnx"),
             ("Cls.model_path", "ch_ppocr_mobile_v2.0_cls_mobile.onnx"),
@@ -240,11 +250,20 @@ def _score_quality(text: str, normalizer: SpanishNormalizer) -> float:
         )
     )
     weird_punct = len(re.findall(r"[\{\}\|~`^]", text))
+    midword_glitch = len(re.findall(r"[A-Za-záéíóúüñÁÉÍÓÚÜÑ][:;\|!][A-Za-záéíóúüñÁÉÍÓÚÜÑ]", text))
+    junk_toks = len(re.findall(r"\b\w*[:;|!]\w+\b", text))
     accented = len(re.findall(r"[áéíóúüñÁÉÍÓÚÜÑ¡¿]", text))
     accent_ratio = min(0.06, accented / max(1, len(toks)) * 0.4)
 
     spacing_pen = 0.65 if anom["flagged"] else (0.15 if anom["token_count"] >= 15 and anom["single_alpha_ratio"] >= 0.30 else 0.0)
-    penalty = (repl * 0.03) + (diw / max(1, len(toks)) * 1.8) + (weird_punct / max(1, len(toks)) * 0.6) + spacing_pen
+    penalty = (
+        (repl * 0.03)
+        + (diw / max(1, len(toks)) * 2.4)
+        + (weird_punct / max(1, len(toks)) * 0.9)
+        + (midword_glitch / max(1, len(toks)) * 3.0)
+        + (junk_toks / max(1, len(toks)) * 1.2)
+        + spacing_pen
+    )
     return round(max(0.0, dict_hit + accent_ratio - penalty), 4)
 
 
@@ -393,10 +412,15 @@ def ocr_toc_margin_hints(
     return {"right_digits": right_digits, "left_roman": left_roman}
 
 
-def _worker_ocr_page(args: tuple[str, int, int, str, int, bool, bool, bool, str, str | None]) -> dict[str, Any]:
-    """Worker process function: renders via PDFium, normalizes bg, optionally dewarps, deskews, runs Tesseract TSV."""
+def _worker_ocr_page(args: tuple[Any, ...]) -> dict[str, Any]:
+    """Worker process function: renders via PDFium, normalizes bg (unless skip_bg_norm), optionally dewarps, deskews (with retry), runs Tesseract TSV."""
     os.environ["OMP_THREAD_LIMIT"] = "1"
-    pdf_path, page_idx, dpi, lang, psm, do_deskew, check_osd, do_dewarp, bleed_strength, tessdata_str = args
+    os.environ["PDF2EPUB_ORT_THREADS"] = "1"
+    if len(args) >= 11:
+        pdf_path, page_idx, dpi, lang, psm, do_deskew, check_osd, do_dewarp, bleed_strength, tessdata_str, skip_bg_norm = args[:11]
+    else:
+        pdf_path, page_idx, dpi, lang, psm, do_deskew, check_osd, do_dewarp, bleed_strength, tessdata_str = args[:10]
+        skip_bg_norm = False
     doc = open_pdf(pdf_path)
     try:
         pw, ph, emb_lines = extract_embedded_lines(doc, page_idx)
@@ -404,7 +428,12 @@ def _worker_ocr_page(args: tuple[str, int, int, str, int, bool, bool, bool, str,
     finally:
         doc.close()
 
-    gray = normalize_background_gray(rgb, sigma=31.0, target_white=245.0, suppress_bleed=True, bleed_strength=bleed_strength)
+    if skip_bg_norm:
+        import cv2
+
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) if rgb.ndim == 3 else rgb.copy()
+    else:
+        gray = normalize_background_gray(rgb, sigma=31.0, target_white=245.0, suppress_bleed=True, bleed_strength=bleed_strength)
     rot_cw = 0
     if check_osd:
         td_path = Path(tessdata_str) if tessdata_str else None
@@ -417,6 +446,7 @@ def _worker_ocr_page(args: tuple[str, int, int, str, int, bool, bool, bool, str,
     if do_dewarp:
         gray, _amp = dewarp_polynomial_baselines(gray)
 
+    undeskewed_gray = gray
     deskew_angle = 0.0
     if do_deskew:
         gray, deskew_angle = estimate_and_deskew(gray, max_angle=3.0, step=0.25)
@@ -424,8 +454,20 @@ def _worker_ocr_page(args: tuple[str, int, int, str, int, bool, bool, bool, str,
     gh, gw = gray.shape[:2]
     lines = _tesseract_tsv_to_lines(gray, pw / max(1, gw), ph / max(1, gh), lang=lang, psm=psm)
 
-    # Optional cross-engine local ONNX fallback if RapidOCR is installed & confidence is very low
+    # Multi-pass deskew on/off retry when deskewing may have degraded curved lines
     avg_conf = sum(ln.conf for ln in lines) / max(1, len(lines)) if lines else 0.0
+    if do_deskew and abs(deskew_angle) >= 0.25 and lines and avg_conf < 84.0:
+        uh, uw = undeskewed_gray.shape[:2]
+        alt_nd = _tesseract_tsv_to_lines(undeskewed_gray, pw / max(1, uw), ph / max(1, uh), lang=lang, psm=psm)
+        if alt_nd:
+            alt_conf = sum(ln.conf for ln in alt_nd) / max(1, len(alt_nd))
+            if alt_conf > avg_conf + 2.5:
+                lines = alt_nd
+                avg_conf = alt_conf
+                gray = undeskewed_gray
+                deskew_angle = 0.0
+
+    # Optional cross-engine local ONNX fallback if RapidOCR is installed & confidence is very low
     used_rapid = False
     if lines and avg_conf < 68.0:
         engine = get_optional_rapidocr()
@@ -484,13 +526,45 @@ def load_or_run_ocr(
     bleed_strength: str = "soft",
     psm_overrides: dict[int, int] | None = None,
     tessdata_dir: Path | None = None,
+    skip_bg_norm: bool = False,
 ) -> dict[int, PageTextResult]:
-    """Run (or resume from JSONL cache) geometry-preserving OCR across requested pages."""
+    """Run (or resume from fingerprinted JSONL cache) geometry-preserving OCR across requested pages."""
     check_osd_pages = check_osd_pages or set()
     psm_overrides = psm_overrides or {}
     if workers is None:
         workers = max(1, min(8, (os.cpu_count() or 4) - 2))
     cache_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path = cache_path.with_suffix(".meta.json")
+    try:
+        st_pdf = pdf_path.stat()
+        cur_fp = {
+            "ocr_ver": "1.0.2",
+            "pdf_size": st_pdf.st_size,
+            "pdf_mtime_ns": st_pdf.st_mtime_ns,
+            "mode": mode,
+            "dpi": dpi,
+            "lang": lang,
+            "do_deskew": do_deskew,
+            "do_dewarp": do_dewarp,
+            "bleed_strength": bleed_strength,
+            "skip_bg_norm": skip_bg_norm,
+        }
+    except OSError:
+        cur_fp = {"ocr_ver": "1.0.2", "mode": mode, "dpi": dpi, "skip_bg_norm": skip_bg_norm}
+    cache_valid = False
+    if cache_path.exists() and meta_path.exists():
+        try:
+            saved_fp = json.loads(meta_path.read_text(encoding="utf-8"))
+            cache_valid = saved_fp == cur_fp
+        except Exception:
+            cache_valid = False
+    if cache_path.exists() and not cache_valid:
+        try:
+            cache_path.unlink()
+        except OSError:
+            pass
+    meta_path.write_text(json.dumps(cur_fp, ensure_ascii=False, indent=2), encoding="utf-8")
+
     cached: dict[int, dict[str, Any]] = {}
     if cache_path.exists():
         for raw_line in cache_path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -503,7 +577,7 @@ def load_or_run_ocr(
                 continue
 
     results: dict[int, PageTextResult] = {}
-    todo_args: list[tuple[str, int, int, str, int, bool, bool, bool, str, str | None]] = []
+    todo_args: list[tuple[Any, ...]] = []
     td_str = str(tessdata_dir) if tessdata_dir else None
 
     doc = open_pdf(pdf_path)
@@ -572,7 +646,7 @@ def load_or_run_ocr(
 
             psm = psm_overrides.get(pno, 3)
             todo_args.append(
-                (str(pdf_path), idx, dpi, lang, psm, do_deskew, pno in check_osd_pages, do_dewarp, bleed_strength, td_str)
+                (str(pdf_path), idx, dpi, lang, psm, do_deskew, pno in check_osd_pages, do_dewarp, bleed_strength, td_str, skip_bg_norm)
             )
     finally:
         doc.close()

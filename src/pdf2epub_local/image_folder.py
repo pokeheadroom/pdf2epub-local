@@ -120,12 +120,11 @@ def _remove_border_artifacts(gray: np.ndarray, bgr: np.ndarray) -> np.ndarray:
     return cleaned
 
 
-def _suppress_bleed_through_sauvola(flat: np.ndarray, *, window: int = 31, k: float = 0.22) -> np.ndarray:
-    """Soft Sauvola-guided bleed-through suppression.
+def _suppress_bleed_through_sauvola(flat: np.ndarray, *, window: int = 31, k: float = 0.30) -> np.ndarray:
+    """Gentle Sauvola-guided bleed-through suppression.
 
-    Pushes reverse-side thin-paper show-through (light-gray ghost text above
-    the local Sauvola threshold) cleanly to pure white (255) while preserving
-    anti-aliased grayscale foreground ink for high-accuracy OCR.
+    Pushes only clear reverse-side show-through well above the local Sauvola
+    threshold to pure white (255) without eroding curved or light serif stems.
     """
     f32 = flat.astype(np.float32)
     mean = cv2.boxFilter(f32, ddepth=cv2.CV_32F, ksize=(window, window), borderType=cv2.BORDER_REPLICATE)
@@ -134,15 +133,8 @@ def _suppress_bleed_through_sauvola(flat: np.ndarray, *, window: int = 31, k: fl
     std = np.sqrt(var)
     thresh = mean * (1.0 + k * ((std / 128.0) - 1.0))
 
-    # Keep true foreground ink (dark OR below Sauvola threshold + small margin)
-    # and softly lift reverse-side bleed-through (> thresh and > 175) to white.
-    is_bg_or_bleed = (f32 > (thresh + 6.0)) & (f32 > 172.0)
+    is_bg_or_bleed = (f32 > (thresh + 18.0)) & (f32 > 198.0)
     cleaned = np.where(is_bg_or_bleed, 255.0, f32)
-
-    # Also smooth the transition band (172..210) slightly toward white so
-    # residual faint ghost halos vanish without eroding letter strokes.
-    faint_halo = (cleaned > 192.0) & (cleaned < 255.0) & (f32 > thresh)
-    cleaned = np.where(faint_halo, 255.0, cleaned)
     return np.clip(cleaned, 0, 255).astype(np.uint8)
 
 
@@ -214,8 +206,8 @@ def preprocess_photo_page(
     force_portrait: bool = True,
     max_long_edge: int = 2400,
     blank_ink_threshold: float = 0.0025,
-    gamma: float = 1.35,
-    photo_bleed_clip: bool = True,
+    gamma: float = 1.0,
+    photo_bleed_clip: bool = False,
 ) -> PagePreprocessResult:
     """Clean a single photographed/scanned book page for high-accuracy OCR."""
     with Image.open(src_path) as pil_im:
@@ -248,10 +240,10 @@ def preprocess_photo_page(
         paper_bg = cv2.medianBlur(gray, 21)
         gray = np.where(dil_blue > 0, paper_bg, gray).astype(np.uint8)
 
-    # 2. Morphological illumination flattening
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
+    # 2. Gentle morphological illumination flattening (51x51 avoids ink halos & serif erosion)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (51, 51))
     bg = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel)
-    bg = cv2.GaussianBlur(bg, (21, 21), 0)
+    bg = cv2.GaussianBlur(bg, (31, 31), 0)
     flat = cv2.divide(gray, np.maximum(bg, 1), scale=255)
 
     # 3. Remove border-touching dark table edges / fingers
@@ -270,26 +262,29 @@ def preprocess_photo_page(
         sharp = np.full_like(flat, 255)
         skew_deg = 0.0
     else:
-        # 5. Sauvola-guided thin-paper bleed-through suppression BEFORE contrast stretch
+        # 5. Optional gentle Sauvola bleed-through lift (disabled by default to preserve thin serifs)
         work = _suppress_bleed_through_sauvola(flat) if photo_bleed_clip else flat
 
-        # 6. Guarded contrast stretch + unsharp mask + gamma LUT
-        lo = float(np.percentile(work, 0.5))
-        hi = float(np.percentile(work, 92.0))
-        if lo < 185.0 and (hi - lo) >= 35.0:
+        # 6. Mild percentile stretch ONLY (no destructive gamma darkening or 215 hard white floor)
+        lo = float(np.percentile(work, 0.3))
+        hi = float(np.percentile(work, 96.0))
+        if hi - lo >= 40.0:
             stretched = np.clip((work.astype(np.float32) - lo) * (255.0 / (hi - lo)), 0, 255).astype(np.uint8)
         else:
             stretched = work
 
-        blurred = cv2.GaussianBlur(stretched, (0, 0), sigmaX=1.0)
-        sharp = cv2.addWeighted(stretched, 1.30, blurred, -0.30, 0)
+        if photo_bleed_clip:
+            blurred = cv2.GaussianBlur(stretched, (0, 0), sigmaX=1.0)
+            sharp = cv2.addWeighted(stretched, 1.18, blurred, -0.18, 0)
+        else:
+            sharp = stretched
 
         if gamma != 1.0:
             lut = np.array([min(255, max(0, int(round(((i / 255.0) ** gamma) * 255.0)))) for i in range(256)], dtype=np.uint8)
             sharp = cv2.LUT(sharp, lut)
 
-        white_floor = 215 if photo_bleed_clip else 238
-        sharp = np.where(sharp >= white_floor, 255, sharp).astype(np.uint8)
+        if photo_bleed_clip:
+            sharp = np.where(sharp >= 238, 255, sharp).astype(np.uint8)
 
         # 7. Deskew via text-line fitLine
         skew_deg = _estimate_skew_angle(sharp)
@@ -374,7 +369,7 @@ def convert_image_folder_to_epub(
     preprocess_photos: bool = True,
     skip_blank_pages: bool = True,
     force_portrait: bool = True,
-    photo_bleed_clip: bool = True,
+    photo_bleed_clip: bool = False,
     no_covers: bool = False,
     do_dewarp: bool = False,
     bleed_strength: str = "soft",
@@ -382,8 +377,15 @@ def convert_image_folder_to_epub(
     tessdata_dir: Path | None = None,
     redact_paths: bool = True,
     recursive: bool = False,
+    ocr_engine: str = "auto",
+    toolset_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Convert a folder of scanned/photographed book pages into a validated EPUB3."""
+    """Convert a folder of scanned/photographed book pages into a validated EPUB3.
+
+    When `ocr_engine == "vlm"` (or `ocr_engine == "auto"` and PaddleOCR-VL-1.6-GGUF
+    assets are installed in the managed toolset), uses local PaddleOCR-VL-1.6 via
+    loopback `llama-server` as the primary OCR engine with automatic anti-loop fallback.
+    """
     folder_path = Path(folder_path)
     out_epub = Path(out_epub)
     work_dir = Path(work_dir)
@@ -394,6 +396,34 @@ def convert_image_folder_to_epub(
         raise ValueError(
             f"No supported images ({', '.join(sorted(SUPPORTED_IMAGE_EXTS))}) found in {folder_path.name}"
         )
+
+    engine_choice = (ocr_engine or "auto").strip().lower()
+    if engine_choice in ("auto", "vlm"):
+        from .vlm_ocr import convert_images_with_vlm_to_epub, is_paddleocr_vl_available
+
+        if is_paddleocr_vl_available(toolset_dir):
+            return convert_images_with_vlm_to_epub(
+                folder_path,
+                out_epub,
+                work_dir,
+                images=images,
+                use_cache=use_cache,
+                force_portrait=force_portrait,
+                skip_blank_pages=skip_blank_pages,
+                no_covers=no_covers,
+                dpi=dpi,
+                epubcheck_jar=epubcheck_jar,
+                toolset_dir=toolset_dir,
+                redact_paths=redact_paths,
+                recursive=recursive,
+            )
+        if engine_choice == "vlm":
+            raise FileNotFoundError(
+                "PaddleOCR-VL-1.6-GGUF assets not found in toolset. "
+                "Download them in Tab 3 (Toolset & Models) or run `pdf2epub-local setup --include-vlm`, "
+                "or pass --ocr-engine classic."
+            )
+        print("  [Photo] PaddleOCR-VL-1.6 not installed — falling back to classic Tesseract + RapidOCR consensus.", flush=True)
 
     n_workers = workers if workers is not None else max(1, min(8, (os.cpu_count() or 4) - 2))
     prep_dir = work_dir / "image_folder_pages"
@@ -413,7 +443,7 @@ def convert_image_folder_to_epub(
                 force_portrait,
                 2400,
                 0.0025,
-                1.35,
+                1.0,
                 photo_bleed_clip,
             )
             for idx, img_p in enumerate(images, start=1)
@@ -480,6 +510,7 @@ def convert_image_folder_to_epub(
         "blank_filenames": blank_filenames,
         "preprocess_photos": preprocess_photos,
         "photo_bleed_clip": photo_bleed_clip,
+        "skip_bg_norm": preprocess_photos,
         "no_covers": no_covers,
         "mean_abs_skew_deg": mean_abs_skew,
         "assembled_dpi": dpi,
@@ -510,6 +541,8 @@ def convert_image_folder_to_epub(
         tessdata_dir=tessdata_dir,
         redact_paths=redact_paths,
         no_covers=no_covers,
+        skip_bg_norm=preprocess_photos,
+        skip_photo_plates=(effective_mode == "reflow"),
     )
     res["image_folder_summary"] = folder_summary
 

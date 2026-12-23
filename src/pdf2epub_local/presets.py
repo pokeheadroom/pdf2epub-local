@@ -24,6 +24,7 @@ class ConversionPreset:
     skip_blank_pages: bool
     photo_bleed_clip: bool
     no_covers: bool
+    ocr_engine: str = "classic"  # "classic" | "vlm" | "auto"
 
 
 PRESETS: dict[str, ConversionPreset] = {
@@ -58,16 +59,17 @@ PRESETS: dict[str, ConversionPreset] = {
     "photographed-pages": ConversionPreset(
         name="photographed-pages",
         label="Photographed Book Pages",
-        description="Phone or camera book photos with uneven lighting, thin-paper show-through, skew, and missing covers.",
+        description="Phone or camera book photos: uses local PaddleOCR-VL-1.6 (with loop mitigation) when installed, falling back to gentle single-pass classic OCR + RapidOCR consensus.",
         mode="reflow",
         ocr_mode="always",
         dpi=240,
-        bleed_strength="strong",
+        bleed_strength="soft",
         do_dewarp=False,
         preprocess_photos=True,
         skip_blank_pages=True,
-        photo_bleed_clip=True,
+        photo_bleed_clip=False,
         no_covers=True,
+        ocr_engine="auto",
     ),
     "born-digital": ConversionPreset(
         name="born-digital",

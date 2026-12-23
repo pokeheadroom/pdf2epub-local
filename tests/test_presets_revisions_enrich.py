@@ -60,7 +60,8 @@ class TestPresetsRevisionsAndEnrich(unittest.TestCase):
 
         p = get_preset("photographed-pages")
         self.assertTrue(p.no_covers)
-        self.assertTrue(p.photo_bleed_clip)
+        self.assertFalse(p.photo_bleed_clip)
+        self.assertEqual(p.bleed_strength, "soft")
         self.assertEqual(p.mode, "reflow")
 
         merged = resolve_preset_options("photographed-pages", {"dpi": 300, "no_covers": False, "mode": None})
@@ -300,13 +301,14 @@ class TestPresetsRevisionsAndEnrich(unittest.TestCase):
                 base = f"http://127.0.0.1:{port}"
                 hdr = {"X-PDF2EPUB-Token": state.token, "Content-Type": "application/json"}
 
-                # Check HTML exposes + Add Image Folder, Preset selector, No Covers, icon, and v1.0.1 badge
+                # Check HTML exposes + Add Image Folder, Preset selector, Engine, No Covers, icon, and v1.1.0 badge
                 html_txt = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
                 self.assertIn("Add Image Folder", html_txt)
                 self.assertIn("opt-preset", html_txt)
+                self.assertIn("opt-engine", html_txt)
                 self.assertIn("opt-no-covers", html_txt)
                 self.assertIn("/favicon.svg", html_txt)
-                self.assertIn("v1.0.1", html_txt)
+                self.assertIn("v1.1.0", html_txt)
 
                 # GET /favicon.svg preserved
                 fav = urllib.request.urlopen(f"{base}/favicon.svg")
@@ -318,7 +320,8 @@ class TestPresetsRevisionsAndEnrich(unittest.TestCase):
                 by_name = {p["name"]: p for p in presets_data["presets"]}
                 self.assertIn("photographed-pages", by_name)
                 self.assertIn("scanned-no-ocr", by_name)
-                self.assertEqual(by_name["photographed-pages"]["bleed_strength"], "strong")
+                self.assertEqual(by_name["photographed-pages"]["bleed_strength"], "soft")
+                self.assertFalse(by_name["photographed-pages"]["photo_bleed_clip"])
                 self.assertTrue(by_name["photographed-pages"]["no_covers"])
 
                 # Guard against kwarg drift with convert_image_folder_to_epub()
@@ -350,9 +353,53 @@ class TestPresetsRevisionsAndEnrich(unittest.TestCase):
                 req = urllib.request.Request(f"{base}/api/state", headers={"X-PDF2EPUB-Token": state.token})
                 st_data = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
                 self.assertEqual(st_data["jobs"][0]["input_kind"], "image_folder")
+                self.assertFalse(st_data["jobs"][0]["has_inspect_pdf"])
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_v102_duplicate_fn_ids_and_titlecase_headers_and_ocr_score(self) -> None:
+        from pdf2epub_local.layout import CleanParagraph, clean_pages_and_infer_offset
+        from pdf2epub_local.normalize import SpanishNormalizer
+        from pdf2epub_local.ocr import LineBox, PageTextResult, _score_quality
+        from pdf2epub_local.pipeline import _render_paragraphs_html
+
+        # 1. Duplicate OCR'd footnote numbers on the same page produce strictly unique IDs
+        paras = [CleanParagraph(text="Texto de ejemplo 2.", kind="p", pdf_page=29, printed_page=23)]
+        fns = [
+            CleanParagraph(text="Primera nota.", kind="footnote", pdf_page=29, printed_page=23, footnote_num="2"),
+            CleanParagraph(text="Segunda nota.", kind="footnote", pdf_page=29, printed_page=23, footnote_num="2"),
+        ]
+        html_out, _n_links = _render_paragraphs_html(paras, fns)
+        self.assertIn('id="fn-29-2"', html_out)
+        self.assertIn('id="fn-29-2-2"', html_out)
+
+        # 2. Title-Case running header `Introducción 5` strips cleanly and emits printed_page=5
+        norm = SpanishNormalizer()
+        pages = {}
+        for i in range(1, 8):
+            pages[i + 6] = PageTextResult(
+                pdf_page=i + 6, width=400.0, height=600.0, source="tesseract_bgnorm",
+                score_selected=0.9, score_embedded=0.0, score_tesseract=0.9,
+                deskew_angle=0.0, rotated_cw=0,
+                lines=[
+                    LineBox(x0=20, y0=18, x1=380, y1=34, text=f"Introducción {i}", conf=95.0, font_size=10.0),
+                    LineBox(x0=20, y0=90, x1=380, y1=110, text="Párrafo de prueba en español.", conf=95.0, font_size=12.0),
+                ],
+            )
+        cleaned, off = clean_pages_and_infer_offset(pages, norm, is_two_col_book=False)
+        self.assertEqual(off, 6)
+        p5 = [cp for cp in cleaned if cp.pdf_page == 11][0]
+        self.assertEqual(p5.printed_page, 5)
+        self.assertTrue(all("Introducción 5" not in p.text for p in p5.body_paragraphs))
+
+        # 3. Artifact-aware OCR scorer penalizes garbled mid-word punctuation/digits sharply
+        clean_txt = "Un estallido social de magnitudes incontrolables y organizaciones sociales en Chiapas."
+        garbled_txt = "Un estallido social de magnisudes SNtrola9:es y ogax:izaciones solares en Criajas."
+        self.assertGreater(_score_quality(clean_txt, norm), _score_quality(garbled_txt, norm) + 0.15)
+        from pdf2epub_local.recovery import should_escalate_hybrid_page
+        garbled_lines = [LineBox(x0=10, y0=10, x1=300, y1=30, text=garbled_txt, conf=92.0)]
+        self.assertTrue(should_escalate_hybrid_page(garbled_lines, norm))
 
 
 if __name__ == "__main__":

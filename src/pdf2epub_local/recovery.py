@@ -136,10 +136,11 @@ def score_text_candidate(text: str, mean_conf: float, normalizer: SpanishNormali
     accent_bonus = min(0.05, accented / max(1, len(toks)) * 0.35) if toks else 0.0
 
     diw = len(re.findall(r"[A-Za-záéíóúñÁÉÍÓÚÑ][0-9][A-Za-záéíóúñÁÉÍÓÚÑ]|[A-Za-záéíóúñÁÉÍÓÚÑ]{2,}[0-9]+", clean))
+    midword_glitch = len(re.findall(r"[A-Za-záéíóúüñÁÉÍÓÚÜÑ][:;\|!][A-Za-záéíóúüñÁÉÍÓÚÜÑ]", clean))
     leader_junk = len(re.findall(r"(?i)\b[o0cn]{7,}\b", clean))
     weird = len(re.findall(r"[\{\}\|~`^]", clean))
     stray_cons = len(re.findall(r"(?<![A-Za-zÁÉÍÓÚÜÑáéíóúüñ])[bcdfghjklmnpqrstvwxz](?![A-Za-zÁÉÍÓÚÜÑáéíóúüñ.])", clean))
-    penalty = (0.12 * diw) + (0.15 * leader_junk) + (0.04 * weird) + (0.08 * stray_cons)
+    penalty = (0.12 * diw) + (0.14 * midword_glitch) + (0.15 * leader_junk) + (0.04 * weird) + (0.08 * stray_cons)
     # Weight dictionary hit heavily over raw engine confidence because OCR engines
     # (Tesseract vs RapidOCR PP-OCRv5) are not calibrated on the same confidence scale.
     return round(max(0.0, 0.68 * dict_hit + 0.27 * conf_norm + accent_bonus - penalty), 4)
@@ -634,11 +635,15 @@ def should_escalate_hybrid_page(tess_lines: list[Any], normalizer: SpanishNormal
     dict_hit = normalizer.dict_hit_rate(tess_txt)
     has_pipe_dot = bool(re.search(r"\|\.|[A-Z]\s+\|\.", tess_txt))
     has_pipe = "|" in tess_txt
+    midword_glitches = len(re.findall(r"[A-Za-záéíóúüñÁÉÍÓÚÜÑ][:;\|!][A-Za-záéíóúüñÁÉÍÓÚÜÑ]", tess_txt))
+    diw_glitches = len(re.findall(r"[A-Za-záéíóúñÁÉÍÓÚÑ][0-9][A-Za-záéíóúñÁÉÍÓÚÑ]|[0-9][A-Za-záéíóúñÁÉÍÓÚÑ]{3,}", tess_txt))
     is_short_caption = len(tess_lines) <= 14
     return bool(
         tess_conf < 89.0
         or dict_hit < 0.84
         or has_pipe_dot
+        or midword_glitches >= 2
+        or diw_glitches >= 2
         or (has_pipe and dict_hit < 0.89)
         or (is_short_caption and dict_hit < 0.88)
     )

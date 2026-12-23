@@ -1,4 +1,4 @@
-"""CLI entry point for pdf2epub-local (zero-LLM PDF/scan-to-EPUB3 converter)."""
+"""CLI entry point for pdf2epub-local (offline-first local OCR + optional Vision-LLM PDF/photo-to-EPUB3 converter)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def _default_workers() -> int:
 @click.group()
 @click.version_option(version=__version__)
 def main() -> None:
-    """Zero-LLM local PDF/scan-to-EPUB3 converter."""
+    """Offline-first local PDF/photo-to-EPUB3 converter with optional PaddleOCR-VL-1.6."""
 
 
 @main.command("presets")
@@ -81,6 +81,7 @@ def cmd_preflight(pdf_path: Path, output: Path | None) -> None:
 @click.option("--preset", type=click.Choice(list(PRESET_NAMES)), default="auto", show_default=True, help="Configuration preset (explicit flags override preset defaults).")
 @click.option("--mode", type=click.Choice(["auto", "reflow", "hybrid", "fxl"]), default=None)
 @click.option("--ocr", "ocr_mode", type=click.Choice(["always", "auto", "embedded"]), default=None)
+@click.option("--ocr-engine", type=click.Choice(["auto", "vlm", "classic"]), default=None, help="OCR engine for photo/image folders (auto prefers PaddleOCR-VL-1.6 when installed).")
 @click.option("--dpi", type=int, default=None)
 @click.option("--workers", type=int, default=None, help="Parallel worker count (defaults to CPU count - 2, capped at 8).")
 @click.option("--no-cache", is_flag=True, help="Recompute forensics instead of reading cached forensics.json.")
@@ -102,6 +103,7 @@ def cmd_convert(
     preset: str,
     mode: str | None,
     ocr_mode: str | None,
+    ocr_engine: str | None,
     dpi: int | None,
     workers: int | None,
     no_cache: bool,
@@ -117,12 +119,13 @@ def cmd_convert(
     epubcheck_jar: Path | None,
     keep_paths: bool,
 ) -> None:
-    """Convert a PDF or folder of scanned/photographed page images to a validated EPUB3 without LLM AI."""
+    """Convert a PDF or folder of scanned/photographed page images to a validated EPUB3."""
     cfg = resolve_preset_options(
         preset,
         {
             "mode": mode,
             "ocr_mode": ocr_mode,
+            "ocr_engine": ocr_engine,
             "dpi": dpi,
             "do_dewarp": dewarp,
             "bleed_strength": bleed_clean,
@@ -152,6 +155,7 @@ def cmd_convert(
             tessdata_dir=tessdata_dir,
             redact_paths=not keep_paths,
             recursive=recursive,
+            ocr_engine=cfg.get("ocr_engine", "auto"),
         )
     else:
         res = run_pipeline(
@@ -277,7 +281,8 @@ def cmd_audit(epub_path: Path, output: Path | None, max_items: int) -> None:
 
 @main.command("setup")
 @click.option("--dir", "toolset_dir", type=click.Path(file_okay=False, path_type=Path), default=None, help="Managed toolset directory.")
-@click.option("--download-all", is_flag=True, help="Download all missing optimal ONNX models, tessdata_fast files, and EPUBCheck 5.4.0.")
+@click.option("--download-all", is_flag=True, help="Download all missing core ONNX models, tessdata_fast files, and EPUBCheck 5.4.0.")
+@click.option("--include-vlm", is_flag=True, help="Also download optional PaddleOCR-VL-1.6-GGUF + llama.cpp runtime for photographed books.")
 @click.option("--asset", "asset_ids", multiple=True, help="Specific asset_id(s) to download.")
 @click.option("--source-index", type=int, default=None, help="Pick a specific mirror index (omit for automatic failover).")
 @click.option("--import-local", "imports", multiple=True, help="Import local file as ASSET_ID=PATH (validates format & SHA-256).")
@@ -288,6 +293,7 @@ def cmd_audit(epub_path: Path, output: Path | None, max_items: int) -> None:
 def cmd_setup(
     toolset_dir: Path | None,
     download_all: bool,
+    include_vlm: bool,
     asset_ids: tuple[str, ...],
     source_index: int | None,
     imports: tuple[str, ...],
@@ -310,7 +316,7 @@ def cmd_setup(
             click.echo(f"[ERROR] {exc}", err=True)
             raise SystemExit(1)
 
-    if download_all or asset_ids:
+    if download_all or include_vlm or asset_ids:
         def _cb(evt: dict) -> None:
             pct = evt.get("pct", 0.0)
             click.echo(f"\r  [{evt.get('asset_id')}] {pct:5.1f}%", nl=False)
@@ -320,6 +326,7 @@ def cmd_setup(
             asset_ids=list(asset_ids) if asset_ids else None,
             force=force,
             source_index=source_index,
+            include_vlm=include_vlm,
             progress_cb=_cb,
         )
         click.echo("")

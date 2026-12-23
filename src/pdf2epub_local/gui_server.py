@@ -151,15 +151,28 @@ class GuiAppState:
                     job.audit = res
         return res
 
+    def _resolve_job_pdf(self, job: QueueItem) -> str:
+        """Return the PDF path to inspect/render (resolves assembled `*_scans.pdf` for image-folder jobs)."""
+        if job.input_kind == "image_folder":
+            if job.work_dir:
+                wd = Path(job.work_dir)
+                if wd.is_dir():
+                    scans = sorted(wd.glob("*_scans.pdf"))
+                    if scans:
+                        return str(scans[0])
+            return ""
+        return job.pdf_path
+
     def preflight_job(self, job_id: str) -> dict[str, Any]:
         with self.lock:
             job = self.jobs_by_id.get(job_id)
         if job is None:
             raise FileNotFoundError("Unknown job_id")
-        if job.input_kind == "image_folder":
-            raise ValueError("Pre-flight is only available for PDF files (image folders skip PDF pre-flight).")
+        target_pdf = self._resolve_job_pdf(job)
+        if not target_pdf:
+            raise ValueError("Pre-flight is only available for PDF files (or finished image folders).")
         with _PDFIUM_LOCK:
-            res = run_preflight_check(job.pdf_path)
+            res = run_preflight_check(target_pdf)
         with self.lock:
             job.preflight = res
             if job.archetype in ("", "pending"):
@@ -190,6 +203,8 @@ class GuiAppState:
                     job.stage = "Footnotes"
                 elif "[TOC]" in line:
                     job.stage = "TOC Recovery"
+                elif "[VLM]" in line:
+                    job.stage = "PaddleOCR-VL"
                 elif "[DONE]" in line:
                     job.stage = "Validated"
 
@@ -325,6 +340,7 @@ class GuiAppState:
             {
                 "mode": opts.get("mode"),
                 "ocr_mode": opts.get("ocr_mode"),
+                "ocr_engine": opts.get("ocr_engine"),
                 "dpi": int(opts["dpi"]) if opts.get("dpi") not in (None, "") else None,
                 "bleed_strength": opts.get("bleed_clean"),
                 "do_dewarp": opts.get("dewarp") if "dewarp" in opts else None,
@@ -337,6 +353,9 @@ class GuiAppState:
         ocr_mode = str(resolved.get("ocr_mode", "always"))
         if ocr_mode not in ("always", "auto", "embedded"):
             ocr_mode = "always"
+        ocr_engine = str(resolved.get("ocr_engine", "auto")).lower()
+        if ocr_engine not in ("auto", "vlm", "classic"):
+            ocr_engine = "auto"
         dpi = max(120, min(400, int(resolved.get("dpi", 280))))
         workers = max(1, min(16, int(opts.get("workers", max(1, min(8, (os.cpu_count() or 4) - 2))))))
         do_dewarp = bool(resolved.get("do_dewarp", False))
@@ -387,6 +406,8 @@ class GuiAppState:
                                     skip_blank_pages=bool(resolved.get("skip_blank_pages", True)),
                                     no_covers=no_covers,
                                     photo_bleed_clip=bool(resolved.get("photo_bleed_clip", False)),
+                                    ocr_engine=ocr_engine,
+                                    toolset_dir=self.toolset_dir,
                                 )
                             else:
                                 rep = run_pipeline(
@@ -439,7 +460,7 @@ class GuiAppState:
             self.stop_requested = True
             self.logs.append("[UI] Stop requested — active book will finish cleanly before stopping.")
 
-    def start_toolset_download(self, asset_ids: list[str] | None = None, force: bool = False, source_index: int | None = None) -> bool:
+    def start_toolset_download(self, asset_ids: list[str] | None = None, force: bool = False, source_index: int | None = None, include_vlm: bool = False) -> bool:
         with self.lock:
             if self.dl_running:
                 return False
@@ -464,6 +485,7 @@ class GuiAppState:
                     asset_ids=asset_ids,
                     force=force,
                     source_index=source_index,
+                    include_vlm=include_vlm,
                     progress_cb=_cb,
                 )
                 with self.lock:
@@ -490,6 +512,9 @@ class GuiAppState:
                         "job_id": j.job_id,
                         "filename": j.filename,
                         "n_pages": j.n_pages,
+                        "source_pages": j.n_pages,
+                        "kept_pages": int((j.report.get("image_folder_summary") or {}).get("kept_pages") or j.n_pages),
+                        "has_inspect_pdf": bool(self._resolve_job_pdf(j)),
                         "size_mb": j.size_mb,
                         "archetype": j.archetype,
                         "input_kind": j.input_kind,
@@ -585,8 +610,11 @@ class GuiAppState:
             else:
                 rgb = None
         if rgb is None:
+            pdf_target = self._resolve_job_pdf(job)
+            if not pdf_target:
+                raise FileNotFoundError("No assembled PDF available yet for this image folder — run conversion first.")
             with _PDFIUM_LOCK:
-                doc = open_pdf(job.pdf_path)
+                doc = open_pdf(pdf_target)
                 try:
                     idx = max(0, min(len(doc) - 1, page_1based - 1))
                     rgb = render_page_rgb(doc, idx, dpi=dpi)
@@ -644,7 +672,7 @@ class GuiAppState:
                     draw_lines = list(line_src.get("lines", []))
                 try:
                     with _PDFIUM_LOCK:
-                        doc_lk = open_pdf(job.pdf_path)
+                        doc_lk = open_pdf(self._resolve_job_pdf(job))
                         try:
                             idx_lk = max(0, min(len(doc_lk) - 1, page_1based - 1))
                             if not draw_lines:
@@ -807,7 +835,7 @@ class GuiAppState:
         if not lines or cached_links is None:
             try:
                 with _PDFIUM_LOCK:
-                    doc_d = open_pdf(job.pdf_path)
+                    doc_d = open_pdf(self._resolve_job_pdf(job))
                     try:
                         idx_d = max(0, min(len(doc_d) - 1, pdf_page - 1))
                         if not lines:
@@ -1001,9 +1029,10 @@ def make_handler(state: GuiAppState, native_api: Any | None = None) -> type[Base
                 elif path == "/api/toolset/download":
                     ids = body.get("asset_ids") or None
                     force = bool(body.get("force", False))
+                    include_vlm = bool(body.get("include_vlm", False))
                     raw_si = body.get("source_index")
                     si = int(raw_si) if raw_si not in (None, "", "auto") else None
-                    self._send_json({"started": state.start_toolset_download(ids, force=force, source_index=si)})
+                    self._send_json({"started": state.start_toolset_download(ids, force=force, source_index=si, include_vlm=include_vlm)})
                 elif path == "/api/toolset/import":
                     aid = str(body.get("asset_id", ""))
                     src_p = str(body.get("path", ""))

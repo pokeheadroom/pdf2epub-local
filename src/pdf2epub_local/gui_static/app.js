@@ -4,8 +4,9 @@
   const TOKEN = document.querySelector('meta[name="pdf2epub-token"]').getAttribute("content") || "";
   const apiHeaders = { "Content-Type": "application/json", "X-PDF2EPUB-Token": TOKEN };
 
-  let appState = { jobs: [], running: false, output_dir: "", toolset_dir: "" };
+  let appState = { jobs: [], running: false, output_dir: "", toolset_dir: "", vlm_status: {} };
   let activeJobId = "";
+  let vlmPromptDismissed = false;
   let viewMode = "onion"; // "onion" | "wipe" | "side"
   let zoom = 1.0;
   let wipePct = 50;
@@ -135,12 +136,12 @@
     await apiPost("/api/queue/clear");
     await pollState();
   });
-  $("btn-start").addEventListener("click", async () => {
+  async function executeStartQueue(engineOverride = null) {
     await apiPost("/api/jobs/start", {
       preset: $("opt-preset").value,
       mode: $("opt-mode").value,
       ocr_mode: $("opt-ocr").value,
-      ocr_engine: $("opt-engine") ? $("opt-engine").value : "auto",
+      ocr_engine: engineOverride || ($("opt-engine") ? $("opt-engine").value : "auto"),
       dpi: parseInt($("opt-dpi").value, 10) || 280,
       workers: parseInt($("opt-workers").value, 10) || 4,
       bleed_clean: $("opt-bleed").value,
@@ -150,6 +151,87 @@
       output_dir: $("opt-output-dir").value.trim(),
     });
     await pollState();
+  }
+
+  function findStrongVlmRec() {
+    const queued = (appState.jobs || []).filter((j) => j.status === "queued" && j.vlm_recommendation && j.vlm_recommendation.recommended);
+    return queued.length ? queued[0] : null;
+  }
+
+  function updateVlmRecBanner() {
+    const el = $("vlm-rec-banner");
+    if (!el) return;
+    const eng = $("opt-engine") ? $("opt-engine").value : "auto";
+    if (eng !== "auto" || vlmPromptDismissed) {
+      el.classList.add("hidden");
+      return;
+    }
+    const recJob = (appState.jobs || []).find((j) => j.vlm_recommendation && j.vlm_recommendation.recommended && j.status !== "done");
+    if (!recJob) {
+      el.classList.add("hidden");
+      return;
+    }
+    const rec = recJob.vlm_recommendation;
+    const installed = Boolean(rec.installed || (appState.vlm_status && appState.vlm_status.glm_ocr));
+    el.classList.remove("hidden");
+    el.classList.toggle("installed", installed);
+    if (installed) {
+      el.innerHTML = `
+        <div class="rec-banner-copy">
+          <div><span class="pill ok">Recommended</span> <strong>GLM-OCR Q8_0 (MIT) active under Auto</strong> <span class="muted small">(${escapeHtml(recJob.filename)})</span></div>
+          <div class="muted small">${escapeHtml(rec.reason || "")}</div>
+        </div>
+        <div class="btn-group">
+          <button id="btn-rec-switch-classic" class="btn sm ghost">Use Classic OCR</button>
+          <button id="btn-rec-dismiss" class="btn sm">Keep GLM-OCR</button>
+        </div>`;
+      $("btn-rec-switch-classic").onclick = () => { $("opt-engine").value = "classic"; updateVlmRecBanner(); };
+      $("btn-rec-dismiss").onclick = () => { vlmPromptDismissed = true; el.classList.add("hidden"); };
+    } else {
+      el.innerHTML = `
+        <div class="rec-banner-copy">
+          <div><span class="pill warn">Recommended</span> <strong>Install local GLM-OCR Q8_0 (1.37 GB, MIT)</strong> <span class="muted small">(${escapeHtml(recJob.filename)})</span></div>
+          <div class="muted small">${escapeHtml(rec.reason || "")}</div>
+        </div>
+        <div class="btn-group">
+          <button id="btn-rec-use-classic" class="btn sm ghost">Use Classic OCR</button>
+          <button id="btn-rec-fetch-glm" class="btn sm accent">Fetch GLM-OCR (Tab 3)</button>
+        </div>`;
+      $("btn-rec-use-classic").onclick = () => { $("opt-engine").value = "classic"; updateVlmRecBanner(); };
+      $("btn-rec-fetch-glm").onclick = async () => {
+        document.querySelector('.tab[data-tab="toolset"]').click();
+        await apiPost("/api/toolset/download", { include_vlm: true, vlm_model: "glm-ocr" });
+        pollToolsetDownload();
+      };
+    }
+  }
+
+  $("opt-engine")?.addEventListener("change", () => {
+    if ($("opt-engine").value === "auto") vlmPromptDismissed = false;
+    updateVlmRecBanner();
+  });
+
+  $("btn-start").addEventListener("click", async () => {
+    const eng = $("opt-engine") ? $("opt-engine").value : "auto";
+    const recJob = eng === "auto" && !vlmPromptDismissed ? findStrongVlmRec() : null;
+    if (recJob && !(appState.vlm_status && appState.vlm_status.glm_ocr)) {
+      $("vlm-modal-body").textContent = `${recJob.filename}: ${recJob.vlm_recommendation.reason} You can fetch GLM-OCR Q8_0 (1.37 GB, MIT) locally in Tab 3 now, or continue with classic CPU OCR.`;
+      $("vlm-rec-modal").classList.remove("hidden");
+      return;
+    }
+    await executeStartQueue();
+  });
+  $("btn-vlm-modal-cancel")?.addEventListener("click", () => $("vlm-rec-modal").classList.add("hidden"));
+  $("btn-vlm-modal-classic")?.addEventListener("click", async () => {
+    $("vlm-rec-modal").classList.add("hidden");
+    vlmPromptDismissed = true;
+    await executeStartQueue("classic");
+  });
+  $("btn-vlm-modal-fetch")?.addEventListener("click", async () => {
+    $("vlm-rec-modal").classList.add("hidden");
+    document.querySelector('.tab[data-tab="toolset"]').click();
+    await apiPost("/api/toolset/download", { include_vlm: true, vlm_model: "glm-ocr" });
+    pollToolsetDownload();
   });
   $("btn-stop").addEventListener("click", async () => {
     await apiPost("/api/jobs/stop");
@@ -356,6 +438,7 @@
     consoleEl.textContent = (appState.logs || []).join("\n");
     if (atBottom) consoleEl.scrollTop = consoleEl.scrollHeight;
 
+    updateVlmRecBanner();
     syncJobSelector();
   }
 
@@ -789,7 +872,9 @@
 
     renderToolsetLog(data.debug_log || []);
     $("btn-ts-download").disabled = !(data.missing_asset_ids || []).length;
-    if ($("btn-ts-download-vlm")) $("btn-ts-download-vlm").disabled = !(data.missing_optional_ids || []).length;
+    const vs = data.vlm_status || {};
+    if ($("btn-ts-download-vlm")) $("btn-ts-download-vlm").disabled = Boolean(vs.glm_ocr);
+    if ($("btn-ts-download-paddle")) $("btn-ts-download-paddle").disabled = Boolean(vs.paddle_vl);
   }
 
   $("btn-ts-manual-import-go").addEventListener("click", async () => {
@@ -818,7 +903,11 @@
     pollToolsetDownload();
   });
   $("btn-ts-download-vlm")?.addEventListener("click", async () => {
-    await apiPost("/api/toolset/download", { include_vlm: true });
+    await apiPost("/api/toolset/download", { include_vlm: true, vlm_model: "glm-ocr" });
+    pollToolsetDownload();
+  });
+  $("btn-ts-download-paddle")?.addEventListener("click", async () => {
+    await apiPost("/api/toolset/download", { include_vlm: true, vlm_model: "paddle-vl" });
     pollToolsetDownload();
   });
 

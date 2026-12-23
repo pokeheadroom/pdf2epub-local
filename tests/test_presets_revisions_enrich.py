@@ -301,14 +301,17 @@ class TestPresetsRevisionsAndEnrich(unittest.TestCase):
                 base = f"http://127.0.0.1:{port}"
                 hdr = {"X-PDF2EPUB-Token": state.token, "Content-Type": "application/json"}
 
-                # Check HTML exposes + Add Image Folder, Preset selector, Engine, No Covers, icon, and v1.1.0 badge
+                # Check HTML exposes + Add Image Folder, Preset selector, Engine (glm-ocr), No Covers, recommendation prompt, icon, and v2.0.0 badge
                 html_txt = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
                 self.assertIn("Add Image Folder", html_txt)
                 self.assertIn("opt-preset", html_txt)
                 self.assertIn("opt-engine", html_txt)
+                self.assertIn("glm-ocr", html_txt)
+                self.assertIn("vlm-rec-banner", html_txt)
+                self.assertIn("vlm-rec-modal", html_txt)
                 self.assertIn("opt-no-covers", html_txt)
                 self.assertIn("/favicon.svg", html_txt)
-                self.assertIn("v1.1.0", html_txt)
+                self.assertIn("v2.0.0", html_txt)
 
                 # GET /favicon.svg preserved
                 fav = urllib.request.urlopen(f"{base}/favicon.svg")
@@ -349,11 +352,13 @@ class TestPresetsRevisionsAndEnrich(unittest.TestCase):
                 self.assertEqual(len(fb_data["added"]), 1)
                 self.assertEqual(fb_data["added"][0]["input_kind"], "image_folder")
 
-                # GET /api/state exposes input_kind
+                # GET /api/state exposes input_kind, vlm_status, and vlm_recommendation
                 req = urllib.request.Request(f"{base}/api/state", headers={"X-PDF2EPUB-Token": state.token})
                 st_data = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+                self.assertIn("vlm_status", st_data)
                 self.assertEqual(st_data["jobs"][0]["input_kind"], "image_folder")
                 self.assertFalse(st_data["jobs"][0]["has_inspect_pdf"])
+                self.assertTrue(st_data["jobs"][0]["vlm_recommendation"]["recommended"])
             finally:
                 srv.shutdown()
                 srv.server_close()

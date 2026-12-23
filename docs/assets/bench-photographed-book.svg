@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 330" width="920" height="330" role="img" aria-label="Photographed Book Benchmark Sheet: Classic OCR vs PaddleOCR-VL-1.6 vs GLM-OCR Q8_0">
+  <rect width="920" height="330" rx="14" fill="#0f1217" stroke="#2c3444" stroke-width="1.5"/>
+  <!-- Header -->
+  <text x="32" y="38" fill="#e6ebf5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="16" font-weight="700">Photographed-Book Benchmark Sheet (139 Kept Phone Photos · EPUBCheck 5.4.0 PASS)</text>
+  <text x="32" y="58" fill="#93a0b8" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="11.5">Same input photo set · local offline execution · no cloud APIs · GLM-OCR Q8_0 selected as v2.0.0 default</text>
+
+  <!-- Legend -->
+  <rect x="612" y="24" width="11" height="11" rx="2" fill="#64748b"/>
+  <text x="628" y="34" fill="#c7d2e4" font-family="system-ui,sans-serif" font-size="11">Classic v1.0.2</text>
+  <rect x="716" y="24" width="11" height="11" rx="2" fill="#3b82f6"/>
+  <text x="732" y="34" fill="#c7d2e4" font-family="system-ui,sans-serif" font-size="11">Paddle-VL-1.6</text>
+  <rect x="818" y="24" width="11" height="11" rx="2" fill="#10b981"/>
+  <text x="834" y="34" fill="#6ee7b7" font-family="system-ui,sans-serif" font-size="11" font-weight="700">GLM-OCR v2.0</text>
+
+  <line x1="32" y1="74" x2="888" y2="74" stroke="#2c3444" stroke-width="1"/>
+
+  <!-- Card 1: Total Runtime (lower is better) -->
+  <rect x="32" y="92" width="272" height="162" rx="10" fill="#171b23" stroke="#2c3444"/>
+  <text x="48" y="116" fill="#e6ebf5" font-family="system-ui,sans-serif" font-size="13" font-weight="700">Total Processing Time</text>
+  <text x="48" y="132" fill="#93a0b8" font-family="system-ui,sans-serif" font-size="10.5">seconds · lower is faster</text>
+
+  <text x="48" y="160" fill="#c7d2e4" font-family="system-ui,sans-serif" font-size="11">Classic</text>
+  <rect x="108" y="149" width="142" height="14" rx="4" fill="#64748b"/>
+  <text x="256" y="160" fill="#c7d2e4" font-family="ui-monospace,Consolas,monospace" font-size="10.5">515.0s</text>
+
+  <text x="48" y="192" fill="#c7d2e4" font-family="system-ui,sans-serif" font-size="11">Paddle</text>
+  <rect x="108" y="181" width="106" height="14" rx="4" fill="#3b82f6"/>
+  <text x="220" y="192" fill="#93c5fd" font-family="ui-monospace,Consolas,monospace" font-size="10.5">383.3s</text>
+
+  <text x="48" y="224" fill="#6ee7b7" font-family="system-ui,sans-serif" font-size="11" font-weight="700">GLM-OCR</text>
+  <rect x="108" y="213" width="105" height="14" rx="4" fill="#10b981"/>
+  <text x="219" y="224" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="10.5" font-weight="700">382.4s</text>
+  <text x="48" y="244" fill="#93a0b8" font-family="system-ui,sans-serif" font-size="10">2.75 s/page · 0 pages &gt; 6s</text>
+
+  <!-- Card 2: Footnotes Isolated & Linked -->
+  <rect x="324" y="92" width="272" height="162" rx="10" fill="#171b23" stroke="#2c3444"/>
+  <text x="340" y="116" fill="#e6ebf5" font-family="system-ui,sans-serif" font-size="13" font-weight="700">Footnotes Found / Linked</text>
+  <text x="340" y="132" fill="#93a0b8" font-family="system-ui,sans-serif" font-size="10.5">count · 0 false positives on GLM-OCR</text>
+
+  <text x="340" y="160" fill="#c7d2e4" font-family="system-ui,sans-serif" font-size="11">Classic</text>
+  <rect x="400" y="149" width="90" height="14" rx="4" fill="#334155"/>
+  <rect x="400" y="149" width="8" height="14" rx="4" fill="#64748b"/>
+  <text x="496" y="160" fill="#c7d2e4" font-family="ui-monospace,Consolas,monospace" font-size="10.5">48 / 4</text>
+
+  <text x="340" y="192" fill="#c7d2e4" font-family="system-ui,sans-serif" font-size="11">Paddle</text>
+  <rect x="400" y="181" width="71" height="14" rx="4" fill="#1e3a8a"/>
+  <rect x="400" y="181" width="65" height="14" rx="4" fill="#3b82f6"/>
+  <text x="477" y="192" fill="#93c5fd" font-family="ui-monospace,Consolas,monospace" font-size="10.5">38 / 35</text>
+
+  <text x="340" y="224" fill="#6ee7b7" font-family="system-ui,sans-serif" font-size="11" font-weight="700">GLM-OCR</text>
+  <rect x="400" y="213" width="140" height="14" rx="4" fill="#064e3b"/>
+  <rect x="400" y="213" width="106" height="14" rx="4" fill="#10b981"/>
+  <text x="546" y="224" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="10.5" font-weight="700">75 / 57</text>
+  <text x="340" y="244" fill="#93a0b8" font-family="system-ui,sans-serif" font-size="10">Solid bar = live linked · Dim bar = total isolated</text>
+
+  <!-- Card 3: Reliability & Footprint -->
+  <rect x="616" y="92" width="272" height="162" rx="10" fill="#171b23" stroke="#2c3444"/>
+  <text x="632" y="116" fill="#e6ebf5" font-family="system-ui,sans-serif" font-size="13" font-weight="700">Stability &amp; Model Footprint</text>
+  <text x="632" y="132" fill="#93a0b8" font-family="system-ui,sans-serif" font-size="10.5">same llama.cpp server binary</text>
+
+  <text x="632" y="160" fill="#c7d2e4" font-family="system-ui,sans-serif" font-size="11">Loops (raw)</text>
+  <rect x="742" y="148" width="60" height="18" rx="9" fill="rgba(245,158,11,0.16)" stroke="#f59e0b" stroke-opacity="0.5"/>
+  <text x="772" y="161" text-anchor="middle" fill="#fcd34d" font-family="ui-monospace,Consolas,monospace" font-size="10">P: 3/139</text>
+  <rect x="810" y="148" width="62" height="18" rx="9" fill="rgba(16,185,129,0.16)" stroke="#10b981" stroke-opacity="0.6"/>
+  <text x="841" y="161" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="10" font-weight="700">G: 0/139</text>
+
+  <text x="632" y="192" fill="#c7d2e4" font-family="system-ui,sans-serif" font-size="11">Weights</text>
+  <text x="742" y="192" fill="#93c5fd" font-family="ui-monospace,Consolas,monospace" font-size="10.5">P: 1.73 GB</text>
+  <text x="814" y="192" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="10.5" font-weight="700">G: 1.37 GB</text>
+
+  <text x="632" y="224" fill="#c7d2e4" font-family="system-ui,sans-serif" font-size="11">License</text>
+  <text x="742" y="224" fill="#93c5fd" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Apache-2.0</text>
+  <text x="814" y="224" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="10.5" font-weight="700">MIT</text>
+  <text x="632" y="244" fill="#93a0b8" font-family="system-ui,sans-serif" font-size="10">0 retries · 0 empty pages · 0.30 MB EPUB</text>
+
+  <!-- Footer KPI bar -->
+  <rect x="32" y="270" width="856" height="40" rx="8" fill="#171b23" stroke="#2c3444"/>
+  <text x="52" y="294" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="11.5" font-weight="700">✓ EPUBCheck 5.4.0: F=0 E=0 W=0</text>
+  <text x="310" y="294" fill="#93c5fd" font-family="ui-monospace,Consolas,monospace" font-size="11.5" font-weight="700">✓ Text Audit: 0 flagged pages</text>
+  <text x="572" y="294" fill="#c7d2e4" font-family="ui-monospace,Consolas,monospace" font-size="11.5">12-hard-page avg: 2.90s/p · 0 loops</text>
+</svg>

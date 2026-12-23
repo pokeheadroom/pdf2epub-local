@@ -1,4 +1,18 @@
-# Known Issues, v1.1.0 Verification & Remaining Roadmap
+# Known Issues, v2.0.0 Verification & Remaining Roadmap
+
+## v2.0.0 Release Summary
+
+- **`v2.0.0` verified (`84/84` unit tests passing):** Promotes **`ggml-org/GLM-OCR-GGUF` (`Q8_0`, `1.37 GB`, MIT)** to the default local Vision-LLM engine for photographed book folders and low-readability scans, sharing the existing loopback `llama.cpp` server binary alongside optional `PaddleOCR-VL-1.6-GGUF` (`1.73 GB`, Apache-2.0).
+  - **Full 139-photo benchmark (same input set):**
+    - `GLM-OCR Q8_0` whole-page: **`382.4s` (`2.75s/p`)**, **`0 / 139` loops (`0` retries, `0` pages `> 6s`, `0` empty)**, `92.43%` body dictionary hit (`≥ 40w` pages), `37,719` non-loop 136p words (`-0.28%` vs Paddle `37,824`), **`8` chapters (`Bibliografía`)**, **`75` footnotes / `57` linked (`76.0%`, IDs `1–90`, `0` false positives)**, `0.30 MB` EPUB, `Text Audit 0/0`, **W3C EPUBCheck `5.4.0` `PASS (0F/0E/0W)`**.
+    - Compared to raw `PaddleOCR-VL-1.6` whole-page (`383.3s`, `3/139` loops on `p. 2, 6, 139`, `38/35` FN) and Classic `v1.0.2` (`515.0s`, `48/4` FN, `0.40 MB`).
+  - **12-hard-page benchmark (`PP-DocLayoutV3` 2-stage vs whole-page):**
+    - `GLM-OCR` whole-page won on speed (`34.75s`, `2.90s/p`), `0/12` loops, zero boundary duplication/clipping, clean Spanish spelling (`ciudades`, `Gobernación`, `fierro viejo`), clean ASCII URLs, and complete footnotes (`21`, `22`, `35`).
+    - Why `PP-DocLayoutV3` was kept as an optional filter/figure segmenter rather than a hard paragraph cropper for single-column photos: skewed/curved phone photos cause axis-aligned paragraph boxes to slice straight across boundary lines (causing duplicates with `pad=10` or clipped lines with midpoint slicing).
+  - **Open edge cases / future roadmap (deferred intentionally):**
+    - **Handwritten math-doodle pages:** Minor formula hiccups occur on end-of-book handwritten scratchwork posters, though surrounding prose stays coherent with zero runaway loops.
+    - **Hybrid multi-model coherence arbitration:** Running both `GLM-OCR` and `PaddleOCR-VL-1.6` on flagged edge pages and picking the highest-coherence candidate (e.g., recovering a single omitted footnote like `p. 81` `[57]`) is deferred to a future release.
+    - **Windows installer:** Ships as portable `.zip` with zero bundled `.onnx`/`.gguf` weights; `.msi`/NSIS installers are not built yet in this repository.
 
 ## v1.1.0 Release Summary
 

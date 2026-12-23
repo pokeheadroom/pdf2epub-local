@@ -13,8 +13,8 @@
     <div class="brand">
       <img class="logo-mark" src="/static/favicon.svg" alt="pdf2epub-local" width="34" height="34" />
       <div>
-        <div class="brand-name">pdf2epub-local <span class="pill ver">v1.1.0</span></div>
-        <div class="brand-sub">Offline-First · Local OCR &amp; Optional PaddleOCR-VL-1.6 · Permissive EPUB3</div>
+        <div class="brand-name">pdf2epub-local <span class="pill ver">v2.0.0</span></div>
+        <div class="brand-sub">Offline-First · Local GLM-OCR &amp; Tesseract/RapidOCR · Permissive EPUB3</div>
       </div>
     </div>
     <nav class="tabs" role="tablist">
@@ -47,6 +47,7 @@
       </div>
 
       <div id="queue-audit-feedback" class="card hidden"></div>
+      <div id="vlm-rec-banner" class="card rec-banner hidden"></div>
       <div id="queue-preflight-card" class="card hidden"></div>
       <div id="manual-epub-row" class="card manual-row hidden">
         <input type="text" id="manual-epub-input" placeholder="Paste full path to an .epub file to audit for spaced letters / duplicate bigrams..." />
@@ -72,9 +73,10 @@
           </select>
         </label>
         <label>Engine
-          <select id="opt-engine" title="Photo/image-folder OCR engine (auto prefers PaddleOCR-VL-1.6 when installed)">
-            <option value="auto" selected>auto</option>
-            <option value="vlm">vlm (PaddleOCR-VL-1.6)</option>
+          <select id="opt-engine" title="Photo/low-readability OCR engine (auto defaults to GLM-OCR Q8_0 and prompts when missing)">
+            <option value="auto" selected>auto (GLM-OCR recommended)</option>
+            <option value="glm-ocr">glm-ocr (1.37 GB · MIT)</option>
+            <option value="paddle-vl">paddle-vl (PaddleOCR-VL-1.6)</option>
             <option value="classic">classic (Tesseract+RapidOCR)</option>
           </select>
         </label>
@@ -270,8 +272,9 @@
         </div>
         <div class="btn-group">
           <button id="btn-ts-refresh" class="btn">Verify Hashes</button>
-          <button id="btn-ts-download-vlm" class="btn">Fetch Optional VLM (CUDA)</button>
-          <button id="btn-ts-download" class="btn accent">Fetch Missing Core Toolset</button>
+          <button id="btn-ts-download-vlm" class="btn accent">Fetch Optional GLM-OCR (CUDA)</button>
+          <button id="btn-ts-download-paddle" class="btn">Fetch PaddleOCR-VL</button>
+          <button id="btn-ts-download" class="btn">Fetch Missing Core Toolset</button>
         </div>
       </div>
 
@@ -329,6 +332,18 @@
       </div>
     </section>
   </main>
+
+  <div id="vlm-rec-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="vlm-modal-title">
+    <div class="modal-card card">
+      <div id="vlm-modal-title" class="section-title">Recommended: Use Local GLM-OCR Q8_0 (MIT)</div>
+      <p id="vlm-modal-body" class="muted" style="margin:6px 0 14px;line-height:1.5;"></p>
+      <div class="btn-group" style="justify-content:flex-end;">
+        <button id="btn-vlm-modal-cancel" class="btn ghost">Cancel</button>
+        <button id="btn-vlm-modal-classic" class="btn">Continue with Classic OCR</button>
+        <button id="btn-vlm-modal-fetch" class="btn accent">Fetch GLM-OCR (1.37 GB)</button>
+      </div>
+    </div>
+  </div>
 
   <script src="/static/app.js"></script>
 </body>

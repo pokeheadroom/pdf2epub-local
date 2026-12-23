@@ -382,9 +382,10 @@ def convert_image_folder_to_epub(
 ) -> dict[str, Any]:
     """Convert a folder of scanned/photographed book pages into a validated EPUB3.
 
-    When `ocr_engine == "vlm"` (or `ocr_engine == "auto"` and PaddleOCR-VL-1.6-GGUF
-    assets are installed in the managed toolset), uses local PaddleOCR-VL-1.6 via
-    loopback `llama-server` as the primary OCR engine with automatic anti-loop fallback.
+    When `ocr_engine` is `"auto"`, `"vlm"`, `"glm-ocr"`, or `"paddle-vl"` and matching local
+    GGUF assets are installed in the managed toolset, uses loopback `llama-server` with
+    **GLM-OCR Q8_0 (MIT)** as the default engine (and `PaddleOCR-VL-1.6` as an optional alternative)
+    plus automatic 3-tier anti-loop fallback.
     """
     folder_path = Path(folder_path)
     out_epub = Path(out_epub)
@@ -398,10 +399,20 @@ def convert_image_folder_to_epub(
         )
 
     engine_choice = (ocr_engine or "auto").strip().lower()
-    if engine_choice in ("auto", "vlm"):
-        from .vlm_ocr import convert_images_with_vlm_to_epub, is_paddleocr_vl_available
+    if engine_choice in ("auto", "vlm", "glm-ocr", "paddle-vl"):
+        from .vlm_ocr import (
+            convert_images_with_vlm_to_epub,
+            is_vlm_available,
+            resolve_default_vlm_engine,
+        )
 
-        if is_paddleocr_vl_available(toolset_dir):
+        target_eng: str | None
+        if engine_choice in ("glm-ocr", "paddle-vl"):
+            target_eng = engine_choice if is_vlm_available(engine_choice, toolset_dir) else None
+        else:
+            target_eng = resolve_default_vlm_engine(toolset_dir)
+
+        if target_eng is not None:
             return convert_images_with_vlm_to_epub(
                 folder_path,
                 out_epub,
@@ -416,14 +427,22 @@ def convert_image_folder_to_epub(
                 toolset_dir=toolset_dir,
                 redact_paths=redact_paths,
                 recursive=recursive,
+                vlm_engine=target_eng,
             )
-        if engine_choice == "vlm":
+        if engine_choice in ("vlm", "glm-ocr", "paddle-vl"):
+            req_name = "GLM-OCR Q8_0" if engine_choice in ("vlm", "glm-ocr") else "PaddleOCR-VL-1.6"
+            vlm_flag = "paddle-vl" if engine_choice == "paddle-vl" else "glm-ocr"
             raise FileNotFoundError(
-                "PaddleOCR-VL-1.6-GGUF assets not found in toolset. "
-                "Download them in Tab 3 (Toolset & Models) or run `pdf2epub-local setup --include-vlm`, "
+                f"{req_name} assets not found in toolset. "
+                f"Download them in Tab 3 (Toolset & Models) or run `pdf2epub-local setup --include-vlm --vlm-model {vlm_flag}`, "
                 "or pass --ocr-engine classic."
             )
-        print("  [Photo] PaddleOCR-VL-1.6 not installed — falling back to classic Tesseract + RapidOCR consensus.", flush=True)
+        print(
+            "  [Recommendation] Image folder detected — local GLM-OCR Q8_0 (1.37 GB, MIT) is strongly recommended "
+            "for photographed pages (run `pdf2epub-local setup --include-vlm` or fetch in GUI Tab 3). "
+            "Falling back to classic Tesseract + RapidOCR consensus.",
+            flush=True,
+        )
 
     n_workers = workers if workers is not None else max(1, min(8, (os.cpu_count() or 4) - 2))
     prep_dir = work_dir / "image_folder_pages"

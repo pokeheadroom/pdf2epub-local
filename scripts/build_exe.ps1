@@ -1,6 +1,6 @@
 param(
     [string]$PythonExe = "python",
-    [string]$Version = "1.1.0"
+    [string]$Version = "2.0.0"
 )
 $ErrorActionPreference = "Stop"
 
@@ -9,7 +9,7 @@ $DistDir = Join-Path $Root "dist"
 $BuildDir = Join-Path $Root "build_exe"
 $Spec = Join-Path $Root "packaging\pdf2epub_local.spec"
 
-Write-Host "Building pdf2epub-local-gui v$Version (zero bundled ONNX weights)..."
+Write-Host "Building pdf2epub-local-gui v$Version (zero bundled ONNX/GGUF weights)..."
 & $PythonExe -m PyInstaller --noconfirm --clean --distpath $DistDir --workpath $BuildDir $Spec
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -17,10 +17,10 @@ $AppDir = Join-Path $DistDir "pdf2epub-local-win-x64"
 Set-Content -Path (Join-Path $AppDir ".portable") -Value "portable" -Encoding ascii
 Copy-Item (Join-Path $Root "LICENSE"), (Join-Path $Root "NOTICE.md"), (Join-Path $Root "README.md"), (Join-Path $Root "scripts\fetch_deps.bat") $AppDir -Force
 
-# Sanity guard: verify zero .onnx weights slipped into the frozen bundle
-$OnnxHits = Get-ChildItem $AppDir -Recurse -Filter "*.onnx" -ErrorAction SilentlyContinue
-if ($OnnxHits) {
-    Write-Error "Unexpected ONNX weights found in bundle: $($OnnxHits.FullName -join ', ')"
+# Sanity guard: verify zero .onnx or .gguf weights slipped into the frozen bundle
+$WeightHits = Get-ChildItem $AppDir -Recurse -Include "*.onnx","*.gguf" -ErrorAction SilentlyContinue
+if ($WeightHits) {
+    Write-Error "Unexpected model weights found in bundle: $($WeightHits.FullName -join ', ')"
     exit 1
 }
 

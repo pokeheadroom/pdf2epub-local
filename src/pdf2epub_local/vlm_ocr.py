@@ -1,9 +1,14 @@
-"""Optional local Vision-LLM OCR backend using PaddleOCR-VL-1.6-GGUF via llama-server.
+"""Optional local Vision-LLM OCR backend via llama-server (loopback-only).
 
-Runs strictly on loopback (127.0.0.1) with zero cloud APIs and Apache-2.0 weights.
+Supports two permissive local GGUF engines sharing the exact same llama.cpp binary:
+  - ``glm-ocr`` (**default in v2.0.0**): ggml-org/GLM-OCR-GGUF (Q8_0, 1.37 GB, MIT)
+    — 0% loop rate on the 139-page photographed-book benchmark, fast, clean Spanish & footnotes.
+  - ``paddle-vl`` (alternative): PaddlePaddle/PaddleOCR-VL-1.6-GGUF (1.73 GB, Apache-2.0)
+
+Runs strictly on loopback (127.0.0.1) with zero cloud APIs.
 Includes deterministic post-processing and a 3-tier anti-loop recovery ladder:
-  1. Raw EXIF-oriented photo -> PaddleOCR-VL-1.6 (temp=0.0, repeat_penalty=1.08)
-  2. Gentle illumination-flattened photo -> PaddleOCR-VL-1.6 (temp=0.15, repeat_penalty=1.22)
+  1. Raw EXIF-oriented photo -> VLM (temp=0.0, repeat_penalty=1.08)
+  2. Gentle illumination-flattened photo -> VLM (temp=0.15, repeat_penalty=1.22)
   3. Non-autoregressive RapidOCR Latin PP-OCRv5 (or Tesseract) fallback for that page
 """
 
@@ -21,6 +26,7 @@ import socket
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.request
 from collections import Counter
 from pathlib import Path
@@ -142,25 +148,24 @@ def _pick_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def locate_paddleocr_vl_assets(toolset_dir: Path | None = None) -> dict[str, Path | None]:
-    """Find llama-server binary and PaddleOCR-VL-1.6-GGUF files inside managed toolset."""
-    from .bootstrap import get_default_toolset_dir
-
-    td = toolset_dir or get_default_toolset_dir()
+def _locate_llama_server(toolset_dir: Path) -> Path | None:
     exe_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
-    llama_exe: Path | None = None
-    llama_dir = td / "llama"
+    llama_dir = toolset_dir / "llama"
     if llama_dir.exists():
         for cand in sorted(llama_dir.rglob(exe_name)):
             if cand.is_file():
-                llama_exe = cand
-                break
-    if llama_exe is None:
-        sys_exe = shutil.which("llama-server")
-        if sys_exe:
-            llama_exe = Path(sys_exe)
+                return cand
+    sys_exe = shutil.which("llama-server")
+    return Path(sys_exe) if sys_exe else None
 
-    model_dir = td / "models" / "paddleocr_vl_16"
+
+def locate_glm_ocr_assets(toolset_dir: Path | None = None) -> dict[str, Path | None]:
+    """Find llama-server binary and GLM-OCR-Q8_0 GGUF files inside managed toolset."""
+    from .bootstrap import get_default_toolset_dir
+
+    td = toolset_dir or get_default_toolset_dir()
+    model_dir = td / "models" / "glm_ocr"
+
     def _find(fname: str) -> Path | None:
         for base in (model_dir, td / "models"):
             p = base / fname
@@ -169,11 +174,45 @@ def locate_paddleocr_vl_assets(toolset_dir: Path | None = None) -> dict[str, Pat
         return None
 
     return {
-        "llama_server": llama_exe,
+        "llama_server": _locate_llama_server(td),
+        "model": _find("GLM-OCR-Q8_0.gguf"),
+        "mmproj": _find("mmproj-GLM-OCR-Q8_0.gguf"),
+        "chat_template": None,
+    }
+
+
+def locate_paddleocr_vl_assets(toolset_dir: Path | None = None) -> dict[str, Path | None]:
+    """Find llama-server binary and PaddleOCR-VL-1.6-GGUF files inside managed toolset."""
+    from .bootstrap import get_default_toolset_dir
+
+    td = toolset_dir or get_default_toolset_dir()
+    model_dir = td / "models" / "paddleocr_vl_16"
+
+    def _find(fname: str) -> Path | None:
+        for base in (model_dir, td / "models"):
+            p = base / fname
+            if p.is_file():
+                return p
+        return None
+
+    return {
+        "llama_server": _locate_llama_server(td),
         "model": _find("PaddleOCR-VL-1.6-GGUF.gguf"),
         "mmproj": _find("PaddleOCR-VL-1.6-GGUF-mmproj.gguf"),
         "chat_template": _find("chat_template.jinja"),
     }
+
+
+def locate_vlm_assets(engine: str = "glm-ocr", toolset_dir: Path | None = None) -> dict[str, Path | None]:
+    eng = (engine or "glm-ocr").strip().lower()
+    if eng == "paddle-vl":
+        return locate_paddleocr_vl_assets(toolset_dir)
+    return locate_glm_ocr_assets(toolset_dir)
+
+
+def is_glm_ocr_available(toolset_dir: Path | None = None) -> bool:
+    assets = locate_glm_ocr_assets(toolset_dir)
+    return all(assets[k] is not None for k in ("llama_server", "model", "mmproj"))
 
 
 def is_paddleocr_vl_available(toolset_dir: Path | None = None) -> bool:
@@ -181,19 +220,120 @@ def is_paddleocr_vl_available(toolset_dir: Path | None = None) -> bool:
     return all(assets[k] is not None for k in ("llama_server", "model", "mmproj", "chat_template"))
 
 
-class PaddleOcrVlServer:
-    """Managed loopback-only llama-server subprocess for PaddleOCR-VL-1.6-GGUF."""
+def resolve_default_vlm_engine(toolset_dir: Path | None = None) -> str | None:
+    """Return preferred installed local VLM engine (`glm-ocr` default, else `paddle-vl`, else None)."""
+    if is_glm_ocr_available(toolset_dir):
+        return "glm-ocr"
+    if is_paddleocr_vl_available(toolset_dir):
+        return "paddle-vl"
+    return None
+
+
+def is_vlm_available(engine: str = "auto", toolset_dir: Path | None = None) -> bool:
+    eng = (engine or "auto").strip().lower()
+    if eng == "glm-ocr":
+        return is_glm_ocr_available(toolset_dir)
+    if eng == "paddle-vl":
+        return is_paddleocr_vl_available(toolset_dir)
+    return resolve_default_vlm_engine(toolset_dir) is not None
+
+
+def assess_vlm_recommendation(
+    *,
+    input_kind: str = "pdf",
+    preflight: dict[str, Any] | None = None,
+    avg_ocr_conf: float | None = None,
+    toolset_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Return structured recommendation indicating whether GLM-OCR would greatly benefit this work."""
+    glm_ok = is_glm_ocr_available(toolset_dir)
+    signals: list[str] = []
+    level = "none"
+    reason = "Born-digital text is crisp; classic native extraction is fastest and lossless."
+
+    if input_kind == "image_folder":
+        level = "strong"
+        signals.append("photographed_image_folder")
+        reason = (
+            "Photographed or image-folder pages detected — local GLM-OCR Q8_0 (1.37 GB, MIT) "
+            "avoids severe lighting/skew OCR errors, keeps 0% loop rate, and captures footnotes cleanly."
+        )
+    elif preflight:
+        bd_pct = float(preflight.get("born_digital_pct", 100.0))
+        ocr_est = int(preflight.get("ocr_needed_pages_est", 0))
+        n_pages = max(1, int(preflight.get("n_pages", 1)))
+        arch = str(preflight.get("archetype", ""))
+        spacing_pgs = preflight.get("spacing_anomaly_sample_pages") or []
+        if bd_pct < 35.0 and ocr_est >= 5:
+            level = "strong"
+            signals.append(f"low_embedded_text ({bd_pct:.1f}% born-digital)")
+            if arch == "visual_photo_book":
+                signals.append("visual_photo_book")
+            reason = (
+                f"Mostly scanned/photographed document ({ocr_est}/{n_pages} pages need OCR) — "
+                "local GLM-OCR Q8_0 (1.37 GB, MIT) is strongly recommended over CPU OCR alone."
+            )
+        elif bd_pct < 70.0 and ocr_est >= 15:
+            level = "optional"
+            signals.append(f"mixed_scans ({ocr_est}/{n_pages} pages need OCR)")
+            reason = (
+                f"Mixed document with {ocr_est} scanned pages — GLM-OCR Q8_0 (MIT) can improve "
+                "hard or faded pages."
+            )
+        elif spacing_pgs and len(spacing_pgs) >= 3:
+            level = "optional"
+            signals.append(f"spacing_anomalies ({len(spacing_pgs)} sampled pp.)")
+            reason = "Spacing anomalies detected on sampled pages; GLM-OCR is optional if OCR fallback struggles."
+
+    if avg_ocr_conf is not None and avg_ocr_conf < 76.0:
+        level = "strong"
+        signals.append(f"low_ocr_confidence ({avg_ocr_conf:.1f}%)")
+        reason = (
+            f"Low OCR readability detected (avg conf {avg_ocr_conf:.1f}%) — "
+            "switching to local GLM-OCR Q8_0 (1.37 GB, MIT) is strongly recommended."
+        )
+
+    if level == "strong":
+        hint = (
+            "Recommended: GLM-OCR is installed and will be used by default under Auto."
+            if glm_ok
+            else "Run `pdf2epub-local setup --include-vlm` or click 'Fetch Optional GLM-OCR (CUDA)' in GUI Tab 3."
+        )
+    elif level == "optional":
+        hint = (
+            "GLM-OCR is installed (select --ocr-engine glm-ocr or auto)."
+            if glm_ok
+            else "Optional: install GLM-OCR via `pdf2epub-local setup --include-vlm`."
+        )
+    else:
+        hint = ""
+
+    return {
+        "recommended": level == "strong",
+        "level": level,
+        "engine": "glm-ocr",
+        "installed": glm_ok,
+        "signals": signals,
+        "reason": reason,
+        "action_hint": hint,
+    }
+
+
+class LocalVlmOcrServer:
+    """Managed loopback-only llama-server subprocess for GLM-OCR or PaddleOCR-VL-1.6."""
 
     def __init__(
         self,
         assets: dict[str, Path | None],
         *,
+        engine: str = "glm-ocr",
         port: int | None = None,
         ctx_size: int = 8192,
         n_gpu_layers: int = 99,
         log_path: Path | None = None,
     ) -> None:
         self.assets = assets
+        self.engine = (engine or "glm-ocr").strip().lower()
         self.port = port or _pick_free_port()
         self.ctx_size = ctx_size
         self.n_gpu_layers = n_gpu_layers
@@ -202,13 +342,15 @@ class PaddleOcrVlServer:
         self._proc: subprocess.Popen[bytes] | None = None
         self._log_fh: Any = None
 
-    def __enter__(self) -> "PaddleOcrVlServer":
+    def __enter__(self) -> "LocalVlmOcrServer":
         llama_exe = self.assets["llama_server"]
         model = self.assets["model"]
         mmproj = self.assets["mmproj"]
-        jinja = self.assets["chat_template"]
-        if not (llama_exe and model and mmproj and jinja):
-            raise FileNotFoundError("Missing PaddleOCR-VL-1.6-GGUF or llama-server assets in toolset.")
+        jinja = self.assets.get("chat_template")
+        if not (llama_exe and model and mmproj):
+            raise FileNotFoundError(f"Missing {self.engine} GGUF or llama-server assets in toolset.")
+        if self.engine == "paddle-vl" and not jinja:
+            raise FileNotFoundError("Missing chat_template.jinja required for PaddleOCR-VL-1.6.")
 
         cmd = [
             str(llama_exe),
@@ -218,12 +360,12 @@ class PaddleOcrVlServer:
             "--port", str(self.port),
             "-c", str(self.ctx_size),
             "-ngl", str(self.n_gpu_layers),
-            "--jinja",
-            "--chat-template-file", str(jinja),
             "--temp", "0",
             "--repeat-penalty", "1.08",
             "--repeat-last-n", "96",
         ]
+        if self.engine == "paddle-vl" and jinja:
+            cmd.extend(["--jinja", "--chat-template-file", str(jinja)])
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         if self.log_path is not None:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -274,15 +416,17 @@ class PaddleOcrVlServer:
         self,
         img_jpeg_bytes: bytes,
         *,
-        prompt: str = "OCR:",
+        prompt: str | None = None,
         temperature: float = 0.0,
         repeat_penalty: float = 1.08,
         repeat_last_n: int = 96,
         max_tokens: int = 1536,
     ) -> tuple[str, float]:
+        eff_prompt = prompt if prompt is not None else ("Text Recognition:" if self.engine == "glm-ocr" else "OCR:")
+        model_id = "glm-ocr" if self.engine == "glm-ocr" else "paddleocr-vl-1.6"
         b64 = base64.b64encode(img_jpeg_bytes).decode("ascii")
         payload = {
-            "model": "paddleocr-vl-1.6",
+            "model": model_id,
             "temperature": temperature,
             "repeat_penalty": repeat_penalty,
             "repeat_last_n": repeat_last_n,
@@ -292,7 +436,7 @@ class PaddleOcrVlServer:
                     "role": "user",
                     "content": [
                         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                        {"type": "text", "text": prompt},
+                        {"type": "text", "text": eff_prompt},
                     ],
                 }
             ],
@@ -307,6 +451,9 @@ class PaddleOcrVlServer:
             data = json.loads(r.read().decode("utf-8"))
         txt = str(data["choices"][0]["message"]["content"] or "")
         return txt, time.time() - t0
+
+
+PaddleOcrVlServer = LocalVlmOcrServer
 
 
 def _encode_pil_jpeg(im: Image.Image, max_long_edge: int = 1600, quality: int = 90) -> bytes:
@@ -388,6 +535,25 @@ def _strip_running_header_and_folio(
             body.pop(0)
             removed += 1
             continue
+        # Same-line "<folio> <running header>" or "<running header> <folio>" (common in GLM-OCR)
+        m_fh = re.match(r"^(\d{1,4}|[ivxlcdmIVXLCDM]{1,6})\s+(.{4,80})$", head)
+        if m_fh:
+            rh_cand = re.sub(r"\s+", " ", re.sub(r"[^a-záéíóúüñ\s]+", " ", m_fh.group(2).lower())).strip()
+            if rh_cand in repeated_header_norms:
+                if m_fh.group(1).isdigit() and folio is None:
+                    folio = int(m_fh.group(1))
+                body.pop(0)
+                removed += 1
+                continue
+        m_hf = re.match(r"^(.{4,80}?)\s+(\d{1,4})$", head)
+        if m_hf:
+            rh_cand = re.sub(r"\s+", " ", re.sub(r"[^a-záéíóúüñ\s]+", " ", m_hf.group(1).lower())).strip()
+            if rh_cand in repeated_header_norms:
+                if folio is None:
+                    folio = int(m_hf.group(2))
+                body.pop(0)
+                removed += 1
+                continue
         head_norm = re.sub(r"\s+", " ", re.sub(r"[^a-záéíóúüñ\s]+", " ", head.lower())).strip()
         if head_norm in repeated_header_norms and len(head) <= 85:
             body.pop(0)
@@ -397,7 +563,6 @@ def _strip_running_header_and_folio(
         stripped_inline = False
         for rh in repeated_header_norms:
             if len(rh) >= 12 and head_norm.startswith(rh + " ") and len(head) > len(rh) + 12:
-                # Find approximate cut index after matching token count
                 n_rh_words = len(rh.split())
                 parts = head.split()
                 if len(parts) > n_rh_words:
@@ -438,24 +603,155 @@ def _is_vlm_chapter_heading(block: str) -> tuple[bool, str]:
     return False, ""
 
 
+_BIB_NOTE_RE = re.compile(
+    r"(?:p\.|pp\.|op\.\s*cit\.|ib[ií]d|consultado|https?://|La\s+Jornada|Proceso|Planeta|Siglo\s+XXI|"
+    r"México|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre|\b(?:19|20)\d{2}\b)",
+    re.I,
+)
+
+
+def _split_inline_merged_notes(lbl: str, text: str) -> list[tuple[str, str]]:
+    """Split footnotes merged on one line (e.g., '...p. 302. 86 Por su carácter...')."""
+    base_num = int(lbl) if lbl.isdigit() else 0
+    parts = re.split(r"(?<=[.;])\s+(?=\d{1,3}\s+[A-ZÁÉÍÓÚÑ\"“«(\[])", text)
+    if len(parts) <= 1:
+        return [(lbl, text.strip())]
+    out: list[tuple[str, str]] = [(lbl, parts[0].strip())]
+    for chunk in parts[1:]:
+        m = re.match(r"^(\d{1,3})\s+(.+)$", chunk.strip(), re.S)
+        if m and base_num and base_num < int(m.group(1)) <= base_num + 5:
+            base_num = int(m.group(1))
+            out.append((m.group(1), m.group(2).strip()))
+        else:
+            prev_l, prev_t = out[-1]
+            out[-1] = (prev_l, f"{prev_t} {chunk.strip()}")
+    return out
+
+
+def split_vlm_body_and_footnotes(blocks: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
+    """Separate body paragraphs from trailing footnotes (superscript or GLM-OCR plain ASCII)."""
+    body = list(blocks)
+    fns_rev: list[tuple[str, str]] = []
+
+    while body:
+        blk = body[-1].strip()
+        if not blk:
+            body.pop()
+            continue
+        lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+        if not lines:
+            body.pop()
+            continue
+
+        # 1. Unicode superscript-led footnote block
+        if re.match(r"^[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}\s+", lines[0]):
+            cur_fns: list[tuple[str, str]] = []
+            for ln in lines:
+                m_sup = re.match(r"^([⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})\s+(.+)$", ln)
+                if m_sup:
+                    cur_fns.extend(_split_inline_merged_notes(m_sup.group(1).translate(_SUP_TO_ASCII), m_sup.group(2).strip()))
+                elif cur_fns:
+                    pl, pt = cur_fns[-1]
+                    cur_fns[-1] = (pl, f"{pt} {ln}")
+            if cur_fns:
+                body.pop()
+                fns_rev.extend(reversed(cur_fns))
+                continue
+
+        # 2. Plain ASCII footnote block emitted by GLM-OCR (supports single-newline multi-note blocks)
+        parsed: list[tuple[str, str]] = []
+        valid_tail = True
+        for ln in lines:
+            m_asc = re.match(r"^(\d{1,3})\s+([A-ZÁÉÍÓÚÑ\"“«(\[][^\n]{6,})$", ln)
+            if m_asc:
+                num = int(m_asc.group(1))
+                rest = m_asc.group(2).strip()
+                if not (1 <= num <= 250) or re.match(r"^(?:de|en|del|al|por|para|años|días|meses|horas|personas|millones|ciento)\b", rest, re.I):
+                    if parsed:
+                        pl, pt = parsed[-1]
+                        parsed[-1] = (pl, f"{pt} {ln}")
+                        continue
+                    valid_tail = False
+                    break
+                parsed.extend(_split_inline_merged_notes(str(num), rest))
+            elif parsed:
+                pl, pt = parsed[-1]
+                parsed[-1] = (pl, f"{pt} {ln}")
+            else:
+                valid_tail = False
+                break
+
+        if valid_tail and parsed and body[:-1]:
+            earlier = "\n".join(body[:-1])
+            any_supported = False
+            for lbl, ftxt in parsed:
+                inline_pat = re.compile(rf"(?:[.,;:!?\"”»’)\]]|[⁰¹²³⁴⁵⁶⁷⁸⁹])\s*(?:\[{re.escape(lbl)}\]|{re.escape(lbl)})(?![\d.,/%])")
+                if _BIB_NOTE_RE.search(ftxt) or inline_pat.search(earlier):
+                    any_supported = True
+                    break
+            if any_supported:
+                body.pop()
+                fns_rev.extend(reversed(parsed))
+                continue
+        break
+
+    fns_rev.reverse()
+    return body, fns_rev
+
+
 def _render_para_with_sup_links(
     text: str,
     pno: int,
     fn_labels: set[str],
     linked: set[tuple[int, str]],
 ) -> str:
-    out: list[str] = []
-    pos = 0
+    if not fn_labels:
+        return _esc(text)
+    spans: list[tuple[int, int, str]] = []
+    matched_lbls: set[str] = set()
+
+    # 1. Unicode superscript callouts
     for m in re.finditer(r"([⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})", text):
         lbl = m.group(1).translate(_SUP_TO_ASCII)
-        if lbl in fn_labels and (pno, lbl) not in linked:
-            out.append(_esc(text[pos : m.start()]))
-            out.append(
-                f'<a class="noteref" id="fnref-{pno}-{_esc(lbl)}" epub:type="noteref" '
-                f'href="#fn-{pno}-{_esc(lbl)}"><sup>{_esc(lbl)}</sup></a>'
-            )
-            linked.add((pno, lbl))
-            pos = m.end()
+        if lbl in fn_labels and (pno, lbl) not in linked and lbl not in matched_lbls:
+            spans.append((m.start(), m.end(), lbl))
+            matched_lbls.add(lbl)
+
+    # 2. Plain ASCII / bracketed callouts from GLM-OCR (e.g. 'confusión.21', 'gobierno". 35', 'indígenas”.[57]')
+    if len(matched_lbls) < len(fn_labels):
+        for lbl in sorted(fn_labels, key=lambda s: int(s)):
+            if (pno, lbl) in linked or lbl in matched_lbls:
+                continue
+            pat_br = re.compile(rf"\[{re.escape(lbl)}\]")
+            mb = pat_br.search(text)
+            if mb and not any(not (mb.end() <= a or mb.start() >= b) for a, b, _ in spans):
+                spans.append((mb.start(), mb.end(), lbl))
+                matched_lbls.add(lbl)
+                continue
+            pat = re.compile(rf"(?<=[.,;:!?\"”»’)\]])(\s{{0,2}})({re.escape(lbl)})(?=$|[\s.,;:!?\"”»’)\]])")
+            for m in pat.finditer(text):
+                st, en = m.start(2), m.end(2)
+                if any(not (en <= a or st >= b) for a, b, _ in spans):
+                    continue
+                if re.match(r"^\d", text[en : en + 4]):
+                    continue
+                spans.append((st, en, lbl))
+                matched_lbls.add(lbl)
+                break
+
+    if not spans:
+        return _esc(text)
+    spans.sort(key=lambda x: x[0])
+    out: list[str] = []
+    pos = 0
+    for st, en, lbl in spans:
+        out.append(_esc(text[pos:st]))
+        out.append(
+            f'<a class="noteref" id="fnref-{pno}-{_esc(lbl)}" epub:type="noteref" '
+            f'href="#fn-{pno}-{_esc(lbl)}"><sup>{_esc(lbl)}</sup></a>'
+        )
+        linked.add((pno, lbl))
+        pos = en
     out.append(_esc(text[pos:]))
     return "".join(out)
 
@@ -475,9 +771,10 @@ def convert_images_with_vlm_to_epub(
     toolset_dir: Path | None = None,
     redact_paths: bool = True,
     recursive: bool = False,
+    vlm_engine: str = "auto",
 ) -> dict[str, Any]:
-    """Convert a folder of photographed/scanned book pages using PaddleOCR-VL-1.6-GGUF."""
-    from .image_folder import assemble_images_to_pdf, discover_images, preprocess_photo_page
+    """Convert a folder of photographed/scanned book pages using local GLM-OCR (default) or PaddleOCR-VL-1.6."""
+    from .image_folder import assemble_images_to_pdf, discover_images
 
     t0 = time.time()
     folder_path = Path(folder_path)
@@ -490,14 +787,22 @@ def convert_images_with_vlm_to_epub(
     if not img_list:
         raise ValueError(f"No supported images found in {folder_path.name}")
 
-    assets_paths = locate_paddleocr_vl_assets(toolset_dir)
-    if not all(assets_paths[k] is not None for k in ("llama_server", "model", "mmproj", "chat_template")):
+    req_eng = (vlm_engine or "auto").strip().lower()
+    if req_eng in ("auto", "vlm"):
+        eff_eng = resolve_default_vlm_engine(toolset_dir) or "glm-ocr"
+    else:
+        eff_eng = req_eng
+    assets_paths = locate_vlm_assets(eff_eng, toolset_dir)
+    needed_keys = ("llama_server", "model", "mmproj", "chat_template") if eff_eng == "paddle-vl" else ("llama_server", "model", "mmproj")
+    if not all(assets_paths.get(k) is not None for k in needed_keys):
         raise FileNotFoundError(
-            "PaddleOCR-VL-1.6-GGUF assets missing from toolset. Download them in Tab 3 (Toolset & Models) or use --ocr-engine classic."
+            f"{eff_eng} assets missing from toolset. Download them in Tab 3 (Toolset & Models) or use --ocr-engine classic."
         )
+    eng_label = "GLM-OCR-Q8_0" if eff_eng == "glm-ocr" else "PaddleOCR-VL-1.6"
+    eng_tag = "glm_ocr_q8" if eff_eng == "glm-ocr" else "paddleocr_vl_1.6"
 
     normalizer = SpanishNormalizer(enable_symspell=True)
-    print(f"\n=== pdf2epub-local (PaddleOCR-VL-1.6): {folder_path.name} ({len(img_list)} images) ===", flush=True)
+    print(f"\n=== pdf2epub-local ({eng_label}): {folder_path.name} ({len(img_list)} images) ===", flush=True)
 
     # Filter blanks using lightweight grayscale check (no destructive clipping)
     kept_imgs: list[Path] = []
@@ -529,8 +834,8 @@ def convert_images_with_vlm_to_epub(
     cache_jsonl = work_dir / "vlm_cache.jsonl"
     cache_meta = work_dir / "vlm_cache.meta.json"
     cur_fp = {
-        "engine": "paddleocr-vl-1.6-gguf",
-        "ver": "1.1.0",
+        "engine": eff_eng,
+        "ver": "2.0.0",
         "count": len(kept_imgs),
         "names_sha256": hashlib.sha256("\n".join(p.name for p in kept_imgs).encode("utf-8")).hexdigest()[:16],
     }
@@ -556,8 +861,8 @@ def convert_images_with_vlm_to_epub(
     todo = [i for i in range(1, len(kept_imgs) + 1) if i not in cached]
     recovery_events: list[dict[str, Any]] = []
     if todo:
-        print(f"  [VLM] Starting local llama-server (PaddleOCR-VL-1.6-GGUF) for {len(todo)}/{len(kept_imgs)} pages...", flush=True)
-        with PaddleOcrVlServer(assets_paths, log_path=work_dir / "llama_server.log") as srv:
+        print(f"  [VLM] Starting local llama-server ({eng_label}) for {len(todo)}/{len(kept_imgs)} pages...", flush=True)
+        with LocalVlmOcrServer(assets_paths, engine=eff_eng, log_path=work_dir / "llama_server.log") as srv:
             with cache_jsonl.open("a", encoding="utf-8") as fh:
                 for done_n, pno in enumerate(todo, start=1):
                     src_p = kept_imgs[pno - 1]
@@ -567,20 +872,20 @@ def convert_images_with_vlm_to_epub(
                             im_rgb = im_rgb.rotate(-90, expand=True)
                         raw_jpg = _encode_pil_jpeg(im_rgb, max_long_edge=1600, quality=90)
                         txt, dt = srv.ocr_image(raw_jpg, temperature=0.0, repeat_penalty=1.08, max_tokens=1536)
-                        txt = normalize_vlm_markup(txt)
-                        src_tag = "paddleocr_vl_1.6"
+                        txt = unicodedata.normalize("NFKC", normalize_vlm_markup(txt))
+                        src_tag = eng_tag
                         is_loop, reason = detect_vlm_repetition_loop(txt, normalizer)
 
                         if is_loop:
                             # Attempt 2: gentle illumination flatten + stronger repeat penalty
                             flat_jpg = _gentle_flatten_rgb_to_jpeg(im_rgb, max_long_edge=1600)
                             txt2, dt2 = srv.ocr_image(flat_jpg, temperature=0.15, repeat_penalty=1.22, repeat_last_n=128, max_tokens=1200)
-                            txt2 = normalize_vlm_markup(txt2)
+                            txt2 = unicodedata.normalize("NFKC", normalize_vlm_markup(txt2))
                             dt += dt2
                             is_loop2, reason2 = detect_vlm_repetition_loop(txt2, normalizer)
                             if not is_loop2 and txt2.strip():
                                 txt = txt2
-                                src_tag = "paddleocr_vl_1.6_flat_retry"
+                                src_tag = f"{eng_tag}_flat_retry"
                                 recovery_events.append({
                                     "pdf_page": pno,
                                     "zone": "vlm_page",
@@ -638,14 +943,7 @@ def convert_images_with_vlm_to_epub(
         raw_lines = [l.rstrip() for l in raw_txt.splitlines()]
         clean_lines, folio = _strip_running_header_and_folio(raw_lines, repeated_headers)
         blocks = [b.strip() for b in re.split(r"\n\s*\n+", "\n".join(clean_lines)) if b.strip()]
-        body_blks: list[str] = []
-        fns: list[tuple[str, str]] = []
-        for blk in blocks:
-            m_fn = re.match(r"^([⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3})\s+(.+)$", blk, re.S)
-            if m_fn:
-                fns.append((m_fn.group(1).translate(_SUP_TO_ASCII), m_fn.group(2).strip()))
-            else:
-                body_blks.append(blk)
+        body_blks, fns = split_vlm_body_and_footnotes(blocks)
         if not body_blks and not fns:
             continue
 
@@ -759,14 +1057,14 @@ def convert_images_with_vlm_to_epub(
         "kept_pages": len(kept_imgs),
         "blank_pages_skipped": len(blank_names),
         "blank_filenames": blank_names,
-        "ocr_engine": "paddleocr-vl-1.6-gguf",
+        "ocr_engine": eff_eng,
         "no_covers": no_covers,
         "assembled_dpi": dpi,
         "effective_mode": "vlm",
     }
 
     rep: dict[str, Any] = {
-        "mode": "vlm_paddleocr_vl_1.6",
+        "mode": f"vlm_{eng_tag}",
         "elapsed_s": round(time.time() - t0, 1),
         "epub": {
             "path": out_epub.name if redact_paths else str(out_epub),

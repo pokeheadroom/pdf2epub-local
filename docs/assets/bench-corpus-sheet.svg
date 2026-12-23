@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 278" width="920" height="278" role="img" aria-label="Full Reference Corpus Success Sheet across 5 book archetypes">
+  <rect width="920" height="278" rx="14" fill="#0f1217" stroke="#2c3444" stroke-width="1.5"/>
+  <text x="32" y="36" fill="#e6ebf5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="16" font-weight="700">Multi-Archetype Verification Sheet (5 Real Books · All Pass W3C EPUBCheck 5.4.0)</text>
+  <text x="32" y="55" fill="#93a0b8" font-family="system-ui,sans-serif" font-size="11">Zero copyrighted page images or source PDFs included · metrics verified against local reference corpus</text>
+
+  <!-- Table Header -->
+  <rect x="32" y="70" width="856" height="30" rx="6" fill="#1f2530"/>
+  <text x="48" y="89" fill="#93a0b8" font-family="system-ui,sans-serif" font-size="11" font-weight="700">ARCHETYPE / MODE</text>
+  <text x="278" y="89" fill="#93a0b8" font-family="system-ui,sans-serif" font-size="11" font-weight="700">PAGES</text>
+  <text x="352" y="89" fill="#93a0b8" font-family="system-ui,sans-serif" font-size="11" font-weight="700">SIZE DELTA</text>
+  <text x="488" y="89" fill="#93a0b8" font-family="system-ui,sans-serif" font-size="11" font-weight="700">HIGHLIGHTED OUTCOME</text>
+  <text x="772" y="89" fill="#93a0b8" font-family="system-ui,sans-serif" font-size="11" font-weight="700">EPUBCHECK</text>
+
+  <!-- Row 1: Born-Digital -->
+  <text x="48" y="124" fill="#e6ebf5" font-family="system-ui,sans-serif" font-size="12" font-weight="600">Born-Digital (native_separated)</text>
+  <text x="278" y="124" fill="#c7d2e4" font-family="ui-monospace,Consolas,monospace" font-size="11.5">1,689</text>
+  <text x="352" y="124" fill="#c7d2e4" font-family="ui-monospace,Consolas,monospace" font-size="11.5">5.10 → 1.86 MB</text>
+  <text x="488" y="124" fill="#7dd3fc" font-family="ui-monospace,Consolas,monospace" font-size="11">50.8s · 34 ch · 2,623 links · Audit 0/0</text>
+  <rect x="772" y="110" width="96" height="20" rx="10" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-opacity="0.5"/>
+  <text x="820" y="124" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="10.5" font-weight="700">PASS 0E/0W</text>
+  <line x1="32" y1="138" x2="888" y2="138" stroke="#2c3444" stroke-opacity="0.55"/>
+
+  <!-- Row 2: Scanned 2-col -->
+  <text x="48" y="160" fill="#e6ebf5" font-family="system-ui,sans-serif" font-size="12" font-weight="600">Scanned 2-Column + Footnotes</text>
+  <text x="278" y="160" fill="#c7d2e4" font-family="ui-monospace,Consolas,monospace" font-size="11.5">748</text>
+  <text x="352" y="160" fill="#c7d2e4" font-family="ui-monospace,Consolas,monospace" font-size="11.5">53.4 → 1.63 MB</text>
+  <text x="488" y="160" fill="#c7d2e4" font-family="ui-monospace,Consolas,monospace" font-size="11">190/201 TOC · 57/57 FN · 13 noteref</text>
+  <rect x="772" y="146" width="96" height="20" rx="10" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-opacity="0.5"/>
+  <text x="820" y="160" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="10.5" font-weight="700">PASS 0E/0W</text>
+  <line x1="32" y1="174" x2="888" y2="174" stroke="#2c3444" stroke-opacity="0.55"/>
+
+  <!-- Row 3: Scanned 1-col -->
+  <text x="48" y="196" fill="#e6ebf5" font-family="system-ui,sans-serif" font-size="12" font-weight="600">Scanned 1-Column Essay</text>
+  <text x="278" y="196" fill="#c7d2e4" font-family="ui-monospace,Consolas,monospace" font-size="11.5">482</text>
+  <text x="352" y="196" fill="#c7d2e4" font-family="ui-monospace,Consolas,monospace" font-size="11.5">34.3 → 1.02 MB</text>
+  <text x="488" y="196" fill="#c7d2e4" font-family="ui-monospace,Consolas,monospace" font-size="11">7/7 TOC · 2/2 FN · 249,268w · Audit 0/0</text>
+  <rect x="772" y="182" width="96" height="20" rx="10" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-opacity="0.5"/>
+  <text x="820" y="196" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="10.5" font-weight="700">PASS 0E/0W</text>
+  <line x1="32" y1="210" x2="888" y2="210" stroke="#2c3444" stroke-opacity="0.55"/>
+
+  <!-- Row 4: Hybrid Illustrated -->
+  <text x="48" y="232" fill="#e6ebf5" font-family="system-ui,sans-serif" font-size="12" font-weight="600">Hybrid Illustrated Photobook</text>
+  <text x="278" y="232" fill="#c7d2e4" font-family="ui-monospace,Consolas,monospace" font-size="11.5">246</text>
+  <text x="352" y="232" fill="#c7d2e4" font-family="ui-monospace,Consolas,monospace" font-size="11.5">28.4 → 22.0 MB</text>
+  <text x="488" y="232" fill="#c7d2e4" font-family="ui-monospace,Consolas,monospace" font-size="11">193 figures · 7 panoramas · 50,437w</text>
+  <rect x="772" y="218" width="96" height="20" rx="10" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-opacity="0.5"/>
+  <text x="820" y="232" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="10.5" font-weight="700">PASS 0E/0W</text>
+  <line x1="32" y1="246" x2="888" y2="246" stroke="#2c3444" stroke-opacity="0.55"/>
+
+  <!-- Row 5: Photographed Phone Folder -->
+  <text x="48" y="264" fill="#6ee7b7" font-family="system-ui,sans-serif" font-size="12" font-weight="700">Phone-Photo Folder (GLM-OCR)</text>
+  <text x="278" y="264" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="11.5" font-weight="700">139</text>
+  <text x="352" y="264" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="11.5" font-weight="700">0.30 MB EPUB</text>
+  <text x="488" y="264" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="11" font-weight="700">0 loops · 75 FN (57 linked) · 8 ch</text>
+  <rect x="772" y="250" width="96" height="20" rx="10" fill="rgba(16,185,129,0.22)" stroke="#10b981" stroke-opacity="0.8"/>
+  <text x="820" y="264" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="10.5" font-weight="700">PASS 0E/0W</text>
+</svg>

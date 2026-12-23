@@ -314,8 +314,58 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
         description="Official W3C EPUB3 validator (download zip or import local .zip / epubcheck.jar).",
     ),
     ToolsetAsset(
+        asset_id="glm_ocr_q8_model",
+        label="GLM-OCR Q8_0 (GGUF · Default VLM)",
+        category="vlm_model",
+        filename="GLM-OCR-Q8_0.gguf",
+        rel_dest="models/glm_ocr/GLM-OCR-Q8_0.gguf",
+        sources=(
+            ToolsetSource(
+                label="Hugging Face (ggml-org official)",
+                url="https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/GLM-OCR-Q8_0.gguf",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="ModelScope (ggml-org mirror)",
+                url="https://www.modelscope.cn/models/ggml-org/GLM-OCR-GGUF/resolve/master/GLM-OCR-Q8_0.gguf",
+                verify_pinned_hash=True,
+            ),
+        ),
+        license="MIT",
+        size_mb=906.4,
+        sha256="45bc244a6446aff850521dc41f18bc8d7105ad5f0c2c8c28af04e7cc4f4d50b1",
+        accepted_exts=(".gguf",),
+        optional=True,
+        description="Recommended default local Vision-LLM OCR model for photographed or low-readability pages (0% loop rate on 139-page benchmark, clean Spanish/footnotes/URLs).",
+    ),
+    ToolsetAsset(
+        asset_id="glm_ocr_q8_mmproj",
+        label="GLM-OCR Q8_0 Vision Projector (mmproj)",
+        category="vlm_model",
+        filename="mmproj-GLM-OCR-Q8_0.gguf",
+        rel_dest="models/glm_ocr/mmproj-GLM-OCR-Q8_0.gguf",
+        sources=(
+            ToolsetSource(
+                label="Hugging Face (ggml-org official)",
+                url="https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/mmproj-GLM-OCR-Q8_0.gguf",
+                verify_pinned_hash=True,
+            ),
+            ToolsetSource(
+                label="ModelScope (ggml-org mirror)",
+                url="https://www.modelscope.cn/models/ggml-org/GLM-OCR-GGUF/resolve/master/mmproj-GLM-OCR-Q8_0.gguf",
+                verify_pinned_hash=True,
+            ),
+        ),
+        license="MIT",
+        size_mb=462.0,
+        sha256="9c4b58e33e316ed142eb5dcb41abec3844d3e6e5dc361ffb782c3fa9d175141f",
+        accepted_exts=(".gguf",),
+        optional=True,
+        description="Matching multimodal vision projector required alongside GLM-OCR Q8_0 (GGUF).",
+    ),
+    ToolsetAsset(
         asset_id="paddleocr_vl_16_model",
-        label="PaddleOCR-VL-1.6 (GGUF)",
+        label="PaddleOCR-VL-1.6 (GGUF · Alternative)",
         category="vlm_model",
         filename="PaddleOCR-VL-1.6-GGUF.gguf",
         rel_dest="models/paddleocr_vl_16/PaddleOCR-VL-1.6-GGUF.gguf",
@@ -336,7 +386,7 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
         sha256="f3ae46ec885050acf4b3d31944431e1fd90d50664fb09126af4a3c050ba14ee8",
         accepted_exts=(".gguf",),
         optional=True,
-        description="Optional primary Vision-LLM OCR model for photographed book pages (multilingual incl. Spanish).",
+        description="Optional alternative Vision-LLM OCR model for photographed book pages (shares the same llama.cpp server).",
     ),
     ToolsetAsset(
         asset_id="paddleocr_vl_16_mmproj",
@@ -849,12 +899,28 @@ def inspect_toolset(toolset_dir: Path | None = None, verify_hashes: bool = False
         exe = shutil.which(ext["id"])
         externals_out.append({**ext, "installed": exe is not None, "resolved_name": Path(exe).name if exe else ""})
 
+    by_id = {a["asset_id"]: a["installed"] for a in assets_out}
+    llama_ok = bool(by_id.get("llama_server_cuda") or by_id.get("llama_server_vulkan"))
+    glm_ok = bool(llama_ok and by_id.get("glm_ocr_q8_model") and by_id.get("glm_ocr_q8_mmproj"))
+    paddle_ok = bool(
+        llama_ok
+        and by_id.get("paddleocr_vl_16_model")
+        and by_id.get("paddleocr_vl_16_mmproj")
+        and by_id.get("paddleocr_vl_16_template")
+    )
+
     return {
         "toolset_dir": str(td),
         "log_path": str(get_toolset_log_path(td)),
         "assets": assets_out,
         "missing_asset_ids": missing_ids,
         "missing_optional_ids": missing_optional_ids,
+        "vlm_status": {
+            "llama_server": llama_ok,
+            "glm_ocr": glm_ok,
+            "paddle_vl": paddle_ok,
+            "default_engine": "glm-ocr" if glm_ok else ("paddle-vl" if paddle_ok else "classic"),
+        },
         "python_extras": extras,
         "onnx_providers": ort_providers,
         "external_tools": externals_out,
@@ -992,7 +1058,7 @@ def download_asset(
                 extra={"url": src_entry.url},
             )
             opener = urllib.request.build_opener(_AllowlistedRedirectHandler())
-            req = urllib.request.Request(src_entry.url, headers={"User-Agent": "pdf2epub-local/1.1.0"})
+            req = urllib.request.Request(src_entry.url, headers={"User-Agent": "pdf2epub-local/2.0.0"})
             downloaded = 0
             with opener.open(req, timeout=60) as resp, open(part, "wb") as out:
                 total = int(resp.headers.get("Content-Length") or 0)
@@ -1075,14 +1141,34 @@ def download_optimal_toolset(
     force: bool = False,
     source_index: int | None = None,
     include_vlm: bool = False,
+    vlm_model: str = "glm-ocr",
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Fetch all missing (or explicitly requested) optimal toolset assets."""
+    """Fetch all missing (or explicitly requested) optimal toolset assets.
+
+    When `include_vlm=True`, `vlm_model` selects `"glm-ocr"` (default, 1.37 GB MIT),
+    `"paddle-vl"` (1.73 GB Apache-2.0), or `"all"`.
+    """
     td = toolset_dir or get_default_toolset_dir()
     if asset_ids:
         targets = asset_ids
     elif include_vlm:
-        targets = [a.asset_id for a in ASSET_MANIFEST if a.asset_id != "llama_server_vulkan"]
+        core_ids = [a.asset_id for a in ASSET_MANIFEST if not a.optional]
+        runtime_ids = ["llama_server_cuda", "llama_cudart_cuda"]
+        vm = (vlm_model or "glm-ocr").strip().lower()
+        if vm == "paddle-vl":
+            vlm_ids = ["paddleocr_vl_16_model", "paddleocr_vl_16_mmproj", "paddleocr_vl_16_template"]
+        elif vm == "all":
+            vlm_ids = [
+                "glm_ocr_q8_model",
+                "glm_ocr_q8_mmproj",
+                "paddleocr_vl_16_model",
+                "paddleocr_vl_16_mmproj",
+                "paddleocr_vl_16_template",
+            ]
+        else:
+            vlm_ids = ["glm_ocr_q8_model", "glm_ocr_q8_mmproj"]
+        targets = core_ids + vlm_ids + runtime_ids
     else:
         targets = [a.asset_id for a in ASSET_MANIFEST if not a.optional]
     results: list[dict[str, Any]] = []

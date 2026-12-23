@@ -160,7 +160,9 @@ def run_preflight_check(
         suggest_page = spacing_flags[0]
 
     med_fs = round(sorted(font_sizes)[len(font_sizes) // 2], 1) if font_sizes else None
-    return {
+    from .vlm_ocr import assess_vlm_recommendation
+
+    pf_payload = {
         "filename": fr.filename,
         "n_pages": fr.n_pages,
         "size_mb": fr.size_mb,
@@ -197,3 +199,5 @@ def run_preflight_check(
         "metadata_issues": fr.metadata_issues,
         "warnings": warnings,
     }
+    pf_payload["vlm_recommendation"] = assess_vlm_recommendation(input_kind="pdf", preflight=pf_payload)
+    return pf_payload

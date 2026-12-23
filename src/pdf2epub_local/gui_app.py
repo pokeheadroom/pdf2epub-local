@@ -106,7 +106,7 @@ def launch_gui(
         import webview  # type: ignore
 
         win = webview.create_window(
-            "pdf2epub-local — Zero-LLM PDF to EPUB3",
+            "pdf2epub-local — Offline-First PDF & Photo to EPUB3",
             url=url,
             width=1360,
             height=880,

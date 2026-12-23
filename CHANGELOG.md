@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.0.0 — Default Local `GLM-OCR Q8_0`, Auto Recommendation Prompts & 4-Language Showcase Docs
+
+### Added
+- **Default local `GLM-OCR Q8_0` engine (`1.37 GB`, MIT) for photographed & low-readability pages (`vlm_ocr.py`, `bootstrap.py`, `image_folder.py`):**
+  - Added dual-mirror (`Hugging Face` + `ModelScope`) pinned SHA-256 assets `glm_ocr_q8_model` and `glm_ocr_q8_mmproj` sharing the existing `llama.cpp` server binary (`LocalVlmOcrServer`, keeping `PaddleOcrVlServer` alias).
+  - Kept `PaddleOCR-VL-1.6-GGUF` (`1.73 GB`, Apache-2.0) as an optional alternative (`--ocr-engine paddle-vl` / Tab 3 `Fetch PaddleOCR-VL`).
+  - Baked in full-book `GLM-OCR` improvements: `NFKC` normalization, same-line `<folio> <header>` / `<header> <folio>` stripping, plain ASCII & single-newline footnote splitting, inline-merged note splitting (e.g., `...p. 302. 86 ...`), and plain-digit / bracketed footnote linking (`confusión.21`, `gobierno". 35`, `[57]`).
+- **`auto`-mode `GLM-OCR` recommendation prompts (CLI + GUI + Pre-flight):**
+  - Added `assess_vlm_recommendation()` flagging image folders, low embedded-text PDFs (`< 35%` born-digital), and low OCR readability (`avg_conf < 76%`).
+  - CLI `convert` prints an actionable recommendation (and prompts interactively unless `--non-interactive` is passed) when `GLM-OCR` is missing under `--ocr-engine auto`.
+  - GUI displays an amber/emerald **GLM-OCR recommendation banner** (`#vlm-rec-banner`) and a pre-start confirmation dialog (`#vlm-rec-modal`) when starting a photographed or low-readability queue item under `Engine: auto`.
+  - `setup --include-vlm --vlm-model glm-ocr|paddle-vl|all` defaults to `glm-ocr`.
+- **Showcase documentation in 4 toolset-matched languages:** Redesigned `README.md` (EN) and added `README_ES.md` (ES), `README_PT.md` (PT), and `README_FR.md` (FR) inspired by a minimalist centered-icon layout with SVG benchmark sheets and clean synthetic GUI renders (zero copyrighted photos, zero hardware/path leaks).
+- **2 new unit tests** covering plain-digit/merged footnote parsing, `GLM-OCR` default resolution, and `auto`-mode recommendation heuristics (`84/84` total passing).
+
+### Changed
+- Bumped package, CLI, GUI, `User-Agent`, PyInstaller build script, and cache fingerprints to `2.0.0`.
+- Updated `photographed-pages` preset and `Engine` dropdown (`auto`, `glm-ocr`, `paddle-vl`, `classic`) to default to `GLM-OCR Q8_0`.
+
 ## 1.1.0 — Primary `PaddleOCR-VL-1.6` Photo Engine, Loop/LaTeX Guards & Classic `v1.0.2` Photo/Layout Fixes
 
 ### Added

@@ -24,7 +24,7 @@ class ConversionPreset:
     skip_blank_pages: bool
     photo_bleed_clip: bool
     no_covers: bool
-    ocr_engine: str = "classic"  # "classic" | "vlm" | "auto"
+    ocr_engine: str = "auto"  # "auto" | "glm-ocr" | "paddle-vl" | "classic"
 
 
 PRESETS: dict[str, ConversionPreset] = {
@@ -59,7 +59,7 @@ PRESETS: dict[str, ConversionPreset] = {
     "photographed-pages": ConversionPreset(
         name="photographed-pages",
         label="Photographed Book Pages",
-        description="Phone or camera book photos: uses local PaddleOCR-VL-1.6 (with loop mitigation) when installed, falling back to gentle single-pass classic OCR + RapidOCR consensus.",
+        description="Phone or camera book photos: defaults to local GLM-OCR-Q8_0 (MIT) when installed and recommends it when missing, falling back to gentle single-pass classic OCR + RapidOCR consensus.",
         mode="reflow",
         ocr_mode="always",
         dpi=240,
@@ -80,6 +80,7 @@ PRESETS: dict[str, ConversionPreset] = {
         dpi=220,
         bleed_strength="soft",
         do_dewarp=False,
+        ocr_engine="classic",
         preprocess_photos=False,
         skip_blank_pages=False,
         photo_bleed_clip=False,

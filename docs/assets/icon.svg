@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="pdf2epub-local monochromatic eye-on-page logo">
+  <!-- Rounded monochrome badge with crisp subtle border for both light and dark taskbars -->
+  <rect x="8" y="8" width="240" height="240" rx="44" fill="#141619" stroke="#343A40" stroke-width="4"/>
+
+  <!-- Page silhouette sitting below the eye with visible folded top-right dog-ear -->
+  <path d="M58 106
+           C58 97.2 65.2 90 74 90
+           H160
+           L198 128
+           V208
+           C198 216.8 190.8 224 182 224
+           H74
+           C65.2 224 58 216.8 58 208
+           Z"
+        fill="#F5F7FA"/>
+
+  <!-- Folded dog-ear corner -->
+  <path d="M160 90 V120 C160 124.4 163.6 128 168 128 H198 Z"
+        fill="#B8C0C8"/>
+  <path d="M160 90 L198 128"
+        stroke="#141619" stroke-width="4" stroke-linecap="round"/>
+
+  <!-- Typography lines on the page -->
+  <rect x="80" y="150" width="96" height="10" rx="5" fill="#141619" opacity="0.90"/>
+  <rect x="80" y="172" width="84" height="10" rx="5" fill="#141619" opacity="0.62"/>
+  <rect x="80" y="194" width="60" height="9" rx="4.5" fill="#141619" opacity="0.38"/>
+
+  <!-- Stylized monochromatic eye crowning the top of the page -->
+  <path d="M40 76
+           C62 40 96 24 128 24
+           C160 24 194 40 216 76
+           C194 112 160 128 128 128
+           C96 128 62 112 40 76 Z"
+        fill="#141619"/>
+
+  <!-- Eye sclera -->
+  <path d="M56 76
+           C75 48 102 36 128 36
+           C154 36 181 48 200 76
+           C181 104 154 116 128 116
+           C102 116 75 104 56 76 Z"
+        fill="#FFFFFF"/>
+
+  <!-- Iris, inner ring, pupil & specular highlight -->
+  <circle cx="128" cy="76" r="29" fill="#141619"/>
+  <circle cx="128" cy="76" r="20" fill="none" stroke="#FFFFFF" stroke-width="4.5"/>
+  <circle cx="128" cy="76" r="11" fill="#141619"/>
+  <circle cx="136" cy="67" r="5.5" fill="#FFFFFF"/>
+</svg>

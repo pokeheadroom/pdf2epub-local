@@ -1,95 +1,192 @@
-# `pdf2epub-local` (v1.1.0)
+<div align="center">
+  <img src="docs/assets/icon.svg" width="112" alt="pdf2epub-local logo" />
+  <h1>pdf2epub-local</h1>
+  <p><b>Offline-first local PDF &amp; photographed-book to EPUB3 converter.<br/>Fast lossless extraction for digital PDFs, local <code>GLM-OCR Q8_0</code> (MIT) default for hard scans &amp; photos, zero cloud calls, zero AGPL.</b></p>
+  <p><b>English</b> · <a href="README_ES.md">Español</a> · <a href="README_PT.md">Português</a> · <a href="README_FR.md">Français</a></p>
+  <p>
+    <a href="https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.0.0"><img alt="Release" src="https://img.shields.io/badge/release-v2.0.0-10b981?style=flat-square" /></a>
+    <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square" /></a>
+    <img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white" />
+    <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-475569?style=flat-square" />
+    <img alt="EPUBCheck" src="https://img.shields.io/badge/EPUBCheck%205.4.0-0E%20%2F%200W-10b981?style=flat-square" />
+    <img alt="Offline" src="https://img.shields.io/badge/cloud%20APIs-none%20%28local%20only%29-0f172a?style=flat-square" />
+  </p>
+</div>
 
-Offline-first, 100% local PDF/image-folder-to-EPUB3 converter combining classic CPU OCR (`Tesseract 5` + `RapidOCR` Latin `PP-OCRv5` ONNX consensus) with an **optional primary Vision-LLM OCR engine (`PaddleOCR-VL-1.6-GGUF`, Apache-2.0)** via loopback `llama.cpp` server for photographed book pages — zero cloud calls, zero telemetry, zero AGPL dependencies.
+> **Core promise:** Everything runs **100% locally** (`127.0.0.1` loopback for the GUI and optional `llama.cpp` server). Zero model weights (`.onnx` / `.gguf`) or copyrighted files are bundled inside the `.zip` or Python wheel. Optional Wikidata CC0 (`--verify-entities`) and Open Library / Google Books (`enrich`) lookups are strictly opt-in.
 
-- **License:** MIT (source code) — uses permissive `pypdfium2` (Apache-2.0/BSD-3) + `pdfminer.six` (MIT) + optional `pdf-inspector` (MIT) + optional `rapid-layout` `PP_DOC_LAYOUTV3` ONNX (Apache-2.0) + optional `rapidocr` Latin `PP-OCRv5` ONNX (Apache-2.0) + optional `pywebview` (BSD-3), with **zero AGPL dependencies**. The bundled Spanish frequency list `es_50k.txt` is redistributed under **CC BY-SA 4.0** (see [`NOTICE.md`](NOTICE.md)).
-- **Privacy & Offline First:** Core conversion has no cloud APIs, no telemetry, no LLM calls, no `shell=True`, and `report.json` redacts absolute local filesystem paths to basenames by default. Optional Wikidata entity verification (`--verify-entities`) and Open Library / Google Books enrichment (`enrich`) are strictly opt-in HTTPS requests.
-- **Empirical results, failures & next steps:** See [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) for verified benchmark outcomes and archival audit notes.
+---
 
-## Release Downloads (`v1.1.0`)
+## Features
 
-- `pdf2epub-local-v1.1.0-win-x64-portable.zip` — standalone Windows desktop GUI executable with monochrome eye-on-page icon and `fetch_deps.bat` (zero ONNX/GGUF weights bundled; multi-source toolset fetcher + optional `PaddleOCR-VL-1.6-GGUF` & `llama.cpp` CUDA/Vulkan fetcher + local file import included)
-- `pdf2epub_local-1.1.0-py3-none-any.whl` — installable Python wheel
-- `pdf2epub_local-1.1.0.tar.gz` — source distribution
-- `SHA256SUMS.txt` — SHA-256 checksums
+- **Smart Engine Routing (`--ocr-engine auto`):** Fast lossless vector extraction for born-digital PDFs, classic `Tesseract 5` + `RapidOCR` (`Latin PP-OCRv5` ONNX) consensus for standard CPU OCR, and **`GLM-OCR Q8_0` (1.37 GB, MIT)** as the **default local Vision-LLM engine** for photographed folders or low-readability scans — with **`PaddleOCR-VL-1.6` (1.73 GB, Apache-2.0)** available as an optional alternative on the same `llama.cpp` runtime.
+- **Auto Recommendation Prompt (GUI + CLI):** When `Engine` is set to `auto` and a job consists of photographed pages, low embedded text, or poor OCR confidence, `pdf2epub-local` actively prompts you to use or fetch **`GLM-OCR Q8_0`** instead of silently settling for degraded CPU OCR.
+- **Loop & Markup Safety Ladder:** Normalizes VLM LaTeX/HTML superscripts (`\(^{35}\)`, `<sup>12</sup>`), matches plain-digit `GLM-OCR` footnote markers (`confusión.21`, `gobierno". 35`, `[57]`), splits inline-merged notes, detects runaway/counting/bleed-through loops, retries gently flattened input, and falls back to non-autoregressive OCR when needed.
+- **Desktop GUI & Onion-Skin Inspector:** Native `pywebview` (WebView2) desktop app featuring batch queue management (`+ Add PDF Files`, `+ Add PDF Folder`, `+ Add Image Folder`), zero-OCR Pre-flight, **Onion Skin / Split Curtain / Side-by-Side** visual comparison (synchronized zoom & scroll), and a multi-source Toolset & Models manager with local file import + SHA-256 verification.
+- **Archival Layout & Quality Guards:** `PP-DocLayoutV3` ONNX figure separation & halo-free panoramic spread stitching, polynomial spine dewarping, footnote deduplication, Title-Case running-header stripping, spacing-anomaly detection (`audit`), genre dictionaries (`review-export` / `apply-revisions`), and W3C **EPUBCheck `5.4.0`** validation.
 
-## Benchmark Results on Reference Corpus (All 4 Pass W3C EPUBCheck v5.4.0)
+---
 
-| Reference Book | Mode | Pages | Source → EPUB3 | Key `v0.6.1` Outcomes | EPUBCheck v5.4.0 |
-|---|---|---:|---:|---|---|
-| *La CIA y la guerra fría cultural* | **Digital `native_separated` fast path** (`mode="auto"`) | 1,689 | 5.10 MB → **1.86 MB** | Classified `text_reflowable_1col` (**99.9% born-digital**), **`50.8s`** *(was `2,659.2s` / 44.3 min!)*, **`34` chapters from PDF bookmarks**, **`2,623` bidirectional `[N]`/`[*]`/`[**]` ↔ `«` links** (`+51` vs v0.6.0), **`17` exact-`y` native figures**, refined `sumario.xhtml` page numbers, `p. 1689` `[42]` preserved, `Society's` + `zaristas-estalinistas` clean, **`audit`: `0` flagged pages / `0` files** | **PASS** (F=0, E=0, W=0) |
-| *Historia verdadera de la conquista de la Nueva España* | Reflowable 2-col + footnotes + 2 upright map plates | 748 | 53.42 MB → **1.63 MB** | **201 chapter-TOC entries**, **190/201 spine cross-links (0 local-median outliers)**, **57/57 footnotes preserved**, **13/57 live inline `noteref` links**, `436,610` words *(cached OCR regression check)* | **PASS** (F=0, E=0, W=0) |
-| *Crónica del poder* | Reflowable 1-col | 482 | 34.28 MB → **1.02 MB** | **7/7 TOC entries**, **7/7 spine cross-links**, **2/2 live inline `noteref` links**, `249,268` words, **`audit`: `0/0`** *(cached OCR regression check)* | **PASS** (F=0, E=0, W=0) |
-| *México: fotografía y revolución* | Hybrid reflow + figure extraction | 246 | 28.39 MB → **22.01 MB** *(was 33.96 MB FXL)* | **193 cropped figures**, **7 stitched panoramas** (halo-free seam blending), `50,437` selectable words *(cached OCR/layout regression check)* | **PASS** (F=0, E=0, W=0) |
+## UI Showcase & How to Use
 
-> No copyrighted PDFs, generated EPUBs, OCR caches, or ONNX model weights are included in this repository or release binaries.
+<p align="center">
+  <img src="docs/assets/ui-queue-v2.png" width="900" alt="pdf2epub-local v2.0.0 Desktop GUI showing Queue, Preset/Engine controls, amber GLM-OCR recommendation banner, and EPUBCheck PASS badges" />
+</p>
 
-## Quickstart / Windows Portable Setup
+1. **Load sources:** Click **`+ Add PDF Files`**, **`+ Add PDF Folder`**, or **`+ Add Image Folder`** (check **Recursive** for nested chapter folders).
+2. **Choose preset & engine:** Leave **`Engine`** on **`auto (GLM-OCR recommended)`**. Born-digital PDFs bypass OCR automatically; photographed folders or low-readability scans display the amber **GLM-OCR recommendation banner** (and a pre-start prompt if `GLM-OCR` is not fetched yet).
+3. **Inspect & verify:** Click **`Pre-flight`** before running, **`Inspect`** to compare layers via **Onion Skin / Split Curtain / Side-by-Side**, and **`Audit`** to check spacing anomalies alongside W3C **EPUBCheck `5.4.0`**.
 
-On Windows, run **`fetch_deps.bat`** (included inside the portable release zip and at [`scripts/fetch_deps.bat`](scripts/fetch_deps.bat)):
-- **Portable mode** (next to `pdf2epub-local-gui.exe` / `.portable`): calls `pdf2epub-local-gui.exe --setup-download-all` to fetch & SHA-256 verify optimal ONNX models, `tessdata_fast`, and W3C EPUBCheck `5.4.0`.
-- **Source checkout mode** (inside the repo): creates/activates `.venv`, installs `pdf2epub-local[inspect,layout,neural-ocr,gui]`, and runs `python -m pdf2epub_local setup --download-all --verify`.
-- Reports missing system runtimes (`tesseract` and `java`) without aborting, and keeps the window open (`pause`) on exit.
+<p align="center">
+  <img src="docs/assets/ui-modal-v2.png" width="900" alt="pdf2epub-local v2.0.0 auto-mode GLM-OCR recommendation dialog before starting a photographed-page job" />
+</p>
 
-## Installation
+---
+
+## Benchmark Sheets & Verified Results
+
+<p align="center">
+  <img src="docs/assets/bench-photographed-book.svg" width="900" alt="Photographed-Book Benchmark Sheet comparing Classic OCR, PaddleOCR-VL-1.6, and GLM-OCR Q8_0" />
+</p>
+
+### Photographed-Book Full Run (139 Kept Phone Photos)
+
+| Engine | Total Time (avg/p) | Runaway Loops | Pages `> 6s` | Footnotes / Linked | Chapters | EPUB Size | Text Audit | EPUBCheck `5.4.0` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Classic `v1.0.2` (Tesseract + RapidOCR) | `515.0s` (`3.71s/p`) | — | — | `48 / 4` (`8.3%`) | `7` | `0.40 MB` | `OK (0/0)` | **PASS (0E / 0W)** |
+| `PaddleOCR-VL-1.6` *(raw prototype¹)* | `383.3s` (`2.76s/p`) | `3 / 139` | `3` | `38 / 35` (`92.1%`) | `8` | `0.30 MB` | `OK (0/0)` | **PASS (0E / 0W)** |
+| **`GLM-OCR Q8_0` (`v2.0.0` default)** | **`382.4s` (`2.75s/p`)** | **`0 / 139`** | **`0`** | **`75 / 57` (`76.0%`, 0 FP)** | **`8`** | **`0.30 MB`** | **`OK (0/0)`** | **PASS (0E / 0W)** |
+
+¹ Raw whole-page prototype prior to `v1.1.0`'s 3-tier anti-loop recovery ladder. `GLM-OCR` needed **0 retries** across all 139 pages (`92.43%` body dictionary hit on `≥ 40w` pages; `37,719` words vs. `37,824` non-loop Paddle words).
+
+### 12-Hard-Page Head-to-Head (Lighting, Skew, Footnotes, URLs & Doodle Poster)
+
+| Configuration | 12-Page Time | Avg / Page | Loops | Model Size / License | Key Notes |
+| --- | :---: | :---: | :---: | :---: | --- |
+| `PaddleOCR-VL-1.6` whole-page *(raw)* | `50.19s` | `4.18s` | `3 / 12` | `1.73 GB` / Apache-2.0 | `2.71s/p` excluding 3 looping pages |
+| `PP-DocLayoutV3` → `PaddleOCR-VL-1.6` | `39.19s` | `3.27s` | `0 / 12` | `1.73 GB` + `124.5 MB` | Clean skips on logos/doodles; skewed boxes duplicated boundary lines |
+| `PP-DocLayoutV3` → `GLM-OCR Q8_0` | `37.92s` | `3.16s` | `0 / 12` | `1.37 GB` + `124.5 MB` | Highest raw dict hit (`94.52%`); midpoint clipping trimmed 1 skewed line |
+| **`GLM-OCR Q8_0` whole-page (`v2.0.0`)** | **`34.75s`** | **`2.90s`** | **`0 / 12`** | **`1.37 GB` / MIT** | **Best Spanish spelling, zero duplicates, clean URLs, all footnotes `21`/`22`/`35` kept** |
+
+<p align="center">
+  <img src="docs/assets/bench-corpus-sheet.svg" width="900" alt="Multi-Archetype Verification Sheet across 5 real reference books" />
+</p>
+
+> **Edge-case note:** Handwritten math-doodle posters at the back of photographed books can produce minor formula hiccups on `GLM-OCR`, while keeping surrounding prose coherent and loop-free. Hybrid multi-model arbitration / coherence scoring for such edge cases is planned for a future release. See [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) for full details.
+
+---
+
+## Supported Languages (Top 4 Toolset-Matched)
+
+| Language | README | Tesseract (`tessdata_fast`) | `RapidOCR` (`Latin PP-OCRv5`) | `GLM-OCR` / `PaddleOCR-VL-1.6` | Notes |
+| --- | :---: | :---: | :---: | :---: | --- |
+| **English** | `README.md` | Bundled in fetcher (`eng`) | Supported | Supported | Primary UI/CLI language + mixed-language captions |
+| **Español** | [`README_ES.md`](README_ES.md) | Bundled in fetcher (`spa`) | Supported | Supported | First-class support incl. bundled `es_50k.txt` dictionary & accent/OCR repair |
+| **Português** | [`README_PT.md`](README_PT.md) | User `por.traineddata` | Supported | Supported | Full diacritic & Romance punctuation support |
+| **Français** | [`README_FR.md`](README_FR.md) | User `fra.traineddata` | Supported | Supported | Full diacritic & guillemet (`« »`) typography support |
+
+*Optional `GLM-OCR` and `PaddleOCR-VL-1.6` also recognize additional scripts (such as CJK) when installed, while the classic `Latin PP-OCRv5` ONNX recognizer targets Latin-script languages.*
+
+---
+
+## Installation Guides
+
+### 1. Windows Portable Release (Recommended for Desktop Users)
+
+1. Download **`pdf2epub-local-v2.0.0-win-x64-portable.zip`** from [Releases](https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.0.0) and extract it to a writable folder.
+2. Run **`fetch_deps.bat`** inside the extracted folder to download and SHA-256 verify the core ONNX models, `tessdata_fast` (`spa`, `eng`, `osd`), and W3C EPUBCheck `5.4.0`.
+3. Launch **`pdf2epub-local-gui.exe`**. To enable photographed-page **`GLM-OCR Q8_0` (1.37 GB, MIT)**, open **Toolset & Models** and click **`Fetch Optional GLM-OCR (CUDA)`** (or download the lightweight `29.7 MB` Vulkan `llama.cpp` runtime zip for AMD/Intel GPUs).
+
+### 2. Python / CLI / Source Install (Windows, Linux, macOS)
 
 ```bash
-# Core install (MIT source + CC BY-SA 4.0 es_50k.txt)
-pip install pdf2epub_local-1.1.0-py3-none-any.whl
+# From release wheel (core CLI)
+pip install pdf2epub_local-2.0.0-py3-none-any.whl
 
-# Recommended extras: layer check + ONNX figure separation + Latin PP-OCRv5 + Desktop GUI
+# Recommended extras: layer check + ONNX figure separation + RapidOCR + Desktop GUI
 pip install "pdf2epub-local[inspect,layout,neural-ocr,gui]"
+
+# Or from source checkout
+git clone https://github.com/pokeheadroom/pdf2epub-local.git
+cd pdf2epub-local
+python -m pip install -e ".[inspect,layout,neural-ocr,gui]"
 ```
 
-External user-installed tools: **Tesseract OCR 5** (`spa`, `eng`, `osd`) and optional **Java + W3C EPUBCheck v5.4.0** (managed via `pdf2epub-local setup` or the GUI **Toolset & Models** tab, which supports multiple mirrors + manual local file import with format/hash verification).
+### 3. Fetch Models & Optional Local `GLM-OCR`
 
-## Usage
+```bash
+# Core toolset: PP-DocLayoutV3, RapidOCR Latin PP-OCRv5, tessdata_fast, EPUBCheck 5.4.0
+pdf2epub-local setup --download-all --verify
+
+# Add default local Vision-LLM: GLM-OCR Q8_0 (1.37 GB, MIT) + llama.cpp CUDA 12.4 runtime
+pdf2epub-local setup --include-vlm --vlm-model glm-ocr
+
+# Optional alternative: PaddleOCR-VL-1.6 (1.73 GB, Apache-2.0) — shares the same llama.cpp server
+pdf2epub-local setup --include-vlm --vlm-model paddle-vl
+
+# Offline/manual import of any file (validates ONNX/GGUF/ZIP/JAR + SHA-256)
+pdf2epub-local setup --import-local glm_ocr_q8_model=/path/to/GLM-OCR-Q8_0.gguf
+```
+
+### 4. System Prerequisites
+
+| Tool | Required? | Purpose | Install |
+| --- | :---: | --- | --- |
+| **Tesseract OCR 5** | Classic OCR / fallback | CPU OCR (`spa`, `eng`, `osd`, etc.) | [UB-Mannheim installer (Windows)](https://github.com/UB-Mannheim/tesseract/wiki) / `apt install tesseract-ocr` / `brew install tesseract` |
+| **Java JRE 17+** | Optional | W3C EPUBCheck `5.4.0` validation | [Eclipse Adoptium](https://adoptium.net/) |
+
+---
+
+## CLI Quick Reference
 
 ```bash
 pdf2epub-local --version
-pdf2epub-local presets
-pdf2epub-local preflight "book.pdf" -o preflight.json
-pdf2epub-local inspect "book.pdf" -o forensics.json
-pdf2epub-local convert "book.pdf" -o "out/book.epub" --preset auto
-pdf2epub-local convert "./photos_folder" -o "out/book.epub" --preset photographed-pages --ocr-engine auto
-pdf2epub-local review-export "out/book.epub" -o review_flags.json --genre historia_mexico --sensitivity balanced --verify-entities
-pdf2epub-local apply-revisions "out/book.epub" --flags review_flags.json -o "out/book_revised.epub" --genre historia_mexico
-pdf2epub-local enrich "out/book_revised.epub" -o "out/book_final.epub" --isbn 978...
-pdf2epub-local audit "out/book.epub"
-pdf2epub-local validate "out/book.epub"
-pdf2epub-local setup --download-all
-pdf2epub-local setup --include-vlm   # optional: PaddleOCR-VL-1.6-GGUF + llama.cpp CUDA runtime
-pdf2epub-local gui
+pdf2epub-local gui                                                             # Launch desktop GUI
+pdf2epub-local presets                                                         # List conversion presets
+pdf2epub-local preflight "book.pdf" -o preflight.json                          # Zero-OCR route + GLM-OCR recommendation
+pdf2epub-local convert "book.pdf" -o "out/book.epub" --preset auto             # Digital or scanned PDF
+pdf2epub-local convert "./photos" -o "out/book.epub" --preset photographed-pages --ocr-engine auto
+pdf2epub-local convert "./photos" -o "out/book.epub" --ocr-engine glm-ocr --non-interactive
+pdf2epub-local review-export "out/book.epub" -o flags.json --sensitivity balanced --verify-entities
+pdf2epub-local apply-revisions "out/book.epub" --flags flags.json -o "out/book_rev.epub"
+pdf2epub-local enrich "out/book_rev.epub" -o "out/book_final.epub" --isbn 978...
+pdf2epub-local audit "out/book.epub"                                           # Spaced-letter / bigram stutter check
+pdf2epub-local validate "out/book.epub"                                        # W3C EPUBCheck 5.4.0
 ```
+
+### Presets
+
+| Preset | Default Engine | Mode | Bleed / Preprocess | Best For |
+| --- | :---: | :---: | :---: | --- |
+| `auto` | `auto` | `auto` | `soft` / gentle | General mixed queue (recommended) |
+| `photographed-pages` | `auto` (`glm-ocr` default) | `reflow` | `soft` / `51×51` flat, no covers | Phone/camera page folders |
+| `scanned-no-ocr` | `auto` | `reflow` | `strong` / Sauvola clip | Flatbed image-only PDFs |
+| `born-digital` | `classic` | `auto` | off / lossless vector text | Publisher-exported digital PDFs |
+
+---
 
 ## Architecture
 
-| Module | Role |
-|---|---|
-| `vlm_ocr.py` | Optional local `PaddleOCR-VL-1.6-GGUF` engine via loopback `127.0.0.1` `llama-server`: LaTeX/HTML superscript normalization (`\(^{35}\)` → `³⁵`), 5-rule repetition/counting-loop detector, and 3-tier recovery ladder (raw VLM → gentle-flat retry w/ `repeat_penalty=1.22` → non-autoregressive `RapidOCR`/Tesseract fallback) |
-| `image_folder.py` | Photographed/scanned page-folder ingestion: prefers `PaddleOCR-VL-1.6` when installed (`--ocr-engine auto|vlm`), or single-pass gentle flattening (`51×51` close, zero Sauvola ink wipe) + classic OCR consensus |
-| `presets.py` | Named config presets (`auto`, `scanned-no-ocr`, `photographed-pages`, `born-digital`) with explicit CLI override precedence |
-| `revisions.py` | Coherence review export (`balanced`/`strict`/`relaxed`), recurring entity registry + alias normalization, opt-in Wikidata CC0 lookup, revision applicator, genre JSON dictionaries |
-| `metadata_enrich.py` | Opt-in HTTPS Open Library / Google Books metadata, synopsis, `dc:subject`, and cover enrichment |
-| `pdf_backend.py` | Permissive `pypdfium2` + `pdfminer.six` abstraction: charbox whole-word assembly (zero kerning stutter), inline bold/italic/font-size extraction, PDF bookmarks, internal/external PDF link extraction, lossless `extract_native_page_images()`, and `extract_pdfminer_lines()` fallback |
-| `preflight.py` | Fast zero-OCR pre-flight estimator (archetype, routing, OCR-page estimate, bookmarks, links, bold headings, spacing anomalies) |
-| `layer_check.py` | `pdf-inspector` (MIT) wrapper + per-page `native_separated` vs `flattened_raster` classifier |
-| `forensics.py` | MRC audit, metadata sanitizer, `p85` photo/plate scorer, born-digital-aware archetype classifier, fingerprinted cache |
-| `bootstrap.py` | Multi-source allowlisted HTTPS toolset fetcher (ModelScope, Hugging Face, GitHub Releases, jsDelivr CDN), local file import validation (ORT load / ZIP+JAR / SHA-256), and `toolset_debug.jsonl` diagnostics |
-| `gui_server.py` / `gui_app.py` / `gui_static/` | Loopback-only (`127.0.0.1`) token-authenticated `pywebview` GUI: queue runner, pre-flight & audit controls, Onion Skin / Split Curtain / Side-by-Side viewer, and live pre-conversion visual cross-reference overlay |
-| `layout_onnx.py` | `PP_DOC_LAYOUTV3` (Apache-2.0 ONNX) figure separation, frame expansion, nested plate merging, 240-DPI image-masked OCR, panoramic spread stitching + edge-preserving seam equalization |
-| `recovery.py` | Multi-recipe problem-region recovery, 2-stage `RapidOCR` Latin `PP-OCRv5` consensus, `detect_letter_spacing_anomaly()`, `audit_epub_text_quality()`, superscript recovery, dual-angle plate orientation |
-| `ocr.py` | Multiprocessing Tesseract 5 TSV OCR (spacing-anomaly-penalized quality scoring), multi-recipe TOC margin voting, `RapidOCR` Latin `PP-OCRv5` runner |
-| `layout.py` | Header/footer/folio stripping, offset voting, 2-col gutter, footnotes, bold `h2`/`h3` promotion, inline style-run preservation, cross-column/page stitching |
-| `normalize.py` | `ftfy` + NFC, non-double-counting Spanish OCR rules, leading-digit swaps, hardened caption plausibility guard |
-| `structure.py` | GS1 ISBN-10/13 validator, back-cover blurb extractor, TextRank fallback, dual-mode TOC parser, alphabetical name-index detector |
-| `epub_builder.py` | Direct `zipfile` EPUB3 writer, path-traversal guard, Reflowable / Hybrid / FXL, `nav.xhtml`, `toc.ncx` |
-| `validator.py` | Portable EPUBCheck wrapper |
+| Module | Responsibility |
+| --- | --- |
+| `vlm_ocr.py` | Local loopback `llama-server` backend (`LocalVlmOcrServer`) supporting **`GLM-OCR Q8_0`** (default) and **`PaddleOCR-VL-1.6`**; `assess_vlm_recommendation()`, plain-digit/superscript/merged footnote parsing, markup normalization, and 3-tier anti-loop ladder |
+| `image_folder.py` | Natural-sorted photo ingestion, EXIF/portrait rotation, blank filtering, gentle single-pass preprocessing, PDF assembly for Onion-Skin inspection |
+| `bootstrap.py` | Multi-mirror HTTPS allowlisted fetcher (Hugging Face, ModelScope, GitHub Releases, jsDelivr CDN), local import validation (ORT/GGUF/ZIP/JAR + SHA-256), `toolset_debug.jsonl` |
+| `gui_server.py` / `gui_app.py` / `gui_static/` | Loopback `127.0.0.1` token-authenticated `pywebview` GUI, `auto`-mode `GLM-OCR` banner & confirmation modal, Onion Skin / Split Curtain / Side-by-Side viewer |
+| `pdf_backend.py` / `layer_check.py` / `preflight.py` | Permissive `pypdfium2` + `pdfminer.six` charbox whole-word assembly, bold/italic/bookmark/link extraction, lossless `native_separated` images, zero-OCR pre-flight |
+| `layout_onnx.py` / `ocr.py` / `recovery.py` | `PP-DocLayoutV3` ONNX figure separation, panorama seam equalization, parallel Tesseract + `RapidOCR` `PP-OCRv5` consensus, spacing audit & superscript recovery |
+| `layout.py` / `normalize.py` / `structure.py` | Header/footer stripping, offset voting, 2-col gutters, footnotes, `ftfy`+NFC Spanish normalization, ISBN/TOC/index parsing |
+| `revisions.py` / `metadata_enrich.py` / `presets.py` | Review export, recurring entity registry, opt-in Wikidata CC0 & Open Library / Google Books metadata, named presets |
+| `epub_builder.py` / `validator.py` | Direct `zipfile` EPUB3 writer (path-traversal guarded) + portable W3C EPUBCheck `5.4.0` wrapper |
 
-## Tests & Security
+---
+
+## Tests, License & Security
 
 ```bash
-python -m unittest discover -s tests -v
+python -m unittest discover -s tests -v   # 84/84 unit tests passing
 ```
 
-`82/82` unit tests pass. See [`SECURITY.md`](SECURITY.md) for the offline/local threat model and pre-release audit checklist.
+- **Code license:** MIT ([`LICENSE`](LICENSE)). Bundled Spanish dictionary `es_50k.txt` is **CC BY-SA 4.0** ([`NOTICE.md`](NOTICE.md)). Zero AGPL dependencies.
+- **Security & privacy:** See [`SECURITY.md`](SECURITY.md) for the offline/loopback threat model and path-redaction guarantees.
+- **Changelog & roadmap:** See [`CHANGELOG.md`](CHANGELOG.md) and [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md).

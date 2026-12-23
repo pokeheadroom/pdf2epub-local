@@ -173,6 +173,13 @@ class GuiAppState:
             raise ValueError("Pre-flight is only available for PDF files (or finished image folders).")
         with _PDFIUM_LOCK:
             res = run_preflight_check(target_pdf)
+        from .vlm_ocr import assess_vlm_recommendation
+
+        res["vlm_recommendation"] = assess_vlm_recommendation(
+            input_kind="image_folder" if job.input_kind == "image_folder" else "pdf",
+            preflight=res,
+            toolset_dir=self.toolset_dir,
+        )
         with self.lock:
             job.preflight = res
             if job.archetype in ("", "pending"):
@@ -204,7 +211,12 @@ class GuiAppState:
                 elif "[TOC]" in line:
                     job.stage = "TOC Recovery"
                 elif "[VLM]" in line:
-                    job.stage = "PaddleOCR-VL"
+                    if "GLM-OCR" in line:
+                        job.stage = "GLM-OCR"
+                    elif "PaddleOCR-VL" in line:
+                        job.stage = "PaddleOCR-VL"
+                    else:
+                        job.stage = "Local VLM"
                 elif "[DONE]" in line:
                     job.stage = "Validated"
 
@@ -354,7 +366,7 @@ class GuiAppState:
         if ocr_mode not in ("always", "auto", "embedded"):
             ocr_mode = "always"
         ocr_engine = str(resolved.get("ocr_engine", "auto")).lower()
-        if ocr_engine not in ("auto", "vlm", "classic"):
+        if ocr_engine not in ("auto", "glm-ocr", "paddle-vl", "vlm", "classic"):
             ocr_engine = "auto"
         dpi = max(120, min(400, int(resolved.get("dpi", 280))))
         workers = max(1, min(16, int(opts.get("workers", max(1, min(8, (os.cpu_count() or 4) - 2))))))
@@ -460,7 +472,14 @@ class GuiAppState:
             self.stop_requested = True
             self.logs.append("[UI] Stop requested — active book will finish cleanly before stopping.")
 
-    def start_toolset_download(self, asset_ids: list[str] | None = None, force: bool = False, source_index: int | None = None, include_vlm: bool = False) -> bool:
+    def start_toolset_download(
+        self,
+        asset_ids: list[str] | None = None,
+        force: bool = False,
+        source_index: int | None = None,
+        include_vlm: bool = False,
+        vlm_model: str = "glm-ocr",
+    ) -> bool:
         with self.lock:
             if self.dl_running:
                 return False
@@ -486,6 +505,7 @@ class GuiAppState:
                     force=force,
                     source_index=source_index,
                     include_vlm=include_vlm,
+                    vlm_model=vlm_model,
                     progress_cb=_cb,
                 )
                 with self.lock:
@@ -501,13 +521,25 @@ class GuiAppState:
         return True
 
     def get_state_snapshot(self) -> dict[str, Any]:
+        from .vlm_ocr import assess_vlm_recommendation, is_glm_ocr_available, is_paddleocr_vl_available
+
+        glm_ok = is_glm_ocr_available(self.toolset_dir)
+        paddle_ok = is_paddleocr_vl_available(self.toolset_dir)
+        vlm_status = {
+            "glm_ocr": glm_ok,
+            "paddle_vl": paddle_ok,
+            "default_engine": "glm-ocr" if glm_ok else ("paddle-vl" if paddle_ok else "classic"),
+        }
         with self.lock:
-            return {
-                "running": self.running,
-                "active_job_id": self.active_job_id,
-                "output_dir": str(self.output_dir),
-                "toolset_dir": str(self.toolset_dir),
-                "jobs": [
+            jobs_out = []
+            for j in self.jobs:
+                vlm_rec = None
+                if j.input_kind == "image_folder":
+                    vlm_rec = assess_vlm_recommendation(input_kind="image_folder", toolset_dir=self.toolset_dir)
+                elif j.preflight and isinstance(j.preflight.get("vlm_recommendation"), dict):
+                    vlm_rec = dict(j.preflight["vlm_recommendation"])
+                    vlm_rec["installed"] = glm_ok
+                jobs_out.append(
                     {
                         "job_id": j.job_id,
                         "filename": j.filename,
@@ -536,6 +568,7 @@ class GuiAppState:
                             if "printed_page" in fp
                         }),
                         "preflight": j.preflight if j.preflight else None,
+                        "vlm_recommendation": vlm_rec,
                         "epubcheck": j.report.get("epubcheck", {}),
                         "mode": j.report.get("mode", ""),
                         "words": j.report.get("total_body_words", 0),
@@ -546,8 +579,14 @@ class GuiAppState:
                         "figures": j.report.get("figures_extracted", None),
                         "epub_size_mb": j.report.get("epub", {}).get("size_mb", None),
                     }
-                    for j in self.jobs
-                ],
+                )
+            return {
+                "running": self.running,
+                "active_job_id": self.active_job_id,
+                "output_dir": str(self.output_dir),
+                "toolset_dir": str(self.toolset_dir),
+                "vlm_status": vlm_status,
+                "jobs": jobs_out,
                 "logs": list(self.logs)[-150:],
             }
 
@@ -1030,9 +1069,10 @@ def make_handler(state: GuiAppState, native_api: Any | None = None) -> type[Base
                     ids = body.get("asset_ids") or None
                     force = bool(body.get("force", False))
                     include_vlm = bool(body.get("include_vlm", False))
+                    vlm_model = str(body.get("vlm_model", "glm-ocr"))
                     raw_si = body.get("source_index")
                     si = int(raw_si) if raw_si not in (None, "", "auto") else None
-                    self._send_json({"started": state.start_toolset_download(ids, force=force, source_index=si, include_vlm=include_vlm)})
+                    self._send_json({"started": state.start_toolset_download(ids, force=force, source_index=si, include_vlm=include_vlm, vlm_model=vlm_model)})
                 elif path == "/api/toolset/import":
                     aid = str(body.get("asset_id", ""))
                     src_p = str(body.get("path", ""))

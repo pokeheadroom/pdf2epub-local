@@ -26,7 +26,7 @@ def _default_workers() -> int:
 @click.group()
 @click.version_option(version=__version__)
 def main() -> None:
-    """Offline-first local PDF/photo-to-EPUB3 converter with optional PaddleOCR-VL-1.6."""
+    """Offline-first local PDF & photo-to-EPUB3 converter with default local GLM-OCR."""
 
 
 @main.command("presets")
@@ -81,7 +81,8 @@ def cmd_preflight(pdf_path: Path, output: Path | None) -> None:
 @click.option("--preset", type=click.Choice(list(PRESET_NAMES)), default="auto", show_default=True, help="Configuration preset (explicit flags override preset defaults).")
 @click.option("--mode", type=click.Choice(["auto", "reflow", "hybrid", "fxl"]), default=None)
 @click.option("--ocr", "ocr_mode", type=click.Choice(["always", "auto", "embedded"]), default=None)
-@click.option("--ocr-engine", type=click.Choice(["auto", "vlm", "classic"]), default=None, help="OCR engine for photo/image folders (auto prefers PaddleOCR-VL-1.6 when installed).")
+@click.option("--ocr-engine", type=click.Choice(["auto", "glm-ocr", "paddle-vl", "vlm", "classic"]), default=None, help="OCR engine for photo/image folders (auto defaults to GLM-OCR when installed and recommends it when missing).")
+@click.option("--non-interactive", is_flag=True, help="Do not prompt interactively when GLM-OCR is recommended under --ocr-engine auto.")
 @click.option("--dpi", type=int, default=None)
 @click.option("--workers", type=int, default=None, help="Parallel worker count (defaults to CPU count - 2, capped at 8).")
 @click.option("--no-cache", is_flag=True, help="Recompute forensics instead of reading cached forensics.json.")
@@ -104,6 +105,7 @@ def cmd_convert(
     mode: str | None,
     ocr_mode: str | None,
     ocr_engine: str | None,
+    non_interactive: bool,
     dpi: int | None,
     workers: int | None,
     no_cache: bool,
@@ -135,6 +137,23 @@ def cmd_convert(
         },
     )
     wd = work_dir or (output.parent / "_work" / output.stem)
+    eff_engine = str(cfg.get("ocr_engine", "auto")).lower()
+    if eff_engine == "auto" and input_path.is_dir():
+        import sys
+        from .vlm_ocr import assess_vlm_recommendation, resolve_default_vlm_engine
+
+        rec = assess_vlm_recommendation(input_kind="image_folder")
+        installed_vlm = resolve_default_vlm_engine()
+        if rec["recommended"] and installed_vlm is None:
+            click.echo(f"\n[Recommendation] {rec['reason']}")
+            click.echo(f"  -> {rec['action_hint']}")
+            if not non_interactive and sys.stdin.isatty():
+                if not click.confirm("Continue anyway with classic CPU OCR (Tesseract + RapidOCR)?", default=True):
+                    click.echo("Cancelled. Run `pdf2epub-local setup --include-vlm` to install GLM-OCR Q8_0 (MIT).")
+                    raise SystemExit(0)
+        elif installed_vlm is not None:
+            click.echo(f"  [Auto Engine] Recommended {installed_vlm} detected — using local {installed_vlm} for photographed pages.")
+
     if input_path.is_dir():
         res = convert_image_folder_to_epub(
             input_path,
@@ -155,9 +174,20 @@ def cmd_convert(
             tessdata_dir=tessdata_dir,
             redact_paths=not keep_paths,
             recursive=recursive,
-            ocr_engine=cfg.get("ocr_engine", "auto"),
+            ocr_engine=eff_engine,
         )
     else:
+        if eff_engine == "auto":
+            from .preflight import run_preflight_check
+
+            try:
+                pf_quick = run_preflight_check(input_path)
+                vrec = pf_quick.get("vlm_recommendation") or {}
+                if vrec.get("recommended") and not vrec.get("installed"):
+                    click.echo(f"\n[Recommendation] {vrec['reason']}")
+                    click.echo(f"  -> {vrec['action_hint']}")
+            except Exception:
+                pass
         res = run_pipeline(
             input_path,
             output,
@@ -282,7 +312,8 @@ def cmd_audit(epub_path: Path, output: Path | None, max_items: int) -> None:
 @main.command("setup")
 @click.option("--dir", "toolset_dir", type=click.Path(file_okay=False, path_type=Path), default=None, help="Managed toolset directory.")
 @click.option("--download-all", is_flag=True, help="Download all missing core ONNX models, tessdata_fast files, and EPUBCheck 5.4.0.")
-@click.option("--include-vlm", is_flag=True, help="Also download optional PaddleOCR-VL-1.6-GGUF + llama.cpp runtime for photographed books.")
+@click.option("--include-vlm", is_flag=True, help="Also download optional local Vision-LLM weights + llama.cpp CUDA runtime (defaults to GLM-OCR Q8_0, MIT).")
+@click.option("--vlm-model", type=click.Choice(["glm-ocr", "paddle-vl", "all"]), default="glm-ocr", show_default=True, help="Which optional VLM model to fetch with --include-vlm.")
 @click.option("--asset", "asset_ids", multiple=True, help="Specific asset_id(s) to download.")
 @click.option("--source-index", type=int, default=None, help="Pick a specific mirror index (omit for automatic failover).")
 @click.option("--import-local", "imports", multiple=True, help="Import local file as ASSET_ID=PATH (validates format & SHA-256).")
@@ -294,6 +325,7 @@ def cmd_setup(
     toolset_dir: Path | None,
     download_all: bool,
     include_vlm: bool,
+    vlm_model: str,
     asset_ids: tuple[str, ...],
     source_index: int | None,
     imports: tuple[str, ...],
@@ -327,6 +359,7 @@ def cmd_setup(
             force=force,
             source_index=source_index,
             include_vlm=include_vlm,
+            vlm_model=vlm_model,
             progress_cb=_cb,
         )
         click.echo("")

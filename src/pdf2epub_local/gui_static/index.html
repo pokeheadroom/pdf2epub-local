@@ -13,7 +13,7 @@
     <div class="brand">
       <img class="logo-mark" src="/static/favicon.svg" alt="pdf2epub-local" width="34" height="34" />
       <div>
-        <div class="brand-name">pdf2epub-local <span class="pill ver">v1.0.0</span></div>
+        <div class="brand-name">pdf2epub-local <span class="pill ver">v1.0.1</span></div>
         <div class="brand-sub">Zero-LLM · Offline-First · Permissive ONNX &amp; EPUB3</div>
       </div>
     </div>
@@ -34,7 +34,8 @@
       <div class="toolbar card">
         <div class="btn-group">
           <button id="btn-add-files" class="btn primary">+ Add PDF Files</button>
-          <button id="btn-add-folder" class="btn">+ Add Folder</button>
+          <button id="btn-add-folder" class="btn">+ Add PDF Folder</button>
+          <button id="btn-add-image-folder" class="btn">+ Add Image Folder</button>
           <label class="chk"><input type="checkbox" id="chk-recursive" /> Recursive</label>
           <button id="btn-clear-queue" class="btn ghost">Clear</button>
         </div>
@@ -54,6 +55,14 @@
       </div>
 
       <div class="options-bar card">
+        <label>Preset
+          <select id="opt-preset">
+            <option value="auto" selected>auto</option>
+            <option value="scanned-no-ocr">scanned-no-ocr</option>
+            <option value="photographed-pages">photographed-pages</option>
+            <option value="born-digital">born-digital</option>
+          </select>
+        </label>
         <label>Mode
           <select id="opt-mode">
             <option value="auto" selected>auto</option>
@@ -78,6 +87,7 @@
           </select>
         </label>
         <label class="chk"><input type="checkbox" id="opt-dewarp" /> Dewarp</label>
+        <label class="chk"><input type="checkbox" id="opt-no-covers" /> No Covers</label>
         <label class="chk"><input type="checkbox" id="opt-cache" checked /> Use Cache</label>
         <label class="out-dir-lbl">Output
           <span class="path-pick">
@@ -90,7 +100,8 @@
       <div id="manual-path-row" class="card manual-row hidden">
         <input type="text" id="manual-path-input" placeholder="Paste full path to a PDF file or folder (browser fallback mode)..." />
         <button id="btn-manual-add-file" class="btn sm">Add File</button>
-        <button id="btn-manual-add-folder" class="btn sm">Add Folder</button>
+        <button id="btn-manual-add-folder" class="btn sm">Add PDF Folder</button>
+        <button id="btn-manual-add-image-folder" class="btn sm">Add Image Folder</button>
       </div>
 
       <div class="card table-wrap">
@@ -107,7 +118,7 @@
             </tr>
           </thead>
           <tbody id="queue-tbody">
-            <tr><td colspan="7" class="empty-cell">No PDFs loaded yet. Click <strong>+ Add PDF Files</strong> or <strong>+ Add Folder</strong> to begin.</td></tr>
+            <tr><td colspan="7" class="empty-cell">No PDFs or image folders loaded yet. Click <strong>+ Add PDF Files</strong>, <strong>+ Add PDF Folder</strong>, or <strong>+ Add Image Folder</strong> to begin.</td></tr>
           </tbody>
         </table>
       </div>

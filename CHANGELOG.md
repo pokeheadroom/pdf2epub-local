@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.1 — Desktop GUI Image-Folder, Preset & No-Covers Wiring
+
+### Added
+- **Desktop GUI image-folder & preset controls (`gui_server.py`, `gui_static/index.html`, `gui_static/app.js`):**
+  - Added `+ Add Image Folder` button in the main toolbar and `Add Image Folder` in the manual fallback bar (`POST /api/queue/add-image-folder`), plus smart `add_folder()` fallback when a directory contains page images and no `*.pdf` files.
+  - Added `Preset` dropdown (`auto`, `scanned-no-ocr`, `photographed-pages`, `born-digital`) backed by `GET /api/presets` that auto-populates Mode, OCR, DPI, Bleed, Dewarp, and No Covers.
+  - Added `No Covers` checkbox wired through to both `run_pipeline()` and `convert_image_folder_to_epub()`.
+  - Dispatches `image_folder` queue jobs directly to `convert_image_folder_to_epub(...)`, exposes `input_kind` in `/api/state`, and disables PDF-only `Pre-flight`/`Inspect` buttons on unconverted image-folder rows.
+- **1 new GUI endpoint & wiring regression test** (`78/78` passing), including a signature guard against `convert_image_folder_to_epub()` parameter drift.
+
+### Fixed
+- **Preset & image-folder kwarg alignment (`gui_server.py`, `gui_static/app.js`):** Mapped GUI option keys (`bleed_clean`/`dewarp`) cleanly to `presets.py` fields (`bleed_strength`/`do_dewarp`) and `convert_image_folder_to_epub()` parameters (`preprocess_photos`, `skip_blank_pages`, `bleed_strength`, `do_dewarp`, `no_covers`, `photo_bleed_clip`).
+- **Preserved `v0.6.1`/`v1.0.0` assets:** Retains `/favicon.svg`, monochrome eye-on-page logo/icon, `scripts/fetch_deps.bat`, `--setup-download-all`, `--version`, and `metadata_enrich.py` HTTPS scheme guard.
+
 ## 1.0.0 — Image-Folder Pipeline, Presets, Iterative Review, Wikidata Authority Verification & Metadata Enrichment
 
 ### Added

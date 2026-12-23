@@ -1,4 +1,4 @@
-# `pdf2epub-local` (v1.0.0)
+# `pdf2epub-local` (v1.0.1)
 
 Zero-LLM, 100% local PDF/image-folder-to-EPUB3 converter engineered from real-world tests on archival scanned books (dense two-column chronicles with footnotes, single-column memoirs with corrupted PDF metadata and bleed-through, large-format photography books with essays, inset ads, reproduced newspaper pages, and panoramic spreads), photographed book-page folders, and born-digital illustrated books with embedded bookmarks, typography, and bidirectional notes.
 
@@ -6,11 +6,11 @@ Zero-LLM, 100% local PDF/image-folder-to-EPUB3 converter engineered from real-wo
 - **Privacy & Offline First:** Core conversion has no cloud APIs, no telemetry, no LLM calls, no `shell=True`, and `report.json` redacts absolute local filesystem paths to basenames by default. Optional Wikidata entity verification (`--verify-entities`) and Open Library / Google Books enrichment (`enrich`) are strictly opt-in HTTPS requests.
 - **Empirical results, failures & next steps:** See [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md) for verified benchmark outcomes and archival audit notes.
 
-## Release Downloads (`v1.0.0`)
+## Release Downloads (`v1.0.1`)
 
-- `pdf2epub-local-v1.0.0-win-x64-portable.zip` — standalone Windows desktop GUI executable with monochrome eye-on-page icon and `fetch_deps.bat` (zero ONNX weights bundled; multi-source toolset fetcher + local file import included)
-- `pdf2epub_local-1.0.0-py3-none-any.whl` — installable Python wheel
-- `pdf2epub_local-1.0.0.tar.gz` — source distribution
+- `pdf2epub-local-v1.0.1-win-x64-portable.zip` — standalone Windows desktop GUI executable with monochrome eye-on-page icon and `fetch_deps.bat` (zero ONNX weights bundled; multi-source toolset fetcher + local file import included)
+- `pdf2epub_local-1.0.1-py3-none-any.whl` — installable Python wheel
+- `pdf2epub_local-1.0.1.tar.gz` — source distribution
 - `SHA256SUMS.txt` — SHA-256 checksums
 
 ## Benchmark Results on Reference Corpus (All 4 Pass W3C EPUBCheck v5.4.0)
@@ -35,7 +35,7 @@ On Windows, run **`fetch_deps.bat`** (included inside the portable release zip a
 
 ```bash
 # Core install (MIT source + CC BY-SA 4.0 es_50k.txt)
-pip install pdf2epub_local-1.0.0-py3-none-any.whl
+pip install pdf2epub_local-1.0.1-py3-none-any.whl
 
 # Recommended extras: layer check + ONNX figure separation + Latin PP-OCRv5 + Desktop GUI
 pip install "pdf2epub-local[inspect,layout,neural-ocr,gui]"
@@ -90,4 +90,4 @@ pdf2epub-local gui
 python -m unittest discover -s tests -v
 ```
 
-`77/77` unit tests pass. See [`SECURITY.md`](SECURITY.md) for the offline/zero-LLM threat model and pre-release audit checklist.
+`78/78` unit tests pass. See [`SECURITY.md`](SECURITY.md) for the offline/zero-LLM threat model and pre-release audit checklist.

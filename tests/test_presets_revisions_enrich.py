@@ -280,6 +280,80 @@ class TestPresetsRevisionsAndEnrich(unittest.TestCase):
         self.assertEqual(len(out[1]["authority_candidates"]), 2)
         self.assertNotIn("verified", out[2])
 
+    def test_gui_image_folder_and_presets_endpoints(self) -> None:
+        import inspect
+        import urllib.request
+        from pdf2epub_local.gui_server import GuiAppState, start_gui_server
+        from pdf2epub_local.image_folder import convert_image_folder_to_epub
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            img_dir = root / "book_photos"
+            img_dir.mkdir()
+            for i in range(2):
+                im = Image.new("RGB", (400, 600), (245, 243, 238))
+                im.save(img_dir / f"page_{i+1:02d}.jpg", format="JPEG")
+
+            state = GuiAppState(output_dir=root / "out", toolset_dir=root / "tools")
+            srv, port = start_gui_server(state, port=0)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                hdr = {"X-PDF2EPUB-Token": state.token, "Content-Type": "application/json"}
+
+                # Check HTML exposes + Add Image Folder, Preset selector, No Covers, icon, and v1.0.1 badge
+                html_txt = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
+                self.assertIn("Add Image Folder", html_txt)
+                self.assertIn("opt-preset", html_txt)
+                self.assertIn("opt-no-covers", html_txt)
+                self.assertIn("/favicon.svg", html_txt)
+                self.assertIn("v1.0.1", html_txt)
+
+                # GET /favicon.svg preserved
+                fav = urllib.request.urlopen(f"{base}/favicon.svg")
+                self.assertEqual(fav.status, 200)
+
+                # GET /api/presets
+                req = urllib.request.Request(f"{base}/api/presets", headers={"X-PDF2EPUB-Token": state.token})
+                presets_data = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+                by_name = {p["name"]: p for p in presets_data["presets"]}
+                self.assertIn("photographed-pages", by_name)
+                self.assertIn("scanned-no-ocr", by_name)
+                self.assertEqual(by_name["photographed-pages"]["bleed_strength"], "strong")
+                self.assertTrue(by_name["photographed-pages"]["no_covers"])
+
+                # Guard against kwarg drift with convert_image_folder_to_epub()
+                sig = inspect.signature(convert_image_folder_to_epub)
+                for expected_kw in ("preprocess_photos", "skip_blank_pages", "bleed_strength", "do_dewarp", "no_covers", "photo_bleed_clip"):
+                    self.assertIn(expected_kw, sig.parameters)
+
+                # POST /api/queue/add-image-folder
+                body = json.dumps({"folder": str(img_dir), "recursive": False}).encode("utf-8")
+                req = urllib.request.Request(f"{base}/api/queue/add-image-folder", data=body, headers=hdr, method="POST")
+                added_data = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+                self.assertEqual(len(added_data["added"]), 1)
+                self.assertEqual(added_data["added"][0]["input_kind"], "image_folder")
+                self.assertEqual(added_data["added"][0]["n_pages"], 2)
+
+                # Smart add_folder() fallback on image-only directory
+                state.clear_queue()
+                req = urllib.request.Request(
+                    f"{base}/api/queue/add-folder",
+                    data=json.dumps({"folder": str(img_dir), "recursive": False}).encode("utf-8"),
+                    headers=hdr,
+                    method="POST",
+                )
+                fb_data = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+                self.assertEqual(len(fb_data["added"]), 1)
+                self.assertEqual(fb_data["added"][0]["input_kind"], "image_folder")
+
+                # GET /api/state exposes input_kind
+                req = urllib.request.Request(f"{base}/api/state", headers={"X-PDF2EPUB-Token": state.token})
+                st_data = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+                self.assertEqual(st_data["jobs"][0]["input_kind"], "image_folder")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

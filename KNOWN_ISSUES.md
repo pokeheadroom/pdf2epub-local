@@ -1,4 +1,8 @@
-# Known Issues, v1.0.0 Verification & Remaining Roadmap
+# Known Issues, v1.0.1 Verification & Remaining Roadmap
+
+## v1.0.1 Release Summary
+
+- **`v1.0.1` verified (`78/78` unit tests passing):** Completes the Desktop GUI wiring omitted from the initial `v1.0.0` patch (`+ Add Image Folder`, smart image-only `add_folder()` fallback, `POST /api/queue/add-image-folder`, `GET /api/presets`, `Preset` dropdown, `No Covers` checkbox, `image_folder` queue dispatch, and `input_kind` exposure/guards) while fixing preset/kwarg field alignment (`bleed_strength`, `do_dewarp`, `preprocess_photos`, `skip_blank_pages`) and preserving all `v0.6.1`/`v1.0.0` branding, `fetch_deps.bat`, `--setup-download-all`, `--version`, and HTTPS guards. Issued as a forward patch tag `v1.0.1` rather than rewriting published `v1.0.0`.
 
 ## v1.0.0 Release Summary
 

@@ -42,12 +42,14 @@ from .bootstrap import (
     read_tool_events,
 )
 from .forensics import inspect_pdf
+from .image_folder import convert_image_folder_to_epub, discover_images
 from .layout_onnx import equalize_panorama_seam
 from .normalize import SpanishNormalizer
 from .ocr import extract_embedded_lines
 from .pdf_backend import extract_page_links, open_pdf
 from .pipeline import run_pipeline
 from .preflight import run_preflight_check
+from .presets import PRESET_NAMES, list_presets_metadata, resolve_preset_options
 from .recovery import audit_epub_text_quality, detect_letter_spacing_anomaly
 from .vision import normalize_background_gray, render_page_rgb
 
@@ -68,6 +70,8 @@ class QueueItem:
     n_pages: int = 0
     size_mb: float = 0.0
     archetype: str = "pending"
+    input_kind: str = "pdf"  # "pdf" | "image_folder"
+    recursive: bool = False
     status: str = "queued"  # "queued" | "running" | "done" | "error" | "stopped"
     stage: str = "Queued"
     output_epub: str = ""
@@ -152,6 +156,8 @@ class GuiAppState:
             job = self.jobs_by_id.get(job_id)
         if job is None:
             raise FileNotFoundError("Unknown job_id")
+        if job.input_kind == "image_folder":
+            raise ValueError("Pre-flight is only available for PDF files (image folders skip PDF pre-flight).")
         with _PDFIUM_LOCK:
             res = run_preflight_check(job.pdf_path)
         with self.lock:
@@ -230,7 +236,40 @@ class GuiAppState:
         if not root.is_dir():
             return []
         globber = root.rglob("*.pdf") if recursive else root.glob("*.pdf")
-        return self.add_files([str(p) for p in sorted(globber)])
+        pdfs = [str(p) for p in sorted(globber)]
+        if pdfs:
+            return self.add_files(pdfs)
+        # If no PDFs are present, fall back to registering the folder as a scanned-image book
+        if discover_images(root, recursive=recursive):
+            return self.add_image_folder(folder, recursive=recursive)
+        return []
+
+    def add_image_folder(self, folder: str, recursive: bool = False) -> list[dict[str, Any]]:
+        root = Path(folder).resolve()
+        if not root.is_dir():
+            return []
+        imgs = discover_images(root, recursive=recursive)
+        if not imgs:
+            return []
+        with self.lock:
+            for j in self.jobs:
+                if Path(j.pdf_path).resolve() == root and j.input_kind == "image_folder":
+                    return [asdict(j)]
+            total_bytes = sum(p.stat().st_size for p in imgs if p.is_file())
+            jid = f"job-{secrets.token_hex(4)}"
+            item = QueueItem(
+                job_id=jid,
+                pdf_path=str(root),
+                filename=f"{root.name} (images)",
+                n_pages=len(imgs),
+                size_mb=round(total_bytes / (1024 * 1024), 2),
+                archetype="image_folder",
+                input_kind="image_folder",
+                recursive=recursive,
+            )
+            self.jobs.append(item)
+            self.jobs_by_id[jid] = item
+            return [asdict(item)]
 
     def register_existing_result(self, pdf_path: str, epub_path: str, work_dir: str, report_path: str | None = None) -> QueueItem | None:
         """Load an already-converted job directly into the inspector (also helpful for smoke tests)."""
@@ -278,16 +317,31 @@ class GuiAppState:
             self.running = True
             self.stop_requested = False
 
-        mode = str(opts.get("mode", "auto"))
+        preset_name = str(opts.get("preset", "auto"))
+        if preset_name not in PRESET_NAMES:
+            preset_name = "auto"
+        resolved = resolve_preset_options(
+            preset_name,
+            {
+                "mode": opts.get("mode"),
+                "ocr_mode": opts.get("ocr_mode"),
+                "dpi": int(opts["dpi"]) if opts.get("dpi") not in (None, "") else None,
+                "bleed_strength": opts.get("bleed_clean"),
+                "do_dewarp": opts.get("dewarp") if "dewarp" in opts else None,
+                "no_covers": opts.get("no_covers") if "no_covers" in opts else None,
+            },
+        )
+        mode = str(resolved.get("mode", "auto"))
         if mode not in ("auto", "reflow", "hybrid", "fxl"):
             mode = "auto"
-        ocr_mode = str(opts.get("ocr_mode", "always"))
+        ocr_mode = str(resolved.get("ocr_mode", "always"))
         if ocr_mode not in ("always", "auto", "embedded"):
             ocr_mode = "always"
-        dpi = max(120, min(400, int(opts.get("dpi", 280))))
+        dpi = max(120, min(400, int(resolved.get("dpi", 280))))
         workers = max(1, min(16, int(opts.get("workers", max(1, min(8, (os.cpu_count() or 4) - 2))))))
-        do_dewarp = bool(opts.get("dewarp", False))
-        bleed_clean = "strong" if opts.get("bleed_clean") == "strong" else "soft"
+        do_dewarp = bool(resolved.get("do_dewarp", False))
+        bleed_clean = "strong" if resolved.get("bleed_strength") == "strong" else "soft"
+        no_covers = bool(resolved.get("no_covers", False))
         use_cache = bool(opts.get("use_cache", True))
 
         def _runner() -> None:
@@ -315,19 +369,40 @@ class GuiAppState:
                     cap = _LogCaptureStream(self, nxt)
                     try:
                         with redirect_stdout(cap):
-                            rep = run_pipeline(
-                                Path(nxt.pdf_path),
-                                out_epub,
-                                work_dir,
-                                mode=mode,
-                                ocr_mode=ocr_mode,
-                                dpi=dpi,
-                                workers=workers,
-                                use_cache=use_cache,
-                                do_dewarp=do_dewarp,
-                                bleed_strength=bleed_clean,
-                                redact_paths=True,
-                            )
+                            if nxt.input_kind == "image_folder":
+                                rep = convert_image_folder_to_epub(
+                                    Path(nxt.pdf_path),
+                                    out_epub,
+                                    work_dir,
+                                    mode=mode,
+                                    ocr_mode=ocr_mode,
+                                    dpi=dpi,
+                                    workers=workers,
+                                    use_cache=use_cache,
+                                    do_dewarp=do_dewarp,
+                                    bleed_strength=bleed_clean,
+                                    redact_paths=True,
+                                    recursive=nxt.recursive,
+                                    preprocess_photos=bool(resolved.get("preprocess_photos", True)),
+                                    skip_blank_pages=bool(resolved.get("skip_blank_pages", True)),
+                                    no_covers=no_covers,
+                                    photo_bleed_clip=bool(resolved.get("photo_bleed_clip", False)),
+                                )
+                            else:
+                                rep = run_pipeline(
+                                    Path(nxt.pdf_path),
+                                    out_epub,
+                                    work_dir,
+                                    mode=mode,
+                                    ocr_mode=ocr_mode,
+                                    dpi=dpi,
+                                    workers=workers,
+                                    use_cache=use_cache,
+                                    do_dewarp=do_dewarp,
+                                    bleed_strength=bleed_clean,
+                                    redact_paths=True,
+                                    no_covers=no_covers,
+                                )
                         cap.flush()
                         with self.lock:
                             nxt.status = "done"
@@ -417,6 +492,7 @@ class GuiAppState:
                         "n_pages": j.n_pages,
                         "size_mb": j.size_mb,
                         "archetype": j.archetype,
+                        "input_kind": j.input_kind,
                         "status": j.status,
                         "stage": j.stage,
                         "elapsed_s": j.elapsed_s,
@@ -851,6 +927,8 @@ def make_handler(state: GuiAppState, native_api: Any | None = None) -> type[Base
             try:
                 if path == "/api/state":
                     self._send_json(state.get_state_snapshot())
+                elif path == "/api/presets":
+                    self._send_json({"presets": list_presets_metadata()})
                 elif path == "/api/toolset":
                     verify = qs.get("verify", ["0"])[0] == "1"
                     data = inspect_toolset(state.toolset_dir, verify_hashes=verify)
@@ -905,6 +983,10 @@ def make_handler(state: GuiAppState, native_api: Any | None = None) -> type[Base
                     folder = str(body.get("folder", ""))
                     rec = bool(body.get("recursive", False))
                     self._send_json({"added": state.add_folder(folder, recursive=rec)})
+                elif path == "/api/queue/add-image-folder":
+                    folder = str(body.get("folder", ""))
+                    rec = bool(body.get("recursive", False))
+                    self._send_json({"added": state.add_image_folder(folder, recursive=rec)})
                 elif path == "/api/queue/remove":
                     self._send_json({"ok": state.remove_job(str(body.get("job_id", "")))})
                 elif path == "/api/queue/clear":

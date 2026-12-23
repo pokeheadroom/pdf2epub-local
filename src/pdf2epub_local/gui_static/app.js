@@ -66,8 +66,41 @@
     }
   }
 
+  async function addImageFolderFlow() {
+    try {
+      const res = await apiPost("/api/dialog/pick-folder");
+      if (res.folder) {
+        await apiPost("/api/queue/add-image-folder", { folder: res.folder, recursive: $("chk-recursive").checked });
+        await pollState();
+      }
+    } catch {
+      $("manual-path-row").classList.remove("hidden");
+      $("manual-path-input").focus();
+    }
+  }
+
+  let presetMap = {};
+  (async () => {
+    try {
+      const res = await apiGet("/api/presets");
+      for (const p of res.presets || []) presetMap[p.name] = p;
+    } catch {}
+  })();
+  $("opt-preset")?.addEventListener("change", () => {
+    const p = presetMap[$("opt-preset").value];
+    if (!p) return;
+    if (p.mode) $("opt-mode").value = p.mode;
+    if (p.ocr_mode) $("opt-ocr").value = p.ocr_mode;
+    if (p.dpi) $("opt-dpi").value = String(p.dpi);
+    const bleed = p.bleed_strength || p.bleed_clean;
+    if (bleed) $("opt-bleed").value = bleed;
+    $("opt-dewarp").checked = Boolean(p.do_dewarp ?? p.dewarp);
+    $("opt-no-covers").checked = Boolean(p.no_covers);
+  });
+
   $("btn-add-files").addEventListener("click", addFilesFlow);
   $("btn-add-folder").addEventListener("click", addFolderFlow);
+  $("btn-add-image-folder").addEventListener("click", addImageFolderFlow);
   $("btn-manual-add-file").addEventListener("click", async () => {
     const p = $("manual-path-input").value.trim();
     if (!p) return;
@@ -79,6 +112,13 @@
     const p = $("manual-path-input").value.trim();
     if (!p) return;
     await apiPost("/api/queue/add-folder", { folder: p, recursive: $("chk-recursive").checked });
+    $("manual-path-input").value = "";
+    await pollState();
+  });
+  $("btn-manual-add-image-folder").addEventListener("click", async () => {
+    const p = $("manual-path-input").value.trim();
+    if (!p) return;
+    await apiPost("/api/queue/add-image-folder", { folder: p, recursive: $("chk-recursive").checked });
     $("manual-path-input").value = "";
     await pollState();
   });
@@ -96,12 +136,14 @@
   });
   $("btn-start").addEventListener("click", async () => {
     await apiPost("/api/jobs/start", {
+      preset: $("opt-preset").value,
       mode: $("opt-mode").value,
       ocr_mode: $("opt-ocr").value,
       dpi: parseInt($("opt-dpi").value, 10) || 280,
       workers: parseInt($("opt-workers").value, 10) || 4,
       bleed_clean: $("opt-bleed").value,
       dewarp: $("opt-dewarp").checked,
+      no_covers: $("opt-no-covers").checked,
       use_cache: $("opt-cache").checked,
       output_dir: $("opt-output-dir").value.trim(),
     });
@@ -218,7 +260,7 @@
     const tbody = $("queue-tbody");
     const jobs = appState.jobs || [];
     if (!jobs.length) {
-      tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">No PDFs loaded yet. Click <strong>+ Add PDF Files</strong> or <strong>+ Add Folder</strong> to begin.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">No PDFs or image folders loaded yet. Click <strong>+ Add PDF Files</strong>, <strong>+ Add PDF Folder</strong>, or <strong>+ Add Image Folder</strong> to begin.</td></tr>';
     } else {
       tbody.innerHTML = "";
       for (const j of jobs) {
@@ -255,6 +297,7 @@
         const bPre = document.createElement("button");
         bPre.className = "btn sm";
         bPre.textContent = "Pre-flight";
+        bPre.disabled = j.input_kind === "image_folder";
         bPre.onclick = async () => {
           bPre.disabled = true;
           try {
@@ -262,12 +305,13 @@
             showPreflightCard(pf, j.job_id);
             await pollState();
           } finally {
-            bPre.disabled = false;
+            bPre.disabled = j.input_kind === "image_folder";
           }
         };
         const bInsp = document.createElement("button");
         bInsp.className = "btn sm";
         bInsp.textContent = "Inspect";
+        bInsp.disabled = j.input_kind === "image_folder";
         bInsp.onclick = () => {
           activeJobId = j.job_id;
           syncJobSelector();

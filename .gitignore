@@ -1,4 +1,4 @@
-# Python / build artifacts
+﻿# Python / build artifacts
 __pycache__/
 *.py[cod]
 *$py.class
@@ -6,6 +6,7 @@ __pycache__/
 dist/
 build/
 build_exe/
+build_setup/
 toolset/
 .venv/
 venv/

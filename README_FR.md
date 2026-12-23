@@ -4,7 +4,7 @@
   <p><b>Convertisseur local hors ligne de PDF et livres photographiés vers EPUB3.<br/>Extraction vectorielle sans perte pour PDF numériques, <code>GLM-OCR Q8_0</code> (MIT) local par défaut pour photos et scans difficiles, zéro cloud, zéro AGPL.</b></p>
   <p><a href="README.md">English</a> · <a href="README_ES.md">Español</a> · <a href="README_PT.md">Português</a> · <b>Français</b></p>
   <p>
-    <a href="https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.0.0"><img alt="Version" src="https://img.shields.io/badge/version-v2.0.0-10b981?style=flat-square" /></a>
+    <a href="https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.1.0"><img alt="Version" src="https://img.shields.io/badge/version-v2.1.0-10b981?style=flat-square" /></a>
     <a href="LICENSE"><img alt="Licence" src="https://img.shields.io/badge/licence-MIT-3b82f6?style=flat-square" /></a>
     <img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white" />
     <img alt="Plateforme" src="https://img.shields.io/badge/plateforme-Windows%20%7C%20Linux%20%7C%20macOS-475569?style=flat-square" />
@@ -76,10 +76,10 @@
 
 ## Installation
 
-### Windows portable
-1. Téléchargez **`pdf2epub-local-v2.0.0-win-x64-portable.zip`** depuis [Releases](https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.0.0) et extrayez l'archive.
-2. Lancez **`fetch_deps.bat`** pour récupérer et vérifier (SHA-256) les modèles ONNX, `tessdata_fast` et EPUBCheck `5.4.0`.
-3. Ouvrez **`pdf2epub-local-gui.exe`** puis cliquez sur **`Fetch Optional GLM-OCR (CUDA)`** dans **Toolset & Models** (ou utilisez le runtime Vulkan de `29.7 MB`).
+### Assistant d'installation Windows (recommandé)
+1. Téléchargez et lancez **`pdf2epub-local-Setup-v2.1.0-win-x64.exe`** depuis [Releases](https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.1.0) (sans droits administrateur).
+2. Choisissez **Recommended for This PC** (détection `NVIDIA CUDA`, `Vulkan`, `Tesseract`, `Java` et espace disque) ou sélectionnez vos outils.
+3. Mettez à jour ensuite via **`Setup & Updates`** (`pdf2epub-local update`) en conservant modèles et historique. *(L'archive `pdf2epub-local-v2.1.0-win-x64-portable.zip` + `fetch_deps.bat` reste disponible.)*
 
 ### Python / CLI
 
@@ -91,4 +91,4 @@ pdf2epub-local convert "./photos_livre" -o "out/livre.epub" --preset photographe
 pdf2epub-local gui
 ```
 
-Prérequis externes : **Tesseract OCR 5** et **Java JRE 17+** (optionnel pour EPUBCheck). Licence **MIT** ([`LICENSE`](LICENSE)) ; `es_50k.txt` sous **CC BY-SA 4.0** ([`NOTICE.md`](NOTICE.md)). Tests : **`84/84 OK`**. Voir [`SECURITY.md`](SECURITY.md) et [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md).
+Prérequis externes : **Tesseract OCR 5** et **Java JRE 17+** (optionnel pour EPUBCheck). Licence **MIT** ([`LICENSE`](LICENSE)) ; `es_50k.txt` sous **CC BY-SA 4.0** ([`NOTICE.md`](NOTICE.md)). Tests : **`90/90 OK`**. Voir [`SECURITY.md`](SECURITY.md) et [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md).

@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="pdf2epub-token" content="__SESSION_TOKEN__" />
+  <title>pdf2epub-local Setup Wizard</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/static/wizard.css" />
+</head>
+<body>
+  <div class="wizard-shell">
+    <header class="wiz-header">
+      <div class="wiz-brand">
+        <img src="/static/favicon.svg" width="44" height="44" alt="pdf2epub-local icon" class="wiz-icon" />
+        <div>
+          <div class="wiz-title">pdf2epub-local <span id="wiz-ver" class="pill ver">v2.1.0</span> <span id="wiz-mode" class="pill">Setup</span></div>
+          <div class="wiz-sub">Offline-First Local PDF &amp; Photo to EPUB3 · Persistent Installation &amp; Tool Manager</div>
+        </div>
+      </div>
+      <div class="steps" role="list">
+        <span class="step active" data-step="1">1. Welcome</span>
+        <span class="step" data-step="2">2. Tools</span>
+        <span class="step" data-step="3">3. Install</span>
+        <span class="step" data-step="4">4. Done</span>
+      </div>
+    </header>
+
+    <main class="wiz-body">
+      <!-- STEP 1: WELCOME -->
+      <section id="step-1" class="step-pane active">
+        <div class="welcome-hero">
+          <img src="/static/favicon.svg" width="84" height="84" alt="pdf2epub-local" class="hero-icon" />
+          <h1>Welcome to pdf2epub-local</h1>
+          <p class="muted">Install once and update in-place from future releases — your downloaded models, genre dictionaries, settings, and conversion progress stay untouched across updates.</p>
+        </div>
+
+        <div class="field-grid">
+          <label class="field" id="install-dir-wrap">
+            <span>Application Install Folder</span>
+            <input type="text" id="wiz-install-dir" />
+            <small class="muted">Per-user install (no Administrator / UAC prompt required).</small>
+          </label>
+          <div class="field">
+            <span>Persistent Data &amp; Models Folder</span>
+            <div id="wiz-data-root" class="readonly-box">—</div>
+            <small class="muted">Preserved across every update: models, toolset, dictionaries, and job history.</small>
+          </div>
+        </div>
+
+        <div class="chk-row" id="shortcut-options">
+          <label class="chk"><input type="checkbox" id="chk-desktop" checked /> Create Desktop shortcut</label>
+          <label class="chk"><input type="checkbox" id="chk-start-menu" checked /> Create Start Menu shortcut</label>
+          <label class="chk"><input type="checkbox" id="chk-auto-upd" checked /> Check GitHub Releases for updates</label>
+        </div>
+        <div id="wiz-source-note" class="note-box muted small hidden"></div>
+      </section>
+
+      <!-- STEP 2: HARDWARE & TOOL SELECTION -->
+      <section id="step-2" class="step-pane">
+        <div class="compat-strip" id="compat-strip"></div>
+        <div id="rec-reason" class="rec-callout"></div>
+
+        <div class="section-lbl">Select a Preset</div>
+        <div id="preset-cards" class="preset-grid"></div>
+
+        <div class="section-lbl" style="margin-top:14px;">Customize Individual Tools <span id="total-size" class="pill info">0 MB</span></div>
+        <div id="group-list" class="group-list"></div>
+      </section>
+
+      <!-- STEP 3: PROGRESS -->
+      <section id="step-3" class="step-pane">
+        <div class="prog-card">
+          <div class="prog-top">
+            <strong id="prog-label">Preparing…</strong>
+            <span id="prog-pct">0%</span>
+          </div>
+          <div class="progress-track"><div id="prog-fill" class="progress-fill"></div></div>
+        </div>
+        <pre id="wiz-log" class="wiz-log"></pre>
+        <div id="wiz-error" class="err-box hidden"></div>
+      </section>
+
+      <!-- STEP 4: COMPLETE -->
+      <section id="step-4" class="step-pane">
+        <div class="welcome-hero">
+          <div class="done-badge">✓</div>
+          <h1>Ready to Convert!</h1>
+          <p class="muted" id="done-summary">pdf2epub-local and your selected tools are installed and ready to use offline.</p>
+        </div>
+        <div id="done-details" class="done-grid"></div>
+      </section>
+    </main>
+
+    <footer class="wiz-footer">
+      <button id="btn-back" class="btn ghost" disabled>← Back</button>
+      <div class="foot-right">
+        <button id="btn-next" class="btn primary">Continue →</button>
+        <button id="btn-install" class="btn accent hidden">Install &amp; Fetch Tools</button>
+        <button id="btn-launch" class="btn accent hidden">Launch pdf2epub-local</button>
+      </div>
+    </footer>
+  </div>
+  <script src="/static/wizard.js"></script>
+</body>
+</html>

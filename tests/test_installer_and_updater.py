@@ -1,0 +1,197 @@
+"""Unit tests for Setup Wizard, hardware compatibility presets, persistent state, and in-place updater."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+from pdf2epub_local.bootstrap import ASSET_MANIFEST
+from pdf2epub_local.gui_server import GuiAppState, QueueItem, start_gui_server
+from pdf2epub_local.install_state import (
+    TOOL_GROUPS,
+    expand_groups_to_asset_ids,
+    load_install_state,
+    resolve_recommended_preset,
+    save_install_state,
+)
+from pdf2epub_local.updater import (
+    _validate_https_url,
+    build_apply_update_ps1,
+    is_newer_version,
+    parse_semver,
+    parse_sha256sums,
+    stage_in_place_update,
+    verify_release_zip,
+)
+from pdf2epub_local.wizard_server import WizardState, start_wizard_server
+
+
+class TestInstallerAndUpdater(unittest.TestCase):
+    def test_hardware_recommended_preset_selection(self) -> None:
+        p_cuda, g_cuda, _ = resolve_recommended_preset({"has_nvidia": True, "nvidia_vram_mb": 8192, "has_vulkan": True, "free_disk_gb": 20.0})
+        self.assertEqual(p_cuda, "studio-cuda")
+        self.assertIn("glm_ocr", g_cuda)
+        self.assertIn("llama_cuda", g_cuda)
+
+        p_vk, g_vk, _ = resolve_recommended_preset({"has_nvidia": False, "nvidia_vram_mb": 0, "has_vulkan": True, "free_disk_gb": 10.0})
+        self.assertEqual(p_vk, "studio-vulkan")
+        self.assertIn("glm_ocr", g_vk)
+        self.assertIn("llama_vulkan", g_vk)
+        self.assertNotIn("llama_cuda", g_vk)
+
+        p_cpu, g_cpu, _ = resolve_recommended_preset({"has_nvidia": False, "nvidia_vram_mb": 0, "has_vulkan": False, "free_disk_gb": 10.0})
+        self.assertEqual(p_cpu, "classic-light")
+        self.assertEqual(g_cpu, ["core_onnx", "tessdata", "epubcheck"])
+
+        p_low, _, _ = resolve_recommended_preset({"has_nvidia": True, "nvidia_vram_mb": 8192, "has_vulkan": True, "free_disk_gb": 1.2})
+        self.assertEqual(p_low, "classic-light")
+
+    def test_tool_groups_map_to_real_manifest_assets(self) -> None:
+        manifest_ids = {a.asset_id for a in ASSET_MANIFEST}
+        all_ids = expand_groups_to_asset_ids([g["id"] for g in TOOL_GROUPS])
+        self.assertTrue(all_ids)
+        for aid in all_ids:
+            self.assertIn(aid, manifest_ids, f"Unknown asset_id in TOOL_GROUPS: {aid}")
+
+    def test_install_state_and_gui_queue_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ts = root / "toolset"
+            dr = root
+            save_install_state({"wizard_completed": True, "installed_version": "2.1.0", "selected_preset": "studio-cuda"}, dr)
+            loaded = load_install_state(dr)
+            self.assertTrue(loaded["wizard_completed"])
+            self.assertEqual(loaded["selected_preset"], "studio-cuda")
+
+            s1 = GuiAppState(toolset_dir=ts, data_root=dr)
+            s1.save_options({"preset": "photographed-pages", "ocr_engine": "glm-ocr", "dpi": 240, "output_dir": str(root / "epubs")})
+            s1.jobs.append(QueueItem(
+                job_id="hist-1",
+                pdf_path="book.pdf",
+                filename="book.pdf",
+                n_pages=120,
+                size_mb=4.2,
+                archetype="text_reflowable_1col",
+                status="done",
+                stage="Done",
+                report={"epubcheck": {"ok": True, "errors": 0, "warnings": 0}, "total_body_words": 42000},
+            ))
+            s1._persist_queue_state()
+
+            # Simulate restart / post-update launch on the same persistent data_root
+            s2 = GuiAppState(toolset_dir=ts, data_root=dr)
+            self.assertEqual(s2.saved_options["preset"], "photographed-pages")
+            self.assertEqual(s2.saved_options["ocr_engine"], "glm-ocr")
+            self.assertEqual(len(s2.jobs), 1)
+            self.assertEqual(s2.jobs[0].filename, "book.pdf")
+            self.assertEqual(s2.jobs[0].report["total_body_words"], 42000)
+
+    def test_updater_semver_allowlist_sha_and_staging(self) -> None:
+        self.assertEqual(parse_semver("v2.1.0"), (2, 1, 0))
+        self.assertTrue(is_newer_version("v2.2.0", "2.1.0"))
+        self.assertFalse(is_newer_version("2.1.0", "2.1.0"))
+        self.assertFalse(is_newer_version("v2.0.9", "2.1.0"))
+
+        _validate_https_url("https://api.github.com/repos/pokeheadroom/pdf2epub-local/releases/latest")
+        _validate_https_url("https://github.com/pokeheadroom/pdf2epub-local/releases/download/v2.1.0/pdf2epub-local-v2.1.0-win-x64-portable.zip")
+        with self.assertRaises(ValueError):
+            _validate_https_url("http://github.com/a/b")
+        with self.assertRaises(ValueError):
+            _validate_https_url("https://evil.example.com/a.zip")
+
+        sums = parse_sha256sums("a" * 64 + "  pdf2epub-local-v2.1.0-win-x64-portable.zip\n")
+        self.assertEqual(sums["pdf2epub-local-v2.1.0-win-x64-portable.zip"], "a" * 64)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            good_zip = root / "good.zip"
+            with zipfile.ZipFile(good_zip, "w") as z:
+                z.writestr("pdf2epub-local-gui.exe", b"MZ_STUB")
+                z.writestr(".portable", b"portable")
+            good_sha = hashlib.sha256(good_zip.read_bytes()).hexdigest()
+            self.assertTrue(verify_release_zip(good_zip, expected_sha256=good_sha)["ok"])
+            with self.assertRaises(ValueError):
+                verify_release_zip(good_zip, expected_sha256="b" * 64)
+
+            bad_trav = root / "trav.zip"
+            with zipfile.ZipFile(bad_trav, "w") as z:
+                z.writestr("../evil.exe", b"nope")
+            with self.assertRaises(ValueError):
+                verify_release_zip(bad_trav)
+
+            inst_dir = root / "app"
+            inst_dir.mkdir()
+            staged = stage_in_place_update(good_zip, inst_dir, new_version="2.2.0", pid_to_wait=0, relaunch=False, launch_helper=False, work_dir=root / "upd")
+            self.assertTrue(staged["ok"])
+            ps_txt = Path(staged["script_path"]).read_text(encoding="utf-8")
+            self.assertIn(".bak", ps_txt)
+            self.assertIn("DisplayVersion", ps_txt)
+
+            # Portable preservation script leaves toolset, data, .portable untouched
+            ps_port = build_apply_update_ps1(staged_dir=Path(staged["staged_dir"]), install_dir=inst_dir, pid_to_wait=0, new_version="2.2.0", preserve_portable=True, relaunch=False)
+            self.assertIn("'toolset'", ps_port)
+            self.assertIn("'data'", ps_port)
+            self.assertIn("'.portable'", ps_port)
+
+    def test_wizard_server_auth_and_gpu_compatibility_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_caps = {
+                "has_nvidia": False, "nvidia_gpu_name": "", "nvidia_vram_mb": 0,
+                "cuda_compatible": False, "has_vulkan": True, "free_disk_gb": 15.0,
+                "tesseract_found": True, "java_found": False,
+                "recommended_preset_id": "studio-vulkan",
+                "recommended_groups": ["core_onnx", "tessdata", "epubcheck", "glm_ocr", "llama_vulkan"],
+                "recommended_reason": "Vulkan recommended",
+            }
+            with mock.patch("pdf2epub_local.wizard_server.detect_system_capabilities", return_value=fake_caps):
+                ws = WizardState(mode="install", install_dir=root / "inst", data_root=root / "data")
+            srv, port = start_wizard_server(ws, port=0)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                html_txt = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
+                self.assertIn("Setup Wizard", html_txt)
+                self.assertIn("/favicon.svg", html_txt)
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}/api/wizard/init")
+                self.assertEqual(ctx.exception.code, 403)
+                req = urllib.request.Request(f"{base}/api/wizard/init", headers={"X-PDF2EPUB-Token": ws.token})
+                data = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+                by_id = {g["id"]: g for g in data["groups"]}
+                self.assertFalse(by_id["llama_cuda"]["compatible"])
+                self.assertTrue(by_id["llama_vulkan"]["compatible"])
+                self.assertEqual(data["capabilities"]["recommended_preset_id"], "studio-vulkan")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_gui_server_wizard_and_update_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = GuiAppState(output_dir=root / "out", toolset_dir=root / "ts", data_root=root)
+            srv, port = start_gui_server(state, port=0)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                hdr = {"X-PDF2EPUB-Token": state.token, "Content-Type": "application/json"}
+                wiz_html = urllib.request.urlopen(f"{base}/wizard").read().decode("utf-8")
+                self.assertIn("Setup Wizard", wiz_html)
+                req = urllib.request.Request(f"{base}/api/options/save", data=json.dumps({"preset": "born-digital", "dpi": 220}).encode("utf-8"), headers=hdr, method="POST")
+                saved = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+                self.assertEqual(saved["options"]["preset"], "born-digital")
+                req2 = urllib.request.Request(f"{base}/api/updates/status", headers={"X-PDF2EPUB-Token": state.token})
+                ust = json.loads(urllib.request.urlopen(req2).read().decode("utf-8"))
+                self.assertEqual(ust["version"], "2.1.0")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

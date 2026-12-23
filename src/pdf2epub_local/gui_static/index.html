@@ -13,7 +13,7 @@
     <div class="brand">
       <img class="logo-mark" src="/static/favicon.svg" alt="pdf2epub-local" width="34" height="34" />
       <div>
-        <div class="brand-name">pdf2epub-local <span class="pill ver">v2.0.0</span></div>
+        <div class="brand-name">pdf2epub-local <span class="pill ver">v2.1.0</span></div>
         <div class="brand-sub">Offline-First · Local GLM-OCR &amp; Tesseract/RapidOCR · Permissive EPUB3</div>
       </div>
     </div>
@@ -23,6 +23,7 @@
       <button class="tab" data-tab="toolset" role="tab">Toolset &amp; Models</button>
     </nav>
     <div class="status-cluster">
+      <button id="btn-setup-updates" class="btn sm ghost" title="Open tool wizard or check GitHub Releases for updates">Setup &amp; Updates</button>
       <span id="global-status-dot" class="dot idle"></span>
       <span id="global-status-text">Ready</span>
     </div>
@@ -341,6 +342,30 @@
         <button id="btn-vlm-modal-cancel" class="btn ghost">Cancel</button>
         <button id="btn-vlm-modal-classic" class="btn">Continue with Classic OCR</button>
         <button id="btn-vlm-modal-fetch" class="btn accent">Fetch GLM-OCR (1.37 GB)</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="update-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="upd-modal-title">
+    <div class="modal-card card" style="max-width:600px;border-color:rgba(59,130,246,0.5);">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+        <div id="upd-modal-title" class="section-title" style="margin:0;">Setup Wizard &amp; In-Place Updater</div>
+        <span id="upd-cur-ver" class="pill ver">v2.1.0</span>
+      </div>
+      <div id="upd-paths" class="muted small" style="margin:8px 0 12px;line-height:1.5;"></div>
+      <div id="upd-status-box" class="note-box small muted" style="margin-bottom:10px;">Click <strong>Check for Updates</strong> to compare against the latest GitHub release. Downloaded models, dictionaries, and conversion progress are always kept.</div>
+      <pre id="upd-notes" class="wiz-mini-notes hidden"></pre>
+      <div id="upd-prog-wrap" class="hidden" style="margin:10px 0;">
+        <div class="dl-row"><span id="upd-prog-lbl">Downloading…</span><span id="upd-prog-pct">0%</span></div>
+        <div class="progress-track"><div id="upd-prog-fill" class="progress-fill"></div></div>
+      </div>
+      <div class="btn-group" style="justify-content:space-between;margin-top:12px;">
+        <button id="btn-open-wizard" class="btn">Open Tool Wizard</button>
+        <div class="btn-group">
+          <button id="btn-upd-close" class="btn ghost">Close</button>
+          <button id="btn-upd-check" class="btn primary">Check for Updates</button>
+          <button id="btn-upd-apply" class="btn accent hidden">Download &amp; Install Update</button>
+        </div>
       </div>
     </div>
   </div>

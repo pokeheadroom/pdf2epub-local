@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.0 — Branded Setup Wizard, Hardware-Matched Tool Presets & In-Place Updater
+
+### Added
+- **Standalone Setup Wizard (`pdf2epub-local-Setup-v2.1.0-win-x64.exe`, `wizard_server.py`, `packaging/setup_wizard.spec`):** Branded dark-mode `pywebview` installer featuring the monochrome eye-on-page logo, 4-step workflow (`Welcome` → `Tools` → `Install` → `Done`), per-user install (`%LOCALAPPDATA%\Programs\pdf2epub-local`, zero UAC/admin required), Desktop & Start Menu shortcuts, per-user HKCU Installed Apps / Uninstall registration (preserving downloaded data by default), and offline sibling `.zip` detection with automatic GitHub Releases fallback.
+- **Local hardware compatibility probe & recommended presets (`install_state.py`):** Detects `NVIDIA CUDA`, `Vulkan`, `Tesseract`, `Java`, RAM, and free disk space strictly locally (never transmitted or saved in public reports) and pre-selects **`Recommended for This PC`** (`studio-cuda`, `studio-vulkan`, or `classic-light`) while clearly warning if `CUDA 12.4` is checked on a non-NVIDIA machine.
+- **Safe in-place updater (`updater.py`, CLI `update`, GUI `Setup & Updates` modal):** Checks GitHub Releases over allowlisted HTTPS, validates `SHA256SUMS.txt`, ZIP CRCs, and path-traversal guards, then swaps **only** application binaries via a detached `.bak`-rollback PowerShell helper while preserving `toolset/` models, `dictionaries/`, `install_state.json`, and `state/queue_state.json`.
+- **Persistent progress & preferences (`install_state.py`, `gui_server.py`):** Restores converted book history, metrics, EPUBCheck badges, active output folder, and selected preset/engine/toolbar options across restarts and upgrades.
+- **New CLI commands:** `pdf2epub-local wizard` and `pdf2epub-local update [--check] [--yes]`, plus `--wizard`, `--uninstall`, and `--post-update` flags on `pdf2epub-local-gui.exe`.
+- **6 new unit tests** + live PowerShell in-place swap verification (`90/90` passing).
+
 ## 2.0.0 — Default Local `GLM-OCR Q8_0`, Auto Recommendation Prompts & 4-Language Showcase Docs
 
 ### Added

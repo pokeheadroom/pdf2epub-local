@@ -379,10 +379,75 @@ def cmd_setup(
 @click.option("--browser", is_flag=True, help="Open in default web browser instead of native WebView2 window.")
 @click.option("--port", type=int, default=0, help="Local loopback port (0 = ephemeral).")
 def cmd_gui(output_dir: Path | None, toolset_dir: Path | None, browser: bool, port: int) -> None:
-    """Launch the desktop GUI with queue runner, toolset fetcher, and onion-skin viewer."""
+    """Launch the desktop GUI with queue runner, toolset fetcher, updater, and onion-skin viewer."""
     from .gui_app import launch_gui
 
     launch_gui(output_dir=output_dir, toolset_dir=toolset_dir, browser_only=browser, port=port)
+
+
+@main.command("wizard")
+@click.option("--mode", type=click.Choice(["modify", "install"]), default="modify", show_default=True)
+@click.option("--browser", is_flag=True, help="Open in default web browser instead of native WebView2 window.")
+def cmd_wizard(mode: str, browser: bool) -> None:
+    """Launch the interactive Setup & Tool Selection Wizard (hardware-matched presets)."""
+    import webbrowser
+    from .wizard_server import WizardState, start_wizard_server
+
+    state = WizardState(mode=mode)
+    srv, port = start_wizard_server(state, port=0)
+    url = f"http://127.0.0.1:{port}/"
+    if browser:
+        click.echo(f"pdf2epub-local Setup Wizard running at {url} (Ctrl+C to stop)")
+        webbrowser.open(url)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.shutdown()
+        return
+    try:
+        import webview  # type: ignore
+
+        win = webview.create_window("pdf2epub-local Setup Wizard", url=url, width=980, height=700, min_size=(820, 580))
+        state._window_close_cb = lambda: win.destroy()
+        webview.start()
+    finally:
+        srv.shutdown()
+
+
+@main.command("update")
+@click.option("--check", is_flag=True, help="Only check GitHub Releases for a newer version without downloading.")
+@click.option("--yes", "-y", is_flag=True, help="Download and stage the update without confirmation prompt.")
+def cmd_update(check: bool, yes: bool) -> None:
+    """Check for updates on GitHub Releases and apply an in-place upgrade keeping tools and progress."""
+    import sys
+    from .install_state import load_install_state
+    from .updater import check_for_updates, download_and_verify_update, stage_in_place_update
+
+    info = check_for_updates(__version__)
+    click.echo(json.dumps({
+        "current_version": info["current_version"],
+        "latest_version": info["latest_version"],
+        "update_available": info["update_available"],
+        "asset_name": info["asset_name"],
+        "expected_sha256": info["expected_sha256"],
+        "release_url": info["release_url"],
+    }, ensure_ascii=False, indent=2))
+    if check or not info["update_available"]:
+        return
+    if not getattr(sys, "frozen", False):
+        click.echo("Source/pip install detected — run `pip install --upgrade` or pull the latest git tag.")
+        return
+    if not yes and not click.confirm(f"Download and install v{info['latest_version']} (preserving tools & progress)?", default=True):
+        return
+    dl = download_and_verify_update(info)
+    inst_dir = Path(load_install_state().get("install_dir") or Path(sys.executable).resolve().parent)
+    if (Path(sys.executable).resolve().parent / ".portable").exists():
+        inst_dir = Path(sys.executable).resolve().parent
+    stage_in_place_update(Path(dl["zip_path"]), inst_dir, new_version=info["latest_version"], relaunch=True)
+    click.echo(f"Update v{info['latest_version']} staged. Exiting to apply...")
+    raise SystemExit(0)
 
 
 if __name__ == "__main__":

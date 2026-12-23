@@ -260,3 +260,9 @@ code { background: var(--bg); padding: 1px 5px; border-radius: 4px; border: 1px 
   display: flex; align-items: center; justify-content: center; padding: 20px;
 }
 .modal-card { max-width: 540px; width: 100%; border-color: rgba(245, 158, 11, 0.55); box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6); }
+.note-box { background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.35); border-radius: 8px; padding: 9px 12px; line-height: 1.45; }
+.wiz-mini-notes {
+  margin: 0 0 10px; max-height: 150px; overflow: auto; white-space: pre-wrap;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
+  padding: 8px 10px; font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: #c7d2e4;
+}

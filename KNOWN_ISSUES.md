@@ -1,4 +1,9 @@
-# Known Issues, v2.0.0 Verification & Remaining Roadmap
+# Known Issues, v2.1.0 Verification & Remaining Roadmap
+
+## v2.1.0 Release Summary
+
+- **`v2.1.0` verified (`90/90` unit tests + live PowerShell in-place swap check):** Adds the branded standalone Windows Setup Wizard (`pdf2epub-local-Setup-v2.1.0-win-x64.exe`), hardware-matched tool presets (`studio-cuda`, `studio-vulkan`, `classic-light`, `custom`), safe `SHA256SUMS.txt`-verified in-place updater (`.bak` rollback), and persistent `install_state.json` / `state/queue_state.json` across restarts and upgrades.
+- **Installer note:** Uses a lightweight self-contained `pywebview` Setup Wizard executable (per-user HKCU install, zero UAC, zero bundled `.onnx`/`.gguf` weights) rather than WiX/NSIS/Inno Setup `.msi` packages.
 
 ## v2.0.0 Release Summary
 

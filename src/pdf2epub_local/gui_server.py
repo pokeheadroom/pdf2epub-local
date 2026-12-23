@@ -32,6 +32,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from . import __version__
 from .bootstrap import (
     apply_toolset_env,
     clear_tool_events,
@@ -41,6 +42,20 @@ from .bootstrap import (
     inspect_toolset,
     read_tool_events,
 )
+from .install_state import (
+    get_data_root,
+    is_portable_install,
+    load_install_state,
+    load_queue_state,
+    save_install_state,
+    save_queue_state,
+)
+from .updater import (
+    check_for_updates,
+    download_and_verify_update,
+    stage_in_place_update,
+)
+from .wizard_server import WizardState
 from .forensics import inspect_pdf
 from .image_folder import convert_image_folder_to_epub, discover_images
 from .layout_onnx import equalize_panorama_seam
@@ -110,11 +125,19 @@ _PDFIUM_LOCK = threading.Lock()
 
 
 class GuiAppState:
-    def __init__(self, output_dir: Path | None = None, toolset_dir: Path | None = None) -> None:
+    def __init__(self, output_dir: Path | None = None, toolset_dir: Path | None = None, data_root: Path | None = None) -> None:
         self.token = secrets.token_urlsafe(24)
         self.lock = threading.RLock()
         self.toolset_dir = (toolset_dir or get_default_toolset_dir()).resolve()
+        self.data_root = (data_root or (self.toolset_dir.parent if toolset_dir is not None else get_data_root())).resolve()
         apply_toolset_env(self.toolset_dir)
+
+        self.install_state = load_install_state(self.data_root)
+        self.saved_options: dict[str, Any] = {}
+        self.update_info: dict[str, Any] | None = None
+        self.update_progress: dict[str, Any] = {"status": "idle", "pct": 0.0, "label": "", "error": ""}
+        self._update_running = False
+        self.wizard_state: WizardState | None = None
 
         default_out = output_dir or (Path.home() / "Documents" / "pdf2epub-local-output")
         self.output_dir = default_out
@@ -133,6 +156,126 @@ class GuiAppState:
         self._rgb_lru: OrderedDict[tuple[str, int, int], np.ndarray] = OrderedDict()
         self._page_links_cache: dict[tuple[str, int], int] = {}
         self._normalizer: SpanishNormalizer | None = None
+        self._restore_queue_state()
+
+    def _restore_queue_state(self) -> None:
+        saved = load_queue_state(self.data_root)
+        opts = saved.get("options") or {}
+        if isinstance(opts, dict):
+            self.saved_options = dict(opts)
+            if opts.get("output_dir") and self.output_dir == (Path.home() / "Documents" / "pdf2epub-local-output"):
+                self.output_dir = Path(str(opts["output_dir"]))
+        for rec in saved.get("jobs") or []:
+            try:
+                st = str(rec.get("status") or "done")
+                if st == "running":
+                    st = "queued"
+                p = str(rec.get("pdf_path") or "")
+                if st == "queued" and p and not Path(p).exists():
+                    continue
+                item = QueueItem(
+                    job_id=str(rec.get("job_id") or f"job-{secrets.token_hex(4)}"),
+                    pdf_path=p,
+                    filename=str(rec.get("filename") or Path(p).name),
+                    n_pages=int(rec.get("n_pages") or 0),
+                    size_mb=float(rec.get("size_mb") or 0.0),
+                    archetype=str(rec.get("archetype") or "pending"),
+                    input_kind=str(rec.get("input_kind") or "pdf"),
+                    recursive=bool(rec.get("recursive", False)),
+                    status=st,
+                    stage=str(rec.get("stage") or st),
+                    output_epub=str(rec.get("output_epub") or ""),
+                    work_dir=str(rec.get("work_dir") or ""),
+                    report=dict(rec.get("report") or {}),
+                    audit=dict(rec.get("audit") or {}),
+                    preflight=dict(rec.get("preflight") or {}),
+                    error=str(rec.get("error") or ""),
+                    elapsed_s=float(rec.get("elapsed_s") or 0.0),
+                )
+                self.jobs.append(item)
+                self.jobs_by_id[item.job_id] = item
+            except Exception:
+                continue
+
+    def _persist_queue_state(self) -> None:
+        try:
+            with self.lock:
+                payload = {
+                    "options": dict(self.saved_options),
+                    "jobs": [asdict(j) for j in self.jobs[-100:]],
+                }
+            save_queue_state(payload, self.data_root)
+        except Exception:
+            pass
+
+    def save_options(self, opts: dict[str, Any]) -> dict[str, Any]:
+        with self.lock:
+            for k in ("preset", "mode", "ocr_engine", "ocr_mode", "dpi", "workers", "bleed_clean", "dewarp", "no_covers", "use_cache", "output_dir"):
+                if k in opts:
+                    self.saved_options[k] = opts[k]
+            if opts.get("output_dir"):
+                self.output_dir = Path(str(opts["output_dir"]))
+        self._persist_queue_state()
+        return dict(self.saved_options)
+
+    def get_wizard_state(self) -> WizardState:
+        if self.wizard_state is None:
+            self.wizard_state = WizardState(mode="modify", data_root=self.data_root)
+            self.wizard_state.toolset_dir = self.toolset_dir
+        return self.wizard_state
+
+    def check_updates_now(self) -> dict[str, Any]:
+        info = check_for_updates(__version__)
+        with self.lock:
+            self.update_info = info
+            self.install_state["last_update_check"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            try:
+                save_install_state(self.install_state, self.data_root)
+            except Exception:
+                pass
+        return info
+
+    def start_update_apply(self) -> bool:
+        with self.lock:
+            if self._update_running or not self.update_info or not self.update_info.get("update_available"):
+                return False
+            self._update_running = True
+            info = dict(self.update_info)
+            self.update_progress = {"status": "downloading", "pct": 0.0, "label": "Starting update download…", "error": ""}
+
+        def _upd() -> None:
+            try:
+                self._persist_queue_state()
+                dl = download_and_verify_update(
+                    info,
+                    dest_dir=self.data_root / "updates",
+                    progress_cb=lambda ev: self._set_update_progress(ev.get("label", "Downloading…"), float(ev.get("pct", 0.0))),
+                )
+                with self.lock:
+                    self.update_progress = {"status": "staging", "pct": 98.0, "label": "Verified SHA-256! Staging safe in-place upgrade…", "error": ""}
+                inst_dir = Path(self.install_state.get("install_dir") or Path(sys.executable).resolve().parent)
+                if is_portable_install():
+                    inst_dir = Path(sys.executable).resolve().parent
+                if getattr(sys, "frozen", False):
+                    stage_in_place_update(Path(dl["zip_path"]), inst_dir, new_version=info["latest_version"], relaunch=True, work_dir=self.data_root / "updates")
+                    with self.lock:
+                        self.update_progress = {"status": "ready_restart", "pct": 100.0, "label": f"v{info['latest_version']} ready — restarting shortly to apply (tools & progress kept).", "error": ""}
+                else:
+                    with self.lock:
+                        self.update_progress = {"status": "source_only", "pct": 100.0, "label": f"Verified v{info['latest_version']} zip downloaded. Source install: run pip install --upgrade or git pull.", "error": ""}
+            except Exception as exc:
+                with self.lock:
+                    self.update_progress = {"status": "error", "pct": 0.0, "label": "Update failed", "error": str(exc)}
+            finally:
+                with self.lock:
+                    self._update_running = False
+
+        threading.Thread(target=_upd, daemon=True).start()
+        return True
+
+    def _set_update_progress(self, label: str, pct: float) -> None:
+        with self.lock:
+            self.update_progress.update({"status": "downloading", "label": label, "pct": pct})
 
     def _get_normalizer(self) -> SpanishNormalizer:
         if self._normalizer is None:
@@ -256,6 +399,8 @@ class GuiAppState:
             item = self._register_pdf(Path(raw))
             if item is not None:
                 added.append(asdict(item))
+        if added:
+            self._persist_queue_state()
         return added
 
     def add_folder(self, folder: str, recursive: bool = False) -> list[dict[str, Any]]:
@@ -296,7 +441,9 @@ class GuiAppState:
             )
             self.jobs.append(item)
             self.jobs_by_id[jid] = item
-            return [asdict(item)]
+            res_list = [asdict(item)]
+        self._persist_queue_state()
+        return res_list
 
     def register_existing_result(self, pdf_path: str, epub_path: str, work_dir: str, report_path: str | None = None) -> QueueItem | None:
         """Load an already-converted job directly into the inspector (also helpful for smoke tests)."""
@@ -324,7 +471,8 @@ class GuiAppState:
             if job is None:
                 return False
             self.jobs = [j for j in self.jobs if j.job_id != job_id]
-            return True
+        self._persist_queue_state()
+        return True
 
     def clear_queue(self) -> None:
         with self.lock:
@@ -334,6 +482,7 @@ class GuiAppState:
             else:
                 self.jobs.clear()
                 self.jobs_by_id.clear()
+        self._persist_queue_state()
 
     def start_queue(self, opts: dict[str, Any]) -> bool:
         with self.lock:
@@ -344,6 +493,7 @@ class GuiAppState:
             self.running = True
             self.stop_requested = False
 
+        self.save_options(opts)
         preset_name = str(opts.get("preset", "auto"))
         if preset_name not in PRESET_NAMES:
             preset_name = "auto"
@@ -449,6 +599,7 @@ class GuiAppState:
                             self._ocr_cache_mem.pop(nxt.job_id, None)
                             for k in [ck for ck in self._rgb_lru if ck[0] == nxt.job_id]:
                                 self._rgb_lru.pop(k, None)
+                            self._persist_queue_state()
                     except Exception as exc:
                         cap.flush()
                         with self.lock:
@@ -457,6 +608,7 @@ class GuiAppState:
                             nxt.error = str(exc)
                             nxt.elapsed_s = round(time.time() - t0, 1)
                             self.logs.append(f"[ERROR] {nxt.filename}: {exc}")
+                        self._persist_queue_state()
             finally:
                 with self.lock:
                     self.running = False
@@ -581,10 +733,23 @@ class GuiAppState:
                     }
                 )
             return {
+                "version": __version__,
                 "running": self.running,
                 "active_job_id": self.active_job_id,
                 "output_dir": str(self.output_dir),
                 "toolset_dir": str(self.toolset_dir),
+                "data_root": str(self.data_root),
+                "is_portable": is_portable_install(),
+                "is_frozen": bool(getattr(sys, "frozen", False)),
+                "saved_options": dict(self.saved_options),
+                "install_state": {
+                    "installed_version": self.install_state.get("installed_version", ""),
+                    "selected_preset": self.install_state.get("selected_preset", "recommended"),
+                    "wizard_completed": bool(self.install_state.get("wizard_completed", False)),
+                    "last_update_check": self.install_state.get("last_update_check", ""),
+                },
+                "update_info": self.update_info,
+                "update_progress": dict(self.update_progress),
                 "vlm_status": vlm_status,
                 "jobs": jobs_out,
                 "logs": list(self.logs)[-150:],
@@ -963,6 +1128,17 @@ def make_handler(state: GuiAppState, native_api: Any | None = None) -> type[Base
                 )
                 return
 
+            if path == "/wizard":
+                html_txt = (sdir / "wizard.html").read_text(encoding="utf-8").replace("__SESSION_TOKEN__", html.escape(state.token))
+                self._send_bytes(
+                    html_txt.encode("utf-8"),
+                    "text/html; charset=utf-8",
+                    extra_headers={
+                        "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self';"
+                    },
+                )
+                return
+
             if path == "/favicon.svg":
                 fp = (sdir / "favicon.svg").resolve()
                 if fp.is_file() and sdir.resolve() in fp.parents:
@@ -1003,6 +1179,14 @@ def make_handler(state: GuiAppState, native_api: Any | None = None) -> type[Base
                     self._send_json(data)
                 elif path == "/api/toolset/log":
                     self._send_json({"events": read_tool_events(state.toolset_dir, limit=150)})
+                elif path == "/api/wizard/init":
+                    self._send_json(state.get_wizard_state().get_init_payload())
+                elif path == "/api/wizard/progress":
+                    ws = state.get_wizard_state()
+                    with ws.lock:
+                        self._send_json(dict(ws.progress))
+                elif path == "/api/updates/status":
+                    self._send_json({"version": __version__, "update_info": state.update_info, "update_progress": dict(state.update_progress)})
                 elif path == "/api/inspect/pdf-page":
                     jid = qs.get("job_id", [""])[0]
                     pg = int(qs.get("page", ["1"])[0])
@@ -1065,6 +1249,16 @@ def make_handler(state: GuiAppState, native_api: Any | None = None) -> type[Base
                 elif path == "/api/jobs/stop":
                     state.stop_queue()
                     self._send_json({"ok": True})
+                elif path == "/api/options/save":
+                    self._send_json({"options": state.save_options(body)})
+                elif path == "/api/wizard/start":
+                    self._send_json({"started": state.get_wizard_state().start_install(body)})
+                elif path == "/api/wizard/launch":
+                    self._send_json({"ok": True})
+                elif path == "/api/updates/check":
+                    self._send_json(state.check_updates_now())
+                elif path == "/api/updates/apply":
+                    self._send_json({"started": state.start_update_apply()})
                 elif path == "/api/toolset/download":
                     ids = body.get("asset_ids") or None
                     force = bool(body.get("force", False))

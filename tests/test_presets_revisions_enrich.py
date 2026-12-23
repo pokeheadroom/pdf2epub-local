@@ -301,7 +301,7 @@ class TestPresetsRevisionsAndEnrich(unittest.TestCase):
                 base = f"http://127.0.0.1:{port}"
                 hdr = {"X-PDF2EPUB-Token": state.token, "Content-Type": "application/json"}
 
-                # Check HTML exposes + Add Image Folder, Preset selector, Engine (glm-ocr), No Covers, recommendation prompt, icon, and v2.0.0 badge
+                # Check HTML exposes + Add Image Folder, Preset selector, Engine (glm-ocr), No Covers, recommendation prompt, setup/update modal, icon, and v2.1.0 badge
                 html_txt = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
                 self.assertIn("Add Image Folder", html_txt)
                 self.assertIn("opt-preset", html_txt)
@@ -309,9 +309,11 @@ class TestPresetsRevisionsAndEnrich(unittest.TestCase):
                 self.assertIn("glm-ocr", html_txt)
                 self.assertIn("vlm-rec-banner", html_txt)
                 self.assertIn("vlm-rec-modal", html_txt)
+                self.assertIn("btn-setup-updates", html_txt)
+                self.assertIn("update-modal", html_txt)
                 self.assertIn("opt-no-covers", html_txt)
                 self.assertIn("/favicon.svg", html_txt)
-                self.assertIn("v2.0.0", html_txt)
+                self.assertIn("v2.1.0", html_txt)
 
                 # GET /favicon.svg preserved
                 fav = urllib.request.urlopen(f"{base}/favicon.svg")

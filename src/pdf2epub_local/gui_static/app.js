@@ -4,9 +4,10 @@
   const TOKEN = document.querySelector('meta[name="pdf2epub-token"]').getAttribute("content") || "";
   const apiHeaders = { "Content-Type": "application/json", "X-PDF2EPUB-Token": TOKEN };
 
-  let appState = { jobs: [], running: false, output_dir: "", toolset_dir: "", vlm_status: {} };
+  let appState = { jobs: [], running: false, output_dir: "", toolset_dir: "", vlm_status: {}, saved_options: {} };
   let activeJobId = "";
   let vlmPromptDismissed = false;
+  let optionsHydrated = false;
   let viewMode = "onion"; // "onion" | "wipe" | "side"
   let zoom = 1.0;
   let wipePct = 50;
@@ -232,6 +233,104 @@
     document.querySelector('.tab[data-tab="toolset"]').click();
     await apiPost("/api/toolset/download", { include_vlm: true, vlm_model: "glm-ocr" });
     pollToolsetDownload();
+  });
+
+  // ---- Setup Wizard & In-Place Updater ----
+  function collectCurrentOptions() {
+    return {
+      preset: $("opt-preset").value,
+      mode: $("opt-mode").value,
+      ocr_mode: $("opt-ocr").value,
+      ocr_engine: $("opt-engine") ? $("opt-engine").value : "auto",
+      dpi: parseInt($("opt-dpi").value, 10) || 280,
+      workers: parseInt($("opt-workers").value, 10) || 6,
+      bleed_clean: $("opt-bleed").value,
+      dewarp: $("opt-dewarp").checked,
+      no_covers: $("opt-no-covers").checked,
+      use_cache: $("opt-cache").checked,
+      output_dir: $("opt-output-dir").value.trim(),
+    };
+  }
+  function hydrateSavedOptions(opts) {
+    if (optionsHydrated || !opts || !Object.keys(opts).length) return;
+    optionsHydrated = true;
+    if (opts.preset && $("opt-preset")) $("opt-preset").value = opts.preset;
+    if (opts.mode && $("opt-mode")) $("opt-mode").value = opts.mode;
+    if (opts.ocr_mode && $("opt-ocr")) $("opt-ocr").value = opts.ocr_mode;
+    if (opts.ocr_engine && $("opt-engine")) $("opt-engine").value = opts.ocr_engine;
+    if (opts.dpi && $("opt-dpi")) $("opt-dpi").value = String(opts.dpi);
+    if (opts.workers && $("opt-workers")) $("opt-workers").value = String(opts.workers);
+    if (opts.bleed_clean && $("opt-bleed")) $("opt-bleed").value = opts.bleed_clean;
+    if (opts.dewarp != null && $("opt-dewarp")) $("opt-dewarp").checked = Boolean(opts.dewarp);
+    if (opts.no_covers != null && $("opt-no-covers")) $("opt-no-covers").checked = Boolean(opts.no_covers);
+    if (opts.use_cache != null && $("opt-cache")) $("opt-cache").checked = Boolean(opts.use_cache);
+    if (opts.output_dir && $("opt-output-dir")) $("opt-output-dir").value = opts.output_dir;
+  }
+  for (const oid of ["opt-preset", "opt-mode", "opt-ocr", "opt-engine", "opt-dpi", "opt-workers", "opt-bleed", "opt-dewarp", "opt-no-covers", "opt-cache", "opt-output-dir"]) {
+    $(oid)?.addEventListener("change", () => {
+      apiPost("/api/options/save", collectCurrentOptions()).catch(() => {});
+    });
+  }
+
+  function renderUpdateModalMeta() {
+    if ($("upd-cur-ver")) $("upd-cur-ver").textContent = `v${appState.version || "2.1.0"}`;
+    const kind = appState.is_frozen ? (appState.is_portable ? "Portable" : "Installed") : "Source / Python";
+    const preset = (appState.install_state && appState.install_state.selected_preset) || "recommended";
+    if ($("upd-paths")) {
+      $("upd-paths").innerHTML = `Mode: <strong>${escapeHtml(kind)}</strong> · Tool preset: <strong>${escapeHtml(preset)}</strong><br/>Persistent tools &amp; progress: <code>${escapeHtml(appState.data_root || "—")}</code>`;
+    }
+  }
+  $("btn-setup-updates")?.addEventListener("click", () => {
+    renderUpdateModalMeta();
+    $("update-modal").classList.remove("hidden");
+  });
+  $("btn-upd-close")?.addEventListener("click", () => $("update-modal").classList.add("hidden"));
+  $("btn-open-wizard")?.addEventListener("click", () => { window.location.href = "/wizard"; });
+  $("btn-upd-check")?.addEventListener("click", async () => {
+    const box = $("upd-status-box");
+    const notesEl = $("upd-notes");
+    const btnApply = $("btn-upd-apply");
+    box.textContent = "Checking GitHub Releases…";
+    notesEl.classList.add("hidden");
+    btnApply.classList.add("hidden");
+    try {
+      const info = await apiPost("/api/updates/check");
+      if (info.update_available) {
+        const mb = info.asset_size ? `${(info.asset_size / (1024 * 1024)).toFixed(1)} MB` : "zip";
+        const sha = info.expected_sha256 ? `SHA-256 ${info.expected_sha256.slice(0, 12)}…` : "missing checksum";
+        box.innerHTML = `<strong style="color:#6ee7b7;">Update available: v${escapeHtml(info.latest_version)}</strong> (${escapeHtml(mb)} · ${escapeHtml(sha)}). Your downloaded models, dictionaries, and job progress will be preserved.`;
+        if (info.notes) { notesEl.textContent = info.notes; notesEl.classList.remove("hidden"); }
+        if (info.asset_url && info.expected_sha256) btnApply.classList.remove("hidden");
+        const topBtn = $("btn-setup-updates");
+        if (topBtn) { topBtn.textContent = `Update v${info.latest_version}`; topBtn.classList.add("accent"); topBtn.classList.remove("ghost"); }
+      } else {
+        box.textContent = `Up to date — running latest release v${info.current_version || appState.version}.`;
+      }
+    } catch (err) {
+      box.textContent = `Update check failed: ${err.message || err}`;
+    }
+  });
+  $("btn-upd-apply")?.addEventListener("click", async () => {
+    $("btn-upd-apply").disabled = true;
+    $("upd-prog-wrap").classList.remove("hidden");
+    await apiPost("/api/updates/apply");
+    const timer = setInterval(async () => {
+      try {
+        const st = await apiGet("/api/updates/status");
+        const p = st.update_progress || {};
+        $("upd-prog-lbl").textContent = p.label || p.status || "";
+        $("upd-prog-pct").textContent = `${Math.round(p.pct || 0)}%`;
+        $("upd-prog-fill").style.width = `${p.pct || 0}%`;
+        if (["ready_restart", "source_only", "error", "idle"].includes(p.status)) {
+          clearInterval(timer);
+          if (p.status === "error") $("upd-status-box").textContent = `Update error: ${p.error}`;
+          else $("upd-status-box").textContent = p.label;
+          $("btn-upd-apply").disabled = false;
+        }
+      } catch {
+        clearInterval(timer);
+      }
+    }, 500);
   });
   $("btn-stop").addEventListener("click", async () => {
     await apiPost("/api/jobs/stop");
@@ -936,6 +1035,7 @@
   async function pollState() {
     try {
       appState = await apiGet("/api/state");
+      hydrateSavedOptions(appState.saved_options);
       renderQueue();
     } catch { /* ignore transient */ }
   }

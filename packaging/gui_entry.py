@@ -70,10 +70,86 @@ def _run_headless_setup() -> int:
     return 1
 
 
+def _launch_inapp_wizard(mode: str = "modify") -> int:
+    from pdf2epub_local.wizard_server import WizardState, start_wizard_server
+    import webview  # type: ignore
+
+    state = WizardState(mode=mode)
+    srv, port = start_wizard_server(state, port=0)
+    try:
+        win = webview.create_window(
+            "pdf2epub-local Setup Wizard",
+            url=f"http://127.0.0.1:{port}/",
+            width=980,
+            height=700,
+            min_size=(820, 580),
+            text_select=True,
+        )
+        state._window_close_cb = lambda: win.destroy()
+        webview.start(gui="edgechromium" if sys.platform == "win32" else None)
+    finally:
+        srv.shutdown()
+    return 0
+
+
+def _run_uninstall() -> int:
+    import ctypes
+    import shutil
+    from pdf2epub_local.install_state import (
+        get_data_root,
+        load_install_state,
+        remove_windows_shortcuts,
+        unregister_windows_uninstall,
+    )
+
+    state = load_install_state()
+    inst_dir = Path(state.get("install_dir") or Path(sys.executable).resolve().parent)
+    data_root = get_data_root()
+    if sys.platform == "win32" and "--quiet" not in sys.argv[1:]:
+        msg = (
+            f"Uninstall pdf2epub-local from:\n{inst_dir}\n\n"
+            f"Your downloaded tools, dictionaries, and conversion progress in:\n{data_root}\n"
+            "will be preserved.\n\nContinue?"
+        )
+        if ctypes.windll.user32.MessageBoxW(0, msg, "Uninstall pdf2epub-local", 0x04 | 0x20) != 6:
+            return 0
+    remove_windows_shortcuts()
+    unregister_windows_uninstall()
+    # Schedule self-directory removal after process exits on Windows
+    if sys.platform == "win32" and inst_dir.is_dir():
+        import subprocess
+        ps = f"Start-Sleep -Seconds 2; Remove-Item -LiteralPath '{str(inst_dir).replace(chr(39), chr(39)*2)}' -Recurse -Force -ErrorAction SilentlyContinue"
+        subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], close_fds=True)
+    return 0
+
+
+def _record_post_update(new_ver: str) -> None:
+    from pdf2epub_local.install_state import load_install_state, save_install_state
+
+    st = load_install_state()
+    st["installed_version"] = new_ver
+    st["wizard_completed"] = True
+    hist = list(st.get("history") or [])
+    hist.append({"version": new_ver, "event": "in_place_update"})
+    st["history"] = hist[-20:]
+    save_install_state(st)
+
+
 if __name__ == "__main__":
+    from pathlib import Path
+
     multiprocessing.freeze_support()
-    if "--setup-download-all" in sys.argv[1:]:
+    args = sys.argv[1:]
+    if "--setup-download-all" in args:
         raise SystemExit(_run_headless_setup())
+    if "--uninstall" in args:
+        raise SystemExit(_run_uninstall())
+    if "--wizard" in args:
+        raise SystemExit(_launch_inapp_wizard(mode="modify"))
+    if "--post-update" in args:
+        idx = args.index("--post-update")
+        if idx + 1 < len(args):
+            _record_post_update(args[idx + 1])
     from pdf2epub_local.gui_app import main
 
     main()

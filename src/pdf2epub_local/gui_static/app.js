@@ -631,6 +631,7 @@
       }
     }
 
+    if (appState.version) { document.querySelectorAll(".brand-name .pill.ver, #upd-cur-ver").forEach((el) => { el.textContent = `v${appState.version}`; }); }
     $("btn-start").disabled = appState.running || !jobs.some((j) => j.status === "queued");
     $("btn-stop").disabled = !appState.running;
     if (!$("opt-output-dir").value && appState.output_dir) $("opt-output-dir").value = appState.output_dir;

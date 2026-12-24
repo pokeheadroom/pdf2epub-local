@@ -1403,5 +1403,34 @@ class TestV05KnownIssuesFixes(unittest.TestCase):
             self.assertEqual(res["recovery_events"], [])
             self.assertTrue(out_epub.exists())
 
+    def test_hybrid_two_col_journal_preserves_page1_and_column_order(self) -> None:
+        """2-column born-digital articles keep Page 1 (title+authors above 2-col body) and read left col before right col."""
+        from pdf2epub_local.layout import clean_pages_and_infer_offset
+        from pdf2epub_local.normalize import SpanishNormalizer
+        from pdf2epub_local.ocr import LineBox, PageTextResult
+
+        pw, ph = 595.0, 842.0
+        lines_p1 = [
+            LineBox(x0=120, y0=100, x1=475, y1=116, text="CONOCIMIENTOS O BARBARIE: ARGUMENTOS", is_bold=True, font_size=13.0),
+            LineBox(x0=360, y0=220, x1=540, y1=233, text="Rene Ramirez Gallegos", is_bold=True, font_size=10.0),
+            LineBox(x0=55, y0=360, x1=195, y1=372, text="RECIBIDO: 17/10/2018", font_size=9.0),
+        ]
+        for idx in range(6):
+            y = 440 + idx * 16
+            lines_p1.append(LineBox(x0=55, y0=y, x1=275, y1=y + 12, text=f"Columna izquierda linea {idx + 1} del texto.", font_size=9.5))
+            lines_p1.append(LineBox(x0=315, y0=y, x1=540, y1=y + 12, text=f"Columna derecha linea {idx + 1} del texto.", font_size=9.5))
+
+        res1 = PageTextResult(
+            pdf_page=1, width=pw, height=ph, source="embedded",
+            score_selected=1.0, score_embedded=1.0, score_tesseract=0.0,
+            deskew_angle=0.0, rotated_cw=0, lines=lines_p1,
+        )
+        cleaned, _ = clean_pages_and_infer_offset({1: res1}, SpanishNormalizer(enable_symspell=False), is_two_col_book=True)
+        self.assertEqual(cleaned[0].cols, 2)
+        joined = " || ".join(p.text for p in cleaned[0].body_paragraphs)
+        # Title & right-aligned author appear BEFORE left column, and left column appears BEFORE right column
+        self.assertLess(joined.index("Rene Ramirez Gallegos"), joined.index("Columna izquierda linea 1"))
+        self.assertLess(joined.index("Columna izquierda linea 6"), joined.index("Columna derecha linea 1"))
+
 if __name__ == "__main__":
     unittest.main()

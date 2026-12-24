@@ -123,14 +123,19 @@ def _is_header_or_folio_line(
 
 
 def detect_column_gutter(lines: list[LineBox], pw: float, ph: float) -> float | None:
-    body = [ln for ln in lines if 0.10 * ph < ln.y0 and ln.y1 < 0.90 * ph and len(ln.text.strip()) >= 3]
-    if len(body) < 12:
+    body = [ln for ln in lines if 0.06 * ph < ln.y0 and ln.y1 < 0.94 * ph and len(ln.text.strip()) >= 3]
+    if len(body) < 8:
         return None
-    narrow = [ln for ln in body if (ln.x1 - ln.x0) < 0.55 * pw]
-    if len(narrow) < 12:
+    narrow = [ln for ln in body if (ln.x1 - ln.x0) < 0.52 * pw]
+    if len(narrow) < 8:
+        return None
+    # Count only lines that sit predominantly on the left or right half (ignoring centered short title/subtitle lines)
+    left_narrow = [ln for ln in narrow if ln.x1 <= 0.54 * pw]
+    right_narrow = [ln for ln in narrow if ln.x0 >= 0.46 * pw]
+    if len(left_narrow) < 4 or len(right_narrow) < 4:
         return None
     bins = np.zeros(100, dtype=np.int32)
-    for ln in narrow:
+    for ln in left_narrow + right_narrow:
         b0 = max(0, min(99, int(ln.x0 / pw * 100)))
         b1 = max(b0 + 1, min(100, int(np.ceil(ln.x1 / pw * 100))))
         bins[b0:b1] += 1
@@ -138,7 +143,7 @@ def detect_column_gutter(lines: list[LineBox], pw: float, ph: float) -> float | 
     right = float(bins[58:90].mean())
     mid = bins[43:57]
     mid_min = int(mid.min())
-    if left >= 4.0 and right >= 4.0 and mid_min <= max(1, int(0.12 * min(left, right))):
+    if left >= 2.0 and right >= 2.0 and mid_min <= max(1, int(0.15 * min(left, right))):
         gutter_bin = int(43 + np.argmin(mid))
         return (gutter_bin + 0.5) / 100.0 * pw
     return None
@@ -506,11 +511,26 @@ def clean_pages_and_infer_offset(
 
         if gutter is not None:
             cols = 2
+            med_h = float(np.median([max(4.0, ln.y1 - ln.y0) for ln in body_lines])) if body_lines else 12.0
+            # Detect where true side-by-side 2-column content begins (handles journal page 1 with title/authors above 2-col body)
+            l_cand = [ln for ln in body_lines if ln.x1 <= gutter + 0.03 * res.width and (ln.x1 - ln.x0) < 0.52 * res.width]
+            r_cand = [ln for ln in body_lines if ln.x0 >= gutter - 0.03 * res.width and (ln.x1 - ln.x0) < 0.52 * res.width]
+            paired_ys = sorted(
+                min(l.y0, r.y0)
+                for l in l_cand
+                for r in r_cand
+                if abs(l.y0 - r.y0) <= max(2.2 * med_h, 18.0)
+            )
+            two_col_start_y = paired_ys[0] if paired_ys else 0.0
             top_full = [
                 ln for ln in body_lines
-                if (ln.x1 - ln.x0) >= 0.42 * res.width and ln.x0 < gutter < ln.x1 and ln.y0 < 0.30 * res.height
+                if (
+                    (two_col_start_y > 0.12 * res.height and ln.y1 <= two_col_start_y - 0.3 * med_h)
+                    or ((ln.x1 - ln.x0) >= 0.42 * res.width and ln.x0 < gutter < ln.x1 and ln.y0 < 0.30 * res.height)
+                )
             ]
-            rest = [ln for ln in body_lines if ln not in top_full]
+            top_ids = {id(ln) for ln in top_full}
+            rest = [ln for ln in body_lines if id(ln) not in top_ids]
             if top_full:
                 all_paras.extend(_join_lines_into_paragraphs(top_full, normalizer, pno, printed))
             left_col = [ln for ln in rest if 0.5 * (ln.x0 + ln.x1) < gutter]

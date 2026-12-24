@@ -1561,6 +1561,7 @@ def convert_hybrid_illustrated_book(
     bleed_strength: str = "soft",
     epubcheck_jar: Path | None = None,
     tessdata_dir: Path | None = None,
+    no_covers: bool = False,
 ) -> dict[str, Any]:
     """Reflowable EPUB3 for illustrated/photography books using image-masked layout separation.
 
@@ -1646,7 +1647,19 @@ def convert_hybrid_illustrated_book(
                 f = int(m.group(1) or m.group(2))
                 if 1 <= f <= n and -5 <= (i + 1 - f) <= 15:
                     offset_votes.append((i + 1) - f)
-        offset = max(set(offset_votes), key=offset_votes.count) if offset_votes else 2
+        is_two_col_book = forensics.archetype == "text_reflowable_2col"
+        p1_has_body = bool(
+            forensics.pages
+            and forensics.pages[0].born_digital_text
+            and forensics.pages[0].chars >= 300
+            and forensics.pages[0].photo_score < 0.25
+        )
+        is_text_article = bool(
+            no_covers
+            or p1_has_body
+            or (forensics.archetype in ("text_reflowable_1col", "text_reflowable_2col") and born_dig_frac >= 0.80)
+        )
+        offset = max(set(offset_votes), key=offset_votes.count) if offset_votes else (0 if is_text_article else 2)
         toc_entries = parse_printed_toc(toc_pages_info, normalizer, offset=offset, page_heights_by_page=toc_heights)
         bookmarks_used = 0
         if not toc_entries:
@@ -1682,14 +1695,26 @@ def convert_hybrid_illustrated_book(
             and forensics.pages[-1].chars >= 60
             and forensics.pages[-1].photo_score < 0.14
         )
-        target_pnos = [
-            p.pdf_page
-            for p in forensics.pages
-            if (2 <= p.pdf_page <= (n if has_endnote_last else n - 1))
-            and (p.role not in skip_roles or (p.pdf_page == n and has_endnote_last))
-            and p.pdf_page not in toc_pnos
-            and p.pdf_page >= 4
-        ]
+        if is_text_article:
+            target_pnos = [
+                p.pdf_page
+                for p in forensics.pages
+                if p.pdf_page not in toc_pnos
+                and (
+                    p.role not in skip_roles
+                    or (p.pdf_page == 1 and (no_covers or p1_has_body))
+                    or (p.pdf_page == n and (no_covers or has_endnote_last or p.chars >= 60))
+                )
+            ]
+        else:
+            target_pnos = [
+                p.pdf_page
+                for p in forensics.pages
+                if (2 <= p.pdf_page <= (n if has_endnote_last else n - 1))
+                and (p.role not in skip_roles or (p.pdf_page == n and has_endnote_last))
+                and p.pdf_page not in toc_pnos
+                and p.pdf_page >= 4
+            ]
         todo_pnos = [pno for pno in target_pnos if pno not in hybrid_pages]
         if todo_pnos:
             print(
@@ -1883,7 +1908,7 @@ def convert_hybrid_illustrated_book(
                 rotated_cw=0,
                 lines=hres.lines,
             )
-        cleaned_list, inferred_off = clean_pages_and_infer_offset(ocr_map, normalizer, is_two_col_book=False)
+        cleaned_list, inferred_off = clean_pages_and_infer_offset(ocr_map, normalizer, is_two_col_book=is_two_col_book)
         if inferred_off is not None and abs(inferred_off - offset) <= 2:
             offset = inferred_off
         cleaned_by_pno = {cp.pdf_page: cp for cp in cleaned_list}
@@ -1952,11 +1977,12 @@ def convert_hybrid_illustrated_book(
         for pno in sorted(hybrid_pages):
             if pno in consumed_odd_pnos:
                 continue
-            # Skip redundant front-matter leaves before first panoramic plate or bookmark
-            if pno < min(6, first_toc_pno):
-                continue
-            if pno < first_toc_pno and pno not in stitched_panos and not hybrid_pages[pno].figures:
-                continue
+            # Skip redundant front-matter leaves before first panoramic plate or bookmark (books only, never articles)
+            if not is_text_article:
+                if pno < min(6, first_toc_pno):
+                    continue
+                if pno < first_toc_pno and pno not in stitched_panos and not hybrid_pages[pno].figures:
+                    continue
             while toc_idx < len(toc_starts) and pno >= toc_starts[toc_idx][0]:
                 if cur["pages"]:
                     sections.append(cur)
@@ -2349,6 +2375,7 @@ def run_pipeline(
             pdf_path, out_epub, work_dir, forensics, normalizer,
             workers=workers, bleed_strength=bleed_strength,
             epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
+            no_covers=no_covers,
         )
     elif mode == "fxl":
         res = convert_visual_photo_book(
@@ -2367,6 +2394,7 @@ def run_pipeline(
                 pdf_path, out_epub, work_dir, forensics, normalizer,
                 workers=workers, bleed_strength=bleed_strength,
                 epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
+                no_covers=no_covers,
             )
         else:
             print("  [Route] visual_photo_book (install pdf2epub-local[layout] for hybrid figure separation) -> fxl", flush=True)

@@ -1238,7 +1238,7 @@ def make_handler(state: GuiAppState, native_api: Any | None = None) -> type[Base
 
             if path == "/":
                 html_txt = (sdir / "index.html").read_text(encoding="utf-8")
-                html_txt = html_txt.replace("__SESSION_TOKEN__", html.escape(state.token))
+                html_txt = html_txt.replace("__SESSION_TOKEN__", html.escape(state.token)).replace("__APP_VERSION__", html.escape(__version__))
                 self._send_bytes(
                     html_txt.encode("utf-8"),
                     "text/html; charset=utf-8",

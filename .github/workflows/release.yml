@@ -66,10 +66,26 @@ jobs:
           Write-Host "Resolved version=$ver tag=$tag"
 
       - name: Stamp release version into package
+        shell: python
+        env:
+          RELEASE_VER: ${{ steps.meta.outputs.version }}
         run: |
-          $ver = "${{ steps.meta.outputs.version }}"
-          python -c "import pathlib, re; p = pathlib.Path('src/pdf2epub_local/__init__.py'); p.write_text(re.sub(r'__version__\s*=\s*\"[^\"]+\"', '__version__ = \"$ver\"', p.read_text(encoding='utf-8')), encoding='utf-8'); q = pathlib.Path('pyproject.toml'); q.write_text(re.sub(r'(?m)^version\s*=\s*\"[^\"]+\"', 'version = \"$ver\"', q.read_text(encoding='utf-8')), encoding='utf-8')"
-          python -c "import sys; sys.path.insert(0, 'src'); import pdf2epub_local; assert pdf2epub_local.__version__ == '$ver', pdf2epub_local.__version__; print('Verified stamped version:', pdf2epub_local.__version__)"
+          import os, pathlib, re, sys
+          ver = os.environ["RELEASE_VER"].strip()
+          p = pathlib.Path("src/pdf2epub_local/__init__.py")
+          p.write_text(
+              re.sub(r'__version__\s*=\s*"[^"]+"', f'__version__ = "{ver}"', p.read_text(encoding="utf-8")),
+              encoding="utf-8",
+          )
+          q = pathlib.Path("pyproject.toml")
+          q.write_text(
+              re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{ver}"', q.read_text(encoding="utf-8")),
+              encoding="utf-8",
+          )
+          sys.path.insert(0, "src")
+          import pdf2epub_local
+          assert pdf2epub_local.__version__ == ver, pdf2epub_local.__version__
+          print("Verified stamped version:", pdf2epub_local.__version__)
 
       - name: Install package and build dependencies
         run: |

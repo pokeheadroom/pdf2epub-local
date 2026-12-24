@@ -281,8 +281,8 @@ class TestInstallerAndUpdater(unittest.TestCase):
             relaunch=True,
         )
         self.assertIn("apply_update.log", ps1)
-        self.assertIn("Start-Sleep -Milliseconds 1200", ps1)
-        self.assertIn("for ($try = 0; $try -lt 6; $try++)", ps1)
+        self.assertIn("Start-Sleep -Milliseconds 1500", ps1)
+        self.assertIn("for ($try = 0; $try -lt 12; $try++)", ps1)
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -310,6 +310,37 @@ class TestInstallerAndUpdater(unittest.TestCase):
                 self.assertTrue(state.start_update_apply())
                 self.assertTrue(restart_evt.wait(timeout=3.0), "Expected restart exit callback to fire after ready_restart")
                 self.assertEqual(state.update_progress["status"], "ready_restart")
+
+    def test_updater_semver_two_part_and_ps1_relaunch_and_win_flags(self) -> None:
+        from pdf2epub_local.updater import build_apply_update_ps1, is_newer_version, parse_semver
+        import inspect
+        from pdf2epub_local import updater as _upd_mod
+
+        # Two-part tags like v2.2 must parse cleanly and compare newer than 2.1.1
+        self.assertEqual(parse_semver("v2.2"), (2, 2, 0))
+        self.assertTrue(is_newer_version("2.2", "2.1.1"))
+        self.assertFalse(is_newer_version("2.2", "2.2.1"))
+
+        # Generated apply_update.ps1 must wait for any exe under $dst, log relaunch PID, and relaunch on rollback
+        ps1 = build_apply_update_ps1(
+            staged_dir=Path("/tmp/stage"),
+            install_dir=Path("/tmp/app"),
+            pid_to_wait=1234,
+            new_version="2.2.1",
+            preserve_portable=True,
+            relaunch=True,
+        )
+        self.assertIn("pdf2epub-local-gui", ps1)
+        self.assertIn("Relaunched restored binary after rollback", ps1)
+        self.assertIn("-PassThru", ps1)
+
+        # Guardrail: never combine CREATE_NO_WINDOW with DETACHED_PROCESS (WinError 87 on Windows)
+        stage_src = inspect.getsource(_upd_mod.stage_in_place_update)
+        code_only = "\n".join(ln for ln in stage_src.splitlines() if not ln.lstrip().startswith("#"))
+        self.assertNotIn("DETACHED_PROCESS", code_only)
+        self.assertIn("CREATE_NEW_PROCESS_GROUP", stage_src)
+        self.assertIn("cwd=str(up_root)", stage_src)
+
 
 if __name__ == "__main__":
     unittest.main()

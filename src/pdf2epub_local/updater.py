@@ -30,7 +30,7 @@ ALLOWED_UPDATE_HOSTS = frozenset({
 })
 ALLOWED_UPDATE_SUFFIXES = (".githubusercontent.com",)
 
-_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$")
 
 
 def _is_allowed_host(host: str) -> bool:
@@ -56,7 +56,7 @@ def parse_semver(version: str) -> tuple[int, int, int]:
     m = _SEMVER_RE.match((version or "").strip())
     if not m:
         return (0, 0, 0)
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
 
 
 def is_newer_version(latest: str, current: str) -> bool:
@@ -247,7 +247,21 @@ def build_apply_update_ps1(
         return "'" + s.replace("'", "''") + "'"
 
     relaunch_line = (
-        f"Start-Process -FilePath (Join-Path $dst 'pdf2epub-local-gui.exe') -ArgumentList '--post-update',{_q(new_version)} -WorkingDirectory $dst"
+        f"""$exePath = Join-Path $dst 'pdf2epub-local-gui.exe'
+  if (Test-Path $exePath) {{
+    $proc = Start-Process -FilePath $exePath -ArgumentList @('--post-update', {_q(new_version)}) -WorkingDirectory $dst -PassThru
+    Write-UpdLog "Relaunched $exePath (PID=$($proc.Id))"
+  }} else {{
+    Write-UpdLog "Relaunch skipped: $exePath not found"
+  }}"""
+        if relaunch
+        else ""
+    )
+    rollback_relaunch = (
+        """  $rbExe = Join-Path $dst 'pdf2epub-local-gui.exe'
+  if (Test-Path $rbExe) {
+    try { Start-Process -FilePath $rbExe -WorkingDirectory $dst | Out-Null; Write-UpdLog "Relaunched restored binary after rollback." } catch {}
+  }"""
         if relaunch
         else ""
     )
@@ -278,9 +292,18 @@ if ($waitPid -gt 0) {{
     if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 500
   }}
-  # Give Windows / WebView2 a brief moment to release file handles after PID exit
-  Start-Sleep -Milliseconds 1200
 }}
+# Also wait for any remaining pdf2epub-local-gui process launched from $dst
+$dstNorm = [System.IO.Path]::GetFullPath($dst).TrimEnd([char]92).ToLowerInvariant()
+for ($i = 0; $i -lt 30; $i++) {{
+  $still = @(Get-Process -Name 'pdf2epub-local-gui' -ErrorAction SilentlyContinue | Where-Object {{
+    try {{ $_.Path -and $_.Path.ToLowerInvariant().StartsWith($dstNorm) }} catch {{ $false }}
+  }})
+  if ($still.Count -eq 0) {{ break }}
+  Start-Sleep -Milliseconds 500
+}}
+# Give Windows / WebView2 / Defender a moment to release file handles
+Start-Sleep -Milliseconds 1500
 
 try {{
   if (Test-Path $bak) {{ Remove-Item $bak -Recurse -Force }}
@@ -290,13 +313,13 @@ try {{
   # Move existing app files (NEVER persistent toolset/data/.portable) into backup (with brief lock retry)
   Get-ChildItem -Path $dst -Force | Where-Object {{ $keep -notcontains $_.Name }} | ForEach-Object {{
     $moved = $false
-    for ($try = 0; $try -lt 6; $try++) {{
+    for ($try = 0; $try -lt 12; $try++) {{
       try {{
         Move-Item -Path $_.FullName -Destination (Join-Path $bak $_.Name) -Force
         $moved = $true
         break
       }} catch {{
-        if ($try -eq 5) {{ throw }}
+        if ($try -eq 11) {{ throw }}
         Start-Sleep -Milliseconds 500
       }}
     }}
@@ -321,6 +344,7 @@ try {{
       Move-Item -Path $_.FullName -Destination (Join-Path $dst $_.Name) -Force
     }}
   }}
+{rollback_relaunch}
   exit 1
 }}
 """
@@ -357,11 +381,15 @@ def stage_in_place_update(
     script_path.write_text(script_txt, encoding="utf-8")
 
     if launch_helper and sys.platform == "win32":
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        # Note: Windows CreateProcess forbids combining CREATE_NO_WINDOW with DETACHED_PROCESS (WinError 87).
+        # Use CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP and set cwd outside install_dir so PowerShell never locks $dst.
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         subprocess.Popen(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+            cwd=str(up_root),
             creationflags=flags,
             close_fds=True,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

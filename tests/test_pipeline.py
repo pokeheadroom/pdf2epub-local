@@ -1313,5 +1313,95 @@ class TestV05KnownIssuesFixes(unittest.TestCase):
         self.assertEqual(compute_inset_anchor_index(fig_372, paras_372, 595, 842, 595.3, 841.9), 0)
 
 
+    def test_hybrid_illustrated_book_initializes_recovery_events(self) -> None:
+        """Regression test: convert_hybrid_illustrated_book must not raise NameError for reflow_recovery_events."""
+        from unittest.mock import patch
+
+        from pdf2epub_local.forensics import inspect_pdf
+        from pdf2epub_local.normalize import SpanishNormalizer
+        from pdf2epub_local.ocr import LineBox, PageTextResult
+        from pdf2epub_local.pipeline import convert_hybrid_illustrated_book
+
+        # Build a minimal 5-page born-digital PDF
+        n_pages = 5
+        objs = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            (
+                f"2 0 obj\n<< /Type /Pages /Kids [{' '.join(f'{3 + i * 2} 0 R' for i in range(n_pages))}] "
+                f"/Count {n_pages} >>\nendobj\n"
+            ).encode("ascii"),
+        ]
+        font_obj_num = 3 + n_pages * 2
+        for i in range(n_pages):
+            page_num = 3 + i * 2
+            content_num = page_num + 1
+            stream = f"BT /F1 12 Tf 50 400 Td (Pagina {i + 1} de prueba con texto digital.) Tj ET".encode("ascii")
+            objs.append(
+                f"{page_num} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 500] "
+                f"/Resources << /Font << /F1 {font_obj_num} 0 R >> >> /Contents {content_num} 0 R >>\nendobj\n".encode("ascii")
+            )
+            objs.append(
+                f"{content_num} 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii")
+                + stream
+                + b"\nendstream\nendobj\n"
+            )
+        objs.append(f"{font_obj_num} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".encode("ascii"))
+
+        pdf = bytearray(b"%PDF-1.4\n")
+        offs = [0]
+        for o in objs:
+            offs.append(len(pdf))
+            pdf.extend(o)
+        xref_pos = len(pdf)
+        pdf.extend(f"xref\n0 {len(offs)}\n0000000000 65535 f \n".encode("ascii"))
+        for off in offs[1:]:
+            pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        pdf.extend(f"trailer\n<< /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            pdf_path = td_path / "sample_hybrid.pdf"
+            pdf_path.write_bytes(bytes(pdf))
+            out_epub = td_path / "sample_hybrid.epub"
+            work_dir = td_path / "work"
+            work_dir.mkdir()
+
+            forensics = inspect_pdf(pdf_path, sample_metrics_all=True)
+            fake_ocr = {
+                i + 1: PageTextResult(
+                    pdf_page=i + 1,
+                    width=500.0,
+                    height=500.0,
+                    source="embedded",
+                    score_selected=1.0,
+                    score_embedded=1.0,
+                    score_tesseract=0.0,
+                    deskew_angle=0.0,
+                    rotated_cw=0,
+                    lines=[LineBox(x0=50.0, y0=80.0, x1=420.0, y1=96.0, text=f"Página {i + 1} de prueba con texto digital.")],
+                )
+                for i in range(n_pages)
+            }
+
+            normalizer = SpanishNormalizer(enable_symspell=False)
+            with (
+                patch("pdf2epub_local.pipeline.get_optional_layout_engine", return_value=object()),
+                patch("pdf2epub_local.pipeline.load_or_run_ocr", return_value=fake_ocr),
+                patch("pdf2epub_local.pipeline.validate_epub", return_value={"ok": True, "errors": 0, "warnings": 0}),
+            ):
+                res = convert_hybrid_illustrated_book(
+                    pdf_path=pdf_path,
+                    out_epub=out_epub,
+                    work_dir=work_dir,
+                    forensics=forensics,
+                    normalizer=normalizer,
+                    workers=1,
+                )
+
+            self.assertEqual(res["mode"], "hybrid_reflow_with_figures")
+            self.assertEqual(res["recovery_events_count"], 0)
+            self.assertEqual(res["recovery_events"], [])
+            self.assertTrue(out_epub.exists())
+
 if __name__ == "__main__":
     unittest.main()

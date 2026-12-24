@@ -1,0 +1,141 @@
+name: Release Windows Builds
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version override without leading 'v' (defaults to pyproject.toml version)"
+        required: false
+        default: ""
+      publish_release:
+        description: "Create/update a GitHub Release for v<version> (otherwise only upload workflow artifacts)"
+        type: boolean
+        required: false
+        default: false
+      prerelease:
+        description: "Mark GitHub Release as a prerelease"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          $ver = ""
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}".TrimStart("v")
+          } elseif ("${{ inputs.version }}".Trim() -ne "") {
+            $ver = "${{ inputs.version }}".Trim().TrimStart("v")
+          } else {
+            $ver = python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])"
+          }
+          $ver = $ver.Trim()
+          if (-not $ver) {
+            Write-Error "Could not determine release version."
+            exit 1
+          }
+          $tag = "v$ver"
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved version=$ver tag=$tag"
+
+      - name: Install package and build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[gui,layout,neural-ocr,inspect,build]"
+
+      - name: Run unit tests
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: Build portable Windows zip
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts/build_exe.ps1 -PythonExe python -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Build standalone Setup Wizard .exe
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts/build_setup.ps1 -PythonExe python -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $zipFile = "dist/pdf2epub-local-v$ver-win-x64-portable.zip"
+          $exeFile = "dist/pdf2epub-local-Setup-v$ver-win-x64.exe"
+          foreach ($f in @($zipFile, $exeFile)) {
+            if (-not (Test-Path $f)) {
+              Write-Error "Expected build artifact not found: $f"
+              exit 1
+            }
+          }
+          $lines = foreach ($f in @($zipFile, $exeFile)) {
+            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            $name = Split-Path $f -Leaf
+            "$h  $name"
+          }
+          $lines | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist/SHA256SUMS.txt"
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf2epub-local-v${{ steps.meta.outputs.version }}-windows
+          path: |
+            dist/pdf2epub-local-v${{ steps.meta.outputs.version }}-win-x64-portable.zip
+            dist/pdf2epub-local-Setup-v${{ steps.meta.outputs.version }}-win-x64.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release assets
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $assets = @(
+            "dist/pdf2epub-local-v$ver-win-x64-portable.zip",
+            "dist/pdf2epub-local-Setup-v$ver-win-x64.exe",
+            "dist/SHA256SUMS.txt"
+          )
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists; uploading assets with --clobber..."
+            gh release upload $tag @assets --clobber
+          } else {
+            Write-Host "Creating GitHub Release $tag..."
+            $extraFlags = @()
+            if ("${{ inputs.prerelease }}" -eq "true" -or $ver -match "-") {
+              $extraFlags += "--prerelease"
+            }
+            gh release create $tag @assets `
+              --title "pdf2epub-local $tag" `
+              --generate-notes `
+              @extraFlags
+          }

@@ -263,13 +263,20 @@ $src = {_q(str(staged_dir))}
 $dst = {_q(str(install_dir))}
 $bak = $dst + '.bak'
 $waitPid = {int(pid_to_wait)}
+$logFile = Join-Path (Split-Path $MyInvocation.MyCommand.Path -Parent) 'apply_update.log'
+function Write-UpdLog([string]$msg) {{
+  try {{ "$(Get-Date -Format 'u') $msg" | Out-File -FilePath $logFile -Append -Encoding utf8 }} catch {{}}
+}}
 {portable_keep}
 
+Write-UpdLog "Starting in-place update to {_q(new_version)} (waitPid=$waitPid, dst=$dst)"
 if ($waitPid -gt 0) {{
   for ($i = 0; $i -lt 60; $i++) {{
     if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 500
   }}
+  # Give Windows / WebView2 a brief moment to release file handles after PID exit
+  Start-Sleep -Milliseconds 1200
 }}
 
 try {{
@@ -277,9 +284,19 @@ try {{
   New-Item -ItemType Directory -Force -Path $bak | Out-Null
   New-Item -ItemType Directory -Force -Path $dst | Out-Null
 
-  # Move existing app files (NEVER persistent toolset/data/.portable) into backup
+  # Move existing app files (NEVER persistent toolset/data/.portable) into backup (with brief lock retry)
   Get-ChildItem -Path $dst -Force | Where-Object {{ $keep -notcontains $_.Name }} | ForEach-Object {{
-    Move-Item -Path $_.FullName -Destination (Join-Path $bak $_.Name) -Force
+    $moved = $false
+    for ($try = 0; $try -lt 6; $try++) {{
+      try {{
+        Move-Item -Path $_.FullName -Destination (Join-Path $bak $_.Name) -Force
+        $moved = $true
+        break
+      }} catch {{
+        if ($try -eq 5) {{ throw }}
+        Start-Sleep -Milliseconds 500
+      }}
+    }}
   }}
 
   # Copy new release files (skipping .portable marker for managed installs)
@@ -290,8 +307,10 @@ try {{
   }}
 {reg_update}
   Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue
+  Write-UpdLog "Swap complete; relaunching app."
   {relaunch_line}
 }} catch {{
+  Write-UpdLog "Update failed: $($_.Exception.Message) — rolling back."
   # Roll back on any failure
   if (Test-Path $bak) {{
     Get-ChildItem -Path $dst -Force | Where-Object {{ $keep -notcontains $_.Name }} | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue

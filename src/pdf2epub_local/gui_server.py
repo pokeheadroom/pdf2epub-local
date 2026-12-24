@@ -139,6 +139,7 @@ class GuiAppState:
         self.update_info: dict[str, Any] | None = None
         self.update_progress: dict[str, Any] = {"status": "idle", "pct": 0.0, "label": "", "error": ""}
         self._update_running = False
+        self._on_restart_requested = None
         self.wizard_state: WizardState | None = None
 
         default_out = output_dir or (Path.home() / "Documents" / "pdf2epub-local-output")
@@ -263,7 +264,8 @@ class GuiAppState:
                 if getattr(sys, "frozen", False):
                     stage_in_place_update(Path(dl["zip_path"]), inst_dir, new_version=info["latest_version"], relaunch=True, work_dir=self.data_root / "updates")
                     with self.lock:
-                        self.update_progress = {"status": "ready_restart", "pct": 100.0, "label": f"v{info['latest_version']} ready — restarting shortly to apply (tools & progress kept).", "error": ""}
+                        self.update_progress = {"status": "ready_restart", "pct": 100.0, "label": f"v{info['latest_version']} ready — closing to apply update and relaunch (tools & progress kept).", "error": ""}
+                    self._schedule_restart_exit()
                 else:
                     with self.lock:
                         self.update_progress = {"status": "source_only", "pct": 100.0, "label": f"Verified v{info['latest_version']} zip downloaded. Source install: run pip install --upgrade or git pull.", "error": ""}
@@ -276,6 +278,26 @@ class GuiAppState:
 
         threading.Thread(target=_upd, daemon=True).start()
         return True
+
+    def _schedule_restart_exit(self, delay_s: float = 1.2) -> None:
+        """Allow the UI poller to read ready_restart, then close the app so apply_update.ps1 can swap & relaunch."""
+        def _do_exit() -> None:
+            cb = self._on_restart_requested
+            if callable(cb):
+                try:
+                    cb()
+                except Exception:
+                    pass
+            # Failsafe hard exit if the GUI event loop does not unwind promptly
+            failsafe = threading.Timer(3.0, os._exit, args=(0,))
+            failsafe.daemon = True
+            failsafe.start()
+            if not callable(cb):
+                os._exit(0)
+
+        t = threading.Timer(delay_s, _do_exit)
+        t.daemon = True
+        t.start()
 
     def _set_update_progress(self, label: str, pct: float) -> None:
         with self.lock:

@@ -115,6 +115,7 @@ def launch_gui(
         )
         assert native_api is not None
         native_api.attach(win)
+        state._on_restart_requested = lambda: win.destroy()
         webview.start(gui="edgechromium" if sys.platform == "win32" else None)
     finally:
         srv.shutdown()

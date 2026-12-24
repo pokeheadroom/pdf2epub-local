@@ -263,5 +263,52 @@ class TestInstallerAndUpdater(unittest.TestCase):
                     self.assertTrue((ws.toolset_dir / "models" / "glm_ocr" / "GLM-OCR-Q8_0.gguf").is_file())
 
 
+    def test_frozen_update_apply_triggers_restart_exit_and_ps1_logging(self) -> None:
+        """Frozen update apply must schedule app exit so apply_update.ps1 can unlock binaries and relaunch."""
+        import threading
+        import time
+
+        from pdf2epub_local.gui_server import GuiAppState
+        from pdf2epub_local.updater import build_apply_update_ps1
+
+        ps1 = build_apply_update_ps1(
+            staged_dir=Path("C:/staging"),
+            install_dir=Path("C:/app"),
+            pid_to_wait=1234,
+            new_version="2.1.3",
+            preserve_portable=True,
+            relaunch=True,
+        )
+        self.assertIn("apply_update.log", ps1)
+        self.assertIn("Start-Sleep -Milliseconds 1200", ps1)
+        self.assertIn("for ($try = 0; $try -lt 6; $try++)", ps1)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_zip = td_path / "pdf2epub-local-v2.1.3-win-x64-portable.zip"
+            fake_zip.write_bytes(b"PK\x03\x04")
+            state = GuiAppState(output_dir=td_path / "out", toolset_dir=td_path / "ts", data_root=td_path)
+            state.update_info = {
+                "update_available": True,
+                "latest_version": "2.1.3",
+                "asset_url": "https://github.com/pokeheadroom/pdf2epub-local/releases/download/v2.1.3/test.zip",
+                "asset_name": fake_zip.name,
+                "expected_sha256": "a" * 64,
+            }
+            restart_evt = threading.Event()
+            state._on_restart_requested = lambda: restart_evt.set()
+
+            orig_schedule = state._schedule_restart_exit
+            with (
+                mock.patch("pdf2epub_local.gui_server.sys.frozen", True, create=True),
+                mock.patch("pdf2epub_local.gui_server.download_and_verify_update", return_value={"ok": True, "zip_path": str(fake_zip)}),
+                mock.patch("pdf2epub_local.gui_server.stage_in_place_update", return_value={"ok": True, "launched": True}),
+                mock.patch("pdf2epub_local.gui_server.os._exit"),
+                mock.patch.object(state, "_schedule_restart_exit", side_effect=lambda: orig_schedule(delay_s=0.05)),
+            ):
+                self.assertTrue(state.start_update_apply())
+                self.assertTrue(restart_evt.wait(timeout=3.0), "Expected restart exit callback to fire after ready_restart")
+                self.assertEqual(state.update_progress["status"], "ready_restart")
+
 if __name__ == "__main__":
     unittest.main()

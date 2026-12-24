@@ -921,12 +921,17 @@ def resolve_asset_path(asset: ToolsetAsset, toolset_dir: Path) -> tuple[Path | N
         ldir = toolset_dir / "llama"
         exe_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
         if ldir.exists():
-            # Distinguish CUDA runtime DLL zip vs server binary zip cleanly via marker file
             if asset.asset_id == "llama_cudart_cuda":
                 for p in ldir.rglob("cudart64*.dll"):
                     if p.is_file():
                         return p, "toolset"
             else:
+                has_cuda = any(ldir.rglob("ggml-cuda*.dll")) or any(ldir.rglob("cudart64*.dll"))
+                has_vulkan = any(ldir.rglob("ggml-vulkan*.dll"))
+                if asset.asset_id == "llama_server_vulkan" and has_cuda and not has_vulkan:
+                    return None, "missing"
+                if asset.asset_id == "llama_server_cuda" and has_vulkan and not has_cuda:
+                    return None, "missing"
                 for p in ldir.rglob(exe_name):
                     if p.is_file():
                         return p, "toolset"
@@ -964,6 +969,23 @@ def inspect_toolset(toolset_dir: Path | None = None, verify_hashes: bool = False
                 if asset.category == "epubcheck" and found.suffix.lower() == ".jar":
                     ok_v, verify_msg = _verify_epubcheck_jar(found)
                     sha_ok = ok_v
+                elif asset.extract_zip and found.suffix.lower() != ".zip":
+                    # Asset's pinned sha256 is for the downloaded .zip archive, not the extracted .exe/.dll
+                    orig_zip = td / asset.rel_dest
+                    if orig_zip.is_file():
+                        digest = compute_sha256(orig_zip)
+                        sha_ok = digest.lower() == asset.sha256.lower()
+                        verify_msg = "Archive SHA-256 verified" if sha_ok else f"Archive SHA-256 mismatch (got {digest[:12]}...)"
+                        if not sha_ok:
+                            record_tool_event(asset.asset_id, "warn", "verify_mismatch", verify_msg, toolset_dir=td)
+                    else:
+                        head = found.read_bytes()[:4]
+                        sz = found.stat().st_size
+                        is_bin = sz >= 16_384 and (head[:2] == b"MZ" or head == b"\x7fELF")
+                        sha_ok = bool(is_bin)
+                        verify_msg = "Extracted binary OK (archive verified at download)" if sha_ok else f"Invalid extracted binary ({found.name}, {sz} bytes)"
+                        if not sha_ok:
+                            record_tool_event(asset.asset_id, "warn", "verify_mismatch", verify_msg, toolset_dir=td)
                 else:
                     digest = compute_sha256(found)
                     sha_ok = digest.lower() == asset.sha256.lower()

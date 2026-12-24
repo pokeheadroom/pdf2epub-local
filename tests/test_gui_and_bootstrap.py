@@ -345,5 +345,31 @@ class TestBootstrapAndGuiServer(unittest.TestCase):
             self.assertEqual(state.jobs_by_id[jid_a].status, "done")
             self.assertEqual(state.jobs_by_id[jid_b].status, "done")
 
+    def test_extracted_llama_runtime_does_not_false_mismatch_zip_sha256(self) -> None:
+        """Extracted llama-server / cudart binaries must not be compared against the parent .zip SHA-256."""
+        from pdf2epub_local.bootstrap import inspect_toolset
+        import sys
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ldir = td_p / "llama"
+            ldir.mkdir(parents=True)
+            exe_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
+            magic = b"MZ" if sys.platform == "win32" else b"\x7fELF"
+            (ldir / exe_name).write_bytes(magic + b"\x00" * 32768)
+            (ldir / "cudart64_12.dll").write_bytes(b"MZ" + b"\x00" * 32768)
+            (ldir / "ggml-cuda.dll").write_bytes(b"MZ" + b"\x00" * 32768)
+
+            info = inspect_toolset(td_p, verify_hashes=True)
+            by_id = {a["asset_id"]: a for a in info["assets"]}
+            self.assertTrue(by_id["llama_server_cuda"]["installed"])
+            self.assertTrue(by_id["llama_server_cuda"]["sha256_ok"])
+            self.assertTrue(by_id["llama_cudart_cuda"]["installed"])
+            self.assertTrue(by_id["llama_cudart_cuda"]["sha256_ok"])
+            # Vulkan must not falsely claim CUDA's llama-server.exe or throw a mismatch
+            self.assertFalse(by_id["llama_server_vulkan"]["installed"])
+            self.assertIsNone(by_id["llama_server_vulkan"]["sha256_ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1672,7 +1672,7 @@ def convert_hybrid_illustrated_book(
         fig_dir.mkdir(parents=True, exist_ok=True)
         hybrid_cache_path = work_dir / "hybrid_cache.jsonl"
         hybrid_pages = load_hybrid_cache(hybrid_cache_path)
-        recovery_events: list[dict[str, Any]] = list(reflow_recovery_events)
+        recovery_events: list[dict[str, Any]] = []
         native_extracted_pages = 0
 
         skip_roles = {"cover", "back_cover", "ia_boilerplate", "blank", "colophon"}

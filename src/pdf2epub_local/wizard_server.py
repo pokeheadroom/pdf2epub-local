@@ -36,6 +36,7 @@ from .install_state import (
     save_install_state,
 )
 from .updater import (
+    build_clean_subprocess_env,
     check_for_updates,
     download_and_verify_update,
     safe_extract_release_zip,
@@ -169,9 +170,15 @@ class WizardState:
                 compat_note = "Vulkan runtime DLL not detected on this PC"
             groups_out.append({**g, "installed": all_present, "compatible": compat, "compat_note": compat_note})
 
+        existing_exe = self.install_dir / ("pdf2epub-local-gui.exe" if sys.platform == "win32" else "pdf2epub-local-gui")
+        existing_version = str(self.saved.get("installed_version") or "").strip()
+        existing_install = bool(existing_exe.is_file() or (self.saved.get("wizard_completed") and existing_version))
+
         return {
             "version": __version__,
             "mode": self.mode,
+            "existing_install": existing_install,
+            "existing_version": existing_version,
             "is_portable": is_portable_install(),
             "install_dir": str(self.install_dir),
             "data_root": str(self.data_root),
@@ -205,16 +212,23 @@ class WizardState:
             }
 
         target_install_dir = Path(str(body.get("install_dir") or self.install_dir)).expanduser().resolve()
-        preset_id = str(body.get("preset") or "recommended")
+        wizard_action = str(body.get("action") or "fresh").strip().lower()
+        is_quick_update = wizard_action == "update"
+        preset_id = str(body.get("preset") or self.saved.get("selected_preset") or "recommended")
         raw_groups = body.get("groups")
-        if isinstance(raw_groups, list) and raw_groups:
+        if is_quick_update:
+            # Quick Update branch: refresh app binaries only; preserve all existing tools/models/settings untouched
+            selected_groups = list(self.saved.get("selected_groups") or [])
+            asset_ids: list[str] = []
+        elif isinstance(raw_groups, list) and raw_groups:
             selected_groups = [str(g) for g in raw_groups]
+            asset_ids = expand_groups_to_asset_ids(selected_groups)
         else:
             selected_groups = list(self.caps.get("recommended_groups") or ["core_onnx", "tessdata", "epubcheck"])
+            asset_ids = expand_groups_to_asset_ids(selected_groups)
         want_desktop = bool(body.get("desktop_shortcut", True))
         want_start_menu = bool(body.get("start_menu_shortcut", True))
         auto_check = bool(body.get("auto_check_updates", True))
-        asset_ids = expand_groups_to_asset_ids(selected_groups)
 
         def _worker() -> None:
             try:
@@ -472,8 +486,14 @@ class WizardState:
     def launch_installed_app(self) -> bool:
         exe = Path(self.progress.get("installed_exe") or (self.install_dir / "pdf2epub-local-gui.exe"))
         if exe.is_file():
-            flags = getattr(subprocess, "DETACHED_PROCESS", 0)
-            subprocess.Popen([str(exe)], cwd=str(exe.parent), creationflags=flags, close_fds=True)
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess.Popen(
+                [str(exe)],
+                cwd=str(exe.parent),
+                env=build_clean_subprocess_env(),
+                creationflags=flags,
+                close_fds=True,
+            )
             if self._window_close_cb:
                 self._window_close_cb()
             return True

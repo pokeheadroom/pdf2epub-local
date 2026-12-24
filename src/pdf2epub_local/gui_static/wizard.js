@@ -6,6 +6,7 @@
 
   let initData = null;
   let curStep = 1;
+  let selectedBranch = "fresh";
   let selectedPreset = "recommended";
   let selectedGroups = new Set();
 
@@ -119,6 +120,16 @@
     initData = await r.json();
     $("wiz-ver").textContent = `v${initData.version}`;
     $("wiz-mode").textContent = initData.mode === "modify" ? "Modify Tools" : "Installer";
+    if (initData.mode === "install" && initData.existing_install) {
+      $("branch-picker").classList.remove("hidden");
+      const fromV = initData.existing_version ? `v${initData.existing_version}` : "current install";
+      $("wiz-welcome-title").textContent = "Existing Installation Detected";
+      $("wiz-welcome-sub").textContent = `Found ${fromV} on this PC. Choose Quick Update to refresh the app while keeping all downloaded models and progress, or Fresh Install to reconfigure tools.`;
+      $("branch-update-desc").textContent = `Updates ${fromV} -> v${initData.version} in-place and skips Step 2 (Tools). All downloaded models, dictionaries, and job progress stay untouched.`;
+      setBranch("update");
+    } else {
+      setBranch("fresh");
+    }
     $("wiz-install-dir").value = initData.install_dir || "";
     $("wiz-data-root").textContent = initData.data_root || "";
     if (initData.mode === "modify") {
@@ -216,25 +227,53 @@
     setTimeout(pollProgress, 450);
   }
 
-  $("btn-next").addEventListener("click", () => showStep(2));
-  $("btn-back").addEventListener("click", () => showStep(Math.max(1, curStep === 3 ? 2 : curStep - 1)));
-  $("btn-install").addEventListener("click", async () => {
+
+  function setBranch(branch) {
+    selectedBranch = branch;
+    const isUpd = branch === "update";
+    $("branch-update")?.classList.toggle("selected", isUpd);
+    $("branch-fresh")?.classList.toggle("selected", !isUpd);
+    const step2Pill = document.querySelector('.step[data-step="2"]');
+    if (step2Pill) step2Pill.classList.toggle("skipped", isUpd);
+    if (initData && initData.mode === "install") {
+      $("wiz-mode").textContent = isUpd ? "Update" : "Installer";
+      $("btn-next").textContent = isUpd ? `Update to v${initData.version} ->` : "Continue ->";
+      $("btn-next").classList.toggle("accent", isUpd);
+      $("btn-next").classList.toggle("primary", !isUpd);
+    }
+  }
+
+  $("branch-update")?.addEventListener("click", () => setBranch("update"));
+  $("branch-fresh")?.addEventListener("click", () => setBranch("fresh"));
+
+  async function runWizardStart(action) {
     $("wiz-error").classList.add("hidden");
     showStep(3);
     await fetch("/api/wizard/start", {
       method: "POST",
       headers,
       body: JSON.stringify({
+        action,
         install_dir: $("wiz-install-dir").value.trim(),
         preset: selectedPreset,
-        groups: Array.from(selectedGroups),
+        groups: action === "update" ? [] : Array.from(selectedGroups),
         desktop_shortcut: $("chk-desktop").checked,
         start_menu_shortcut: $("chk-start-menu").checked,
         auto_check_updates: $("chk-auto-upd").checked,
       }),
     });
     pollProgress();
+  }
+
+  $("btn-next").addEventListener("click", () => {
+    if (initData && initData.mode === "install" && selectedBranch === "update") {
+      runWizardStart("update");
+    } else {
+      showStep(2);
+    }
   });
+  $("btn-back").addEventListener("click", () => showStep(Math.max(1, curStep === 3 ? (selectedBranch === "update" ? 1 : 2) : curStep - 1)));
+  $("btn-install").addEventListener("click", () => runWizardStart("fresh"));
   $("btn-launch").addEventListener("click", async () => {
     await fetch("/api/wizard/launch", { method: "POST", headers, body: "{}" });
     if (initData && initData.mode === "modify") {

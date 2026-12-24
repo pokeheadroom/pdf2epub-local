@@ -258,9 +258,13 @@ class GuiAppState:
                 )
                 with self.lock:
                     self.update_progress = {"status": "staging", "pct": 98.0, "label": "Verified SHA-256! Staging safe in-place upgrade…", "error": ""}
-                inst_dir = Path(self.install_state.get("install_dir") or Path(sys.executable).resolve().parent)
-                if is_portable_install():
-                    inst_dir = Path(sys.executable).resolve().parent
+                exe_dir = Path(sys.executable).resolve().parent
+                if getattr(sys, "frozen", False) and (exe_dir / "pdf2epub-local-gui.exe").is_file():
+                    inst_dir = exe_dir
+                else:
+                    inst_dir = Path(self.install_state.get("install_dir") or exe_dir)
+                    if is_portable_install():
+                        inst_dir = exe_dir
                 if getattr(sys, "frozen", False):
                     stage_in_place_update(Path(dl["zip_path"]), inst_dir, new_version=info["latest_version"], relaunch=True, work_dir=self.data_root / "updates")
                     with self.lock:

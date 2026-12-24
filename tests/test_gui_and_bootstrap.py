@@ -356,7 +356,7 @@ class TestBootstrapAndGuiServer(unittest.TestCase):
             ldir.mkdir(parents=True)
             exe_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
             magic = b"MZ" if sys.platform == "win32" else b"\x7fELF"
-            (ldir / exe_name).write_bytes(magic + b"\x00" * 32768)
+            (ldir / exe_name).write_bytes(magic + b"\x00" * (10240 - len(magic)))  # exact 10 KB llama.cpp Windows CUDA stub
             (ldir / "cudart64_12.dll").write_bytes(b"MZ" + b"\x00" * 32768)
             (ldir / "ggml-cuda.dll").write_bytes(b"MZ" + b"\x00" * 32768)
 

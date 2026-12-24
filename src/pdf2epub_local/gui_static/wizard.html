@@ -30,9 +30,26 @@
       <!-- STEP 1: WELCOME -->
       <section id="step-1" class="step-pane active">
         <div class="welcome-hero">
-          <img src="/static/favicon.svg" width="84" height="84" alt="pdf2epub-local" class="hero-icon" />
-          <h1>Welcome to pdf2epub-local</h1>
-          <p class="muted">Install once and update in-place from future releases — your downloaded models, genre dictionaries, settings, and conversion progress stay untouched across updates.</p>
+          <img src="/static/favicon.svg" width="72" height="72" alt="pdf2epub-local" class="hero-icon" />
+          <h1 id="wiz-welcome-title">Welcome to pdf2epub-local</h1>
+          <p id="wiz-welcome-sub" class="muted">Install once and update in-place from future releases — your downloaded models, genre dictionaries, settings, and conversion progress stay untouched across updates.</p>
+        </div>
+
+        <div id="branch-picker" class="branch-grid hidden" role="radiogroup" aria-label="Setup mode">
+          <button type="button" id="branch-update" class="branch-card selected" data-branch="update">
+            <div class="p-head">
+              <span>Update Existing Installation</span>
+              <span class="pill ok">Recommended</span>
+            </div>
+            <div id="branch-update-desc" class="p-desc">Updates application binaries in-place and skips tool setup. All downloaded models, dictionaries, and queue history stay untouched.</div>
+          </button>
+          <button type="button" id="branch-fresh" class="branch-card" data-branch="fresh">
+            <div class="p-head">
+              <span>Fresh Install / Modify Tools</span>
+              <span class="pill">4-Step Setup</span>
+            </div>
+            <div class="p-desc">Choose install folder, switch GPU/OCR presets, or download and repair individual tools before installing.</div>
+          </button>
         </div>
 
         <div class="field-grid">

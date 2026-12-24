@@ -981,7 +981,7 @@ def inspect_toolset(toolset_dir: Path | None = None, verify_hashes: bool = False
                     else:
                         head = found.read_bytes()[:4]
                         sz = found.stat().st_size
-                        is_bin = sz >= 16_384 and (head[:2] == b"MZ" or head == b"\x7fELF")
+                        is_bin = sz >= 4_096 and (head[:2] == b"MZ" or head == b"\x7fELF")
                         sha_ok = bool(is_bin)
                         verify_msg = "Extracted binary OK (archive verified at download)" if sha_ok else f"Invalid extracted binary ({found.name}, {sz} bytes)"
                         if not sha_ok:

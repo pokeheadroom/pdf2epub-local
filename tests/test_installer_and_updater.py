@@ -131,7 +131,7 @@ class TestInstallerAndUpdater(unittest.TestCase):
             staged = stage_in_place_update(good_zip, inst_dir, new_version="2.2.0", pid_to_wait=0, relaunch=False, launch_helper=False, work_dir=root / "upd")
             self.assertTrue(staged["ok"])
             ps_txt = Path(staged["script_path"]).read_text(encoding="utf-8")
-            self.assertIn(".bak", ps_txt)
+            self.assertIn("robocopy", ps_txt)
             self.assertIn("DisplayVersion", ps_txt)
 
             # Portable preservation script leaves toolset, data, .portable untouched
@@ -340,6 +340,49 @@ class TestInstallerAndUpdater(unittest.TestCase):
         self.assertNotIn("DETACHED_PROCESS", code_only)
         self.assertIn("CREATE_NEW_PROCESS_GROUP", stage_src)
         self.assertIn("cwd=str(up_root)", stage_src)
+
+    def test_updater_cmd_robocopy_and_clean_pyinstaller_env(self) -> None:
+        from pdf2epub_local.updater import build_apply_update_cmd, build_clean_subprocess_env
+
+        env = build_clean_subprocess_env({
+            "PATH": "C:\\Windows\\System32",
+            "_MEIPASS2": "C:\\Temp\\_MEI123",
+            "_PYI_APPLICATION_HOME_DIR": "C:\\old",
+            "TCL_LIBRARY": "C:\\old\\tcl",
+            "KEEP_ME": "yes",
+        })
+        self.assertEqual(env["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+        self.assertNotIn("_MEIPASS2", env)
+        self.assertNotIn("_PYI_APPLICATION_HOME_DIR", env)
+        self.assertNotIn("TCL_LIBRARY", env)
+        self.assertEqual(env["KEEP_ME"], "yes")
+
+        cmd = build_apply_update_cmd(
+            staged_dir=Path("C:/stage"),
+            install_dir=Path("C:/app"),
+            pid_to_wait=4321,
+            new_version="2.9.0",
+            preserve_portable=False,
+            relaunch=True,
+        )
+        self.assertIn("robocopy", cmd)
+        self.assertIn("/XF .portable", cmd)
+        self.assertIn("PYINSTALLER_RESET_ENVIRONMENT=1", cmd)
+        self.assertIn("explorer.exe", cmd)
+
+    def test_wizard_detects_existing_install_for_branching_update(self) -> None:
+        from pdf2epub_local.install_state import save_install_state
+        from pdf2epub_local.wizard_server import WizardState
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            data_root = td_p / "data"
+            data_root.mkdir()
+            save_install_state({"wizard_completed": True, "installed_version": "2.8"}, data_root)
+            ws = WizardState(mode="install", data_root=data_root)
+            payload = ws.get_init_payload()
+            self.assertTrue(payload["existing_install"])
+            self.assertEqual(payload["existing_version"], "2.8")
 
 
 if __name__ == "__main__":

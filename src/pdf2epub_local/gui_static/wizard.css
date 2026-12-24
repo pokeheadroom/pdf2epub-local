@@ -138,3 +138,9 @@ body { display: flex; flex-direction: column; overflow: hidden; }
 .muted { color: var(--muted); }
 .small { font-size: 11.5px; }
 .hidden { display: none !important; }
+
+.branch-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 14px 0 16px; }
+.branch-card { text-align: left; background: var(--surface); border: 1.5px solid var(--border); border-radius: 10px; padding: 13px 15px; cursor: pointer; color: var(--text); transition: border-color .15s, background .15s, box-shadow .15s; }
+.branch-card:hover { border-color: rgba(59,130,246,0.55); background: rgba(59,130,246,0.06); }
+.branch-card.selected { border-color: var(--accent, #10b981); background: rgba(16,185,129,0.08); box-shadow: 0 0 0 1px rgba(16,185,129,0.28); }
+.step.skipped { opacity: 0.38; text-decoration: line-through; }

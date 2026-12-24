@@ -1451,8 +1451,6 @@ class TestV05KnownIssuesFixes(unittest.TestCase):
 
     def test_short_article_reflow_preserves_page1_and_clean_digits(self) -> None:
         """Regression + guardrail: short 2-col articles keep Page 1 in reflow mode and do not split tabular digits like 2018."""
-        from reportlab.lib.pagesizes import A4
-        from reportlab.pdfgen import canvas as _rl_canvas
         from unittest.mock import patch
 
         from pdf2epub_local.forensics import inspect_pdf
@@ -1461,6 +1459,46 @@ class TestV05KnownIssuesFixes(unittest.TestCase):
         from pdf2epub_local.pdf_backend import open_pdf
         from pdf2epub_local.pipeline import convert_reflowable_book
 
+        def _write_2col_pdf(path: Path) -> None:
+            W, H = 595.28, 841.89
+            ops = [
+                f"BT /F2 12 Tf 1 0 0 1 110 {H - 100:.2f} Tm (CONOCIMIENTOS O BARBARIE EN AMERICA LATINA) Tj ET",
+                f"BT /F1 9.5 Tf 1 0 0 1 55 {H - 160:.2f} Tm (RECIBIDO: 17/10/2018  ACEPTADO: 25/10/2018) Tj ET",
+            ]
+            for idx in range(10):
+                y = H - 220 - idx * 16
+                ops.append(
+                    f"BT /F1 9.5 Tf 1 0 0 1 55 {y:.2f} Tm (1. En este 2018 linea izquierda {idx + 1} del ensayo academico.) Tj ET"
+                )
+                ops.append(
+                    f"BT /F1 9.5 Tf 1 0 0 1 {W / 2 + 16:.2f} {y:.2f} Tm (Columna derecha linea {idx + 1} sobre autonomia en 2018.) Tj ET"
+                )
+            stream = ("\n".join(ops) + "\n").encode("latin-1")
+            objs = [
+                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+                (
+                    f"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W:.2f} {H:.2f}] "
+                    f"/Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>\nendobj\n"
+                ).encode("ascii"),
+                b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+                b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n",
+                b"6 0 obj\n<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"endstream\nendobj\n",
+            ]
+            out = bytearray(b"%PDF-1.4\n")
+            offsets = [0]
+            for obj in objs:
+                offsets.append(len(out))
+                out.extend(obj)
+            xref_pos = len(out)
+            out.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+            for off in offsets[1:]:
+                out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+            out.extend(
+                f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+            )
+            path.write_bytes(bytes(out))
+
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             pdf_p = td_p / "short_article.pdf"
@@ -1468,18 +1506,7 @@ class TestV05KnownIssuesFixes(unittest.TestCase):
             wdir = td_p / "work"
             wdir.mkdir()
 
-            c = _rl_canvas.Canvas(str(pdf_p), pagesize=A4)
-            W, H = A4
-            c.setFont("Helvetica-Bold", 12)
-            c.drawCentredString(W / 2, H - 100, "CONOCIMIENTOS O BARBARIE EN AMERICA LATINA")
-            c.setFont("Helvetica", 9.5)
-            c.drawString(55, H - 160, "RECIBIDO: 17/10/2018  ACEPTADO: 25/10/2018")
-            for idx in range(10):
-                y = H - 220 - idx * 16
-                c.drawString(55, y, f"1. En este 2018 linea izquierda {idx + 1} del ensayo academico.")
-                c.drawString(W / 2 + 16, y, f"Columna derecha linea {idx + 1} sobre autonomia en 2018.")
-            c.showPage()
-            c.save()
+            _write_2col_pdf(pdf_p)
 
             forensics = inspect_pdf(pdf_p, sample_metrics_all=True)
             doc = open_pdf(pdf_p)

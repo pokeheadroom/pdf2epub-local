@@ -1445,7 +1445,9 @@ class TestV05KnownIssuesFixes(unittest.TestCase):
             if p.name in allowed_files:
                 continue
             for idx, ln in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-                if _re.search(r"\b2\.(?:0|1)\.\d+\b", ln):
+                if p.suffix == ".py" and ln.lstrip().startswith("#"):
+                    continue
+                if _re.search(r"(?<![0-9])2\.(?:0|1)\.\d+\b", ln):
                     hits.append(f"{p.relative_to(src_root)}:{idx}: {ln.strip()}")
         self.assertEqual(hits, [], f"Hardcoded stale version strings found: {hits}")
 

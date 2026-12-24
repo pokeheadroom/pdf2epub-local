@@ -313,7 +313,8 @@ class TestPresetsRevisionsAndEnrich(unittest.TestCase):
                 self.assertIn("update-modal", html_txt)
                 self.assertIn("opt-no-covers", html_txt)
                 self.assertIn("/favicon.svg", html_txt)
-                self.assertIn("v2.1.1", html_txt)
+                from pdf2epub_local import __version__ as _cur_ver
+                self.assertIn(f"v{_cur_ver}", html_txt)
 
                 # GET /favicon.svg preserved
                 fav = urllib.request.urlopen(f"{base}/favicon.svg")

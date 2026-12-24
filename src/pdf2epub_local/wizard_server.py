@@ -516,7 +516,7 @@ def make_wizard_handler(state: WizardState) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:
             path = urllib.parse.urlparse(self.path).path
             if path in ("/", "/wizard"):
-                txt = (sdir / "wizard.html").read_text(encoding="utf-8").replace("__SESSION_TOKEN__", html.escape(state.token))
+                txt = (sdir / "wizard.html").read_text(encoding="utf-8").replace("__SESSION_TOKEN__", html.escape(state.token)).replace("__APP_VERSION__", html.escape(__version__))
                 self._send_bytes(
                     txt.encode("utf-8"),
                     "text/html; charset=utf-8",

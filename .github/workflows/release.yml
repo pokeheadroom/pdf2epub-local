@@ -65,6 +65,12 @@ jobs:
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Resolved version=$ver tag=$tag"
 
+      - name: Stamp release version into package
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          python -c "import pathlib, re; p = pathlib.Path('src/pdf2epub_local/__init__.py'); p.write_text(re.sub(r'__version__\s*=\s*\"[^\"]+\"', '__version__ = \"$ver\"', p.read_text(encoding='utf-8')), encoding='utf-8'); q = pathlib.Path('pyproject.toml'); q.write_text(re.sub(r'(?m)^version\s*=\s*\"[^\"]+\"', 'version = \"$ver\"', q.read_text(encoding='utf-8')), encoding='utf-8')"
+          python -c "import sys; sys.path.insert(0, 'src'); import pdf2epub_local; assert pdf2epub_local.__version__ == '$ver', pdf2epub_local.__version__; print('Verified stamped version:', pdf2epub_local.__version__)"
+
       - name: Install package and build dependencies
         run: |
           python -m pip install --upgrade pip

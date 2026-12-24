@@ -187,7 +187,8 @@ class TestInstallerAndUpdater(unittest.TestCase):
                 self.assertEqual(saved["options"]["preset"], "born-digital")
                 req2 = urllib.request.Request(f"{base}/api/updates/status", headers={"X-PDF2EPUB-Token": state.token})
                 ust = json.loads(urllib.request.urlopen(req2).read().decode("utf-8"))
-                self.assertEqual(ust["version"], "2.1.1")
+                from pdf2epub_local import __version__ as _cur_ver
+                self.assertEqual(ust["version"], _cur_ver)
             finally:
                 srv.shutdown()
                 srv.server_close()

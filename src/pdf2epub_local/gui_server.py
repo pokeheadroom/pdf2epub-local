@@ -96,6 +96,8 @@ class QueueItem:
     preflight: dict[str, Any] = field(default_factory=dict)
     error: str = ""
     elapsed_s: float = 0.0
+    config_override: dict[str, Any] = field(default_factory=dict)
+    retry_count: int = 0
 
 
 class _LogCaptureStream(io.TextIOBase):
@@ -191,6 +193,8 @@ class GuiAppState:
                     preflight=dict(rec.get("preflight") or {}),
                     error=str(rec.get("error") or ""),
                     elapsed_s=float(rec.get("elapsed_s") or 0.0),
+                    config_override=dict(rec.get("config_override") or {}) if isinstance(rec.get("config_override"), dict) else {},
+                    retry_count=int(rec.get("retry_count") or 0),
                 )
                 self.jobs.append(item)
                 self.jobs_by_id[item.job_id] = item
@@ -484,29 +488,50 @@ class GuiAppState:
                 self.jobs_by_id.clear()
         self._persist_queue_state()
 
-    def start_queue(self, opts: dict[str, Any]) -> bool:
-        with self.lock:
-            if self.running:
-                return False
-            if opts.get("output_dir"):
-                self.output_dir = Path(str(opts["output_dir"]))
-            self.running = True
-            self.stop_requested = False
+    @staticmethod
+    def _sanitize_override_opts(raw: dict[str, Any] | None) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            return {}
+        allowed = (
+            "preset", "mode", "ocr_engine", "ocr_mode",
+            "dpi", "workers", "bleed_clean", "dewarp", "no_covers", "use_cache",
+        )
+        out: dict[str, Any] = {}
+        for k in allowed:
+            if k not in raw or raw[k] is None or raw[k] == "":
+                continue
+            v = raw[k]
+            if k in ("dpi", "workers"):
+                try:
+                    out[k] = int(v)
+                except (TypeError, ValueError):
+                    continue
+            elif k in ("dewarp", "no_covers", "use_cache"):
+                out[k] = bool(v)
+            else:
+                out[k] = str(v)
+        return out
 
-        self.save_options(opts)
-        preset_name = str(opts.get("preset", "auto"))
+    @staticmethod
+    def _resolve_exec_options(base_opts: dict[str, Any], override_opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        merged = dict(base_opts)
+        if override_opts:
+            for k, v in override_opts.items():
+                if v is not None and v != "":
+                    merged[k] = v
+        preset_name = str(merged.get("preset", "auto"))
         if preset_name not in PRESET_NAMES:
             preset_name = "auto"
         resolved = resolve_preset_options(
             preset_name,
             {
-                "mode": opts.get("mode"),
-                "ocr_mode": opts.get("ocr_mode"),
-                "ocr_engine": opts.get("ocr_engine"),
-                "dpi": int(opts["dpi"]) if opts.get("dpi") not in (None, "") else None,
-                "bleed_strength": opts.get("bleed_clean"),
-                "do_dewarp": opts.get("dewarp") if "dewarp" in opts else None,
-                "no_covers": opts.get("no_covers") if "no_covers" in opts else None,
+                "mode": merged.get("mode"),
+                "ocr_mode": merged.get("ocr_mode"),
+                "ocr_engine": merged.get("ocr_engine"),
+                "dpi": int(merged["dpi"]) if merged.get("dpi") not in (None, "") else None,
+                "bleed_strength": merged.get("bleed_clean"),
+                "do_dewarp": merged.get("dewarp") if "dewarp" in merged else None,
+                "no_covers": merged.get("no_covers") if "no_covers" in merged else None,
             },
         )
         mode = str(resolved.get("mode", "auto"))
@@ -519,11 +544,80 @@ class GuiAppState:
         if ocr_engine not in ("auto", "glm-ocr", "paddle-vl", "vlm", "classic"):
             ocr_engine = "auto"
         dpi = max(120, min(400, int(resolved.get("dpi", 280))))
-        workers = max(1, min(16, int(opts.get("workers", max(1, min(8, (os.cpu_count() or 4) - 2))))))
+        workers = max(1, min(16, int(merged.get("workers", max(1, min(8, (os.cpu_count() or 4) - 2))))))
         do_dewarp = bool(resolved.get("do_dewarp", False))
         bleed_clean = "strong" if resolved.get("bleed_strength") == "strong" else "soft"
         no_covers = bool(resolved.get("no_covers", False))
-        use_cache = bool(opts.get("use_cache", True))
+        use_cache = bool(merged.get("use_cache", True))
+        return {
+            "mode": mode,
+            "ocr_mode": ocr_mode,
+            "ocr_engine": ocr_engine,
+            "dpi": dpi,
+            "workers": workers,
+            "do_dewarp": do_dewarp,
+            "bleed_clean": bleed_clean,
+            "no_covers": no_covers,
+            "use_cache": use_cache,
+            "preprocess_photos": bool(resolved.get("preprocess_photos", True)),
+            "skip_blank_pages": bool(resolved.get("skip_blank_pages", True)),
+            "photo_bleed_clip": bool(resolved.get("photo_bleed_clip", False)),
+        }
+
+    def retry_job(
+        self,
+        job_id: str,
+        config_override: dict[str, Any] | None = None,
+        *,
+        move_to_end: bool = True,
+        auto_start: bool = False,
+        global_opts: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        clean_override = self._sanitize_override_opts(config_override)
+        with self.lock:
+            job = self.jobs_by_id.get(job_id)
+            if job is None:
+                return {"ok": False, "error": f"Unknown job_id: {job_id}"}
+            if job.status == "running" or (self.running and self.active_job_id == job_id):
+                return {"ok": False, "error": "Cannot retry a job that is currently running."}
+            job.status = "queued"
+            job.stage = "Queued (Retry)"
+            job.error = ""
+            job.elapsed_s = 0.0
+            job.retry_count += 1
+            job.config_override = clean_override
+            if move_to_end and job in self.jobs:
+                self.jobs.remove(job)
+                self.jobs.append(job)
+            cfg_summary = ", ".join(f"{k}={v}" for k, v in clean_override.items()) or "default queue config"
+            self.logs.append(f"[UI] Re-queued {job.filename} (retry #{job.retry_count}; {cfg_summary})")
+            already_running = self.running
+            base_start_opts = dict(global_opts) if isinstance(global_opts, dict) and global_opts else dict(self.saved_options)
+            retry_n = job.retry_count
+        self._persist_queue_state()
+        started = False
+        if auto_start and not already_running:
+            started = self.start_queue(base_start_opts)
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "retry_count": retry_n,
+            "config_override": clean_override,
+            "started": started,
+            "already_running": already_running,
+        }
+
+    def start_queue(self, opts: dict[str, Any]) -> bool:
+        with self.lock:
+            if self.running:
+                return False
+            if opts.get("output_dir"):
+                self.output_dir = Path(str(opts["output_dir"]))
+            self.running = True
+            self.stop_requested = False
+
+        self.save_options(opts)
+        base_opts = dict(opts)
 
         def _runner() -> None:
             try:
@@ -540,6 +634,8 @@ class GuiAppState:
                         nxt.stage = "Forensics"
                         nxt.error = ""
                         self.active_job_id = nxt.job_id
+                        job_override = dict(nxt.config_override)
+                    eff = self._resolve_exec_options(base_opts, job_override)
                     t0 = time.time()
                     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(nxt.pdf_path).stem).strip("_") or nxt.job_id
                     out_epub = self.output_dir / f"{stem}.epub"
@@ -555,20 +651,20 @@ class GuiAppState:
                                     Path(nxt.pdf_path),
                                     out_epub,
                                     work_dir,
-                                    mode=mode,
-                                    ocr_mode=ocr_mode,
-                                    dpi=dpi,
-                                    workers=workers,
-                                    use_cache=use_cache,
-                                    do_dewarp=do_dewarp,
-                                    bleed_strength=bleed_clean,
+                                    mode=eff["mode"],
+                                    ocr_mode=eff["ocr_mode"],
+                                    dpi=eff["dpi"],
+                                    workers=eff["workers"],
+                                    use_cache=eff["use_cache"],
+                                    do_dewarp=eff["do_dewarp"],
+                                    bleed_strength=eff["bleed_clean"],
                                     redact_paths=True,
                                     recursive=nxt.recursive,
-                                    preprocess_photos=bool(resolved.get("preprocess_photos", True)),
-                                    skip_blank_pages=bool(resolved.get("skip_blank_pages", True)),
-                                    no_covers=no_covers,
-                                    photo_bleed_clip=bool(resolved.get("photo_bleed_clip", False)),
-                                    ocr_engine=ocr_engine,
+                                    preprocess_photos=eff["preprocess_photos"],
+                                    skip_blank_pages=eff["skip_blank_pages"],
+                                    no_covers=eff["no_covers"],
+                                    photo_bleed_clip=eff["photo_bleed_clip"],
+                                    ocr_engine=eff["ocr_engine"],
                                     toolset_dir=self.toolset_dir,
                                 )
                             else:
@@ -576,15 +672,15 @@ class GuiAppState:
                                     Path(nxt.pdf_path),
                                     out_epub,
                                     work_dir,
-                                    mode=mode,
-                                    ocr_mode=ocr_mode,
-                                    dpi=dpi,
-                                    workers=workers,
-                                    use_cache=use_cache,
-                                    do_dewarp=do_dewarp,
-                                    bleed_strength=bleed_clean,
+                                    mode=eff["mode"],
+                                    ocr_mode=eff["ocr_mode"],
+                                    dpi=eff["dpi"],
+                                    workers=eff["workers"],
+                                    use_cache=eff["use_cache"],
+                                    do_dewarp=eff["do_dewarp"],
+                                    bleed_strength=eff["bleed_clean"],
                                     redact_paths=True,
-                                    no_covers=no_covers,
+                                    no_covers=eff["no_covers"],
                                 )
                         cap.flush()
                         with self.lock:
@@ -706,6 +802,8 @@ class GuiAppState:
                         "stage": j.stage,
                         "elapsed_s": j.elapsed_s,
                         "error": j.error,
+                        "config_override": dict(j.config_override) if j.config_override else {},
+                        "retry_count": j.retry_count,
                         "has_epub": bool(j.output_epub and Path(j.output_epub).is_file()),
                         "has_hybrid_cache": bool(j.work_dir and (Path(j.work_dir) / "hybrid_cache.jsonl").is_file()),
                         "has_ocr_cache": bool(j.work_dir and (Path(j.work_dir) / "ocr_cache.jsonl").is_file()),
@@ -1240,6 +1338,15 @@ def make_handler(state: GuiAppState, native_api: Any | None = None) -> type[Base
                     self._send_json({"added": state.add_image_folder(folder, recursive=rec)})
                 elif path == "/api/queue/remove":
                     self._send_json({"ok": state.remove_job(str(body.get("job_id", "")))})
+                elif path == "/api/queue/retry":
+                    res = state.retry_job(
+                        str(body.get("job_id", "")),
+                        body.get("config_override"),
+                        move_to_end=bool(body.get("move_to_end", True)),
+                        auto_start=bool(body.get("auto_start", False)),
+                        global_opts=body.get("global_opts") if isinstance(body.get("global_opts"), dict) else None,
+                    )
+                    self._send_json(res, 200 if res.get("ok") else 400)
                 elif path == "/api/queue/clear":
                     state.clear_queue()
                     self._send_json({"ok": True})

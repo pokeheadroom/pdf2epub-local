@@ -7,6 +7,7 @@
   let appState = { jobs: [], running: false, output_dir: "", toolset_dir: "", vlm_status: {}, saved_options: {} };
   let activeJobId = "";
   let vlmPromptDismissed = false;
+  let retryTargetJobId = "";
   let optionsHydrated = false;
   let viewMode = "onion"; // "onion" | "wipe" | "side"
   let zoom = 1.0;
@@ -137,8 +138,8 @@
     await apiPost("/api/queue/clear");
     await pollState();
   });
-  async function executeStartQueue(engineOverride = null) {
-    await apiPost("/api/jobs/start", {
+  function collectGlobalOptions(engineOverride = null) {
+    return {
       preset: $("opt-preset").value,
       mode: $("opt-mode").value,
       ocr_mode: $("opt-ocr").value,
@@ -150,8 +151,104 @@
       no_covers: $("opt-no-covers").checked,
       use_cache: $("opt-cache").checked,
       output_dir: $("opt-output-dir").value.trim(),
+    };
+  }
+
+  async function executeStartQueue(engineOverride = null) {
+    await apiPost("/api/jobs/start", collectGlobalOptions(engineOverride));
+    await pollState();
+  }
+
+  function formatOverrideSummary(ov) {
+    if (!ov || typeof ov !== "object") return "";
+    const parts = [];
+    if (ov.mode && ov.mode !== "auto") parts.push(`mode=${ov.mode}`);
+    if (ov.preset && ov.preset !== "auto") parts.push(`preset=${ov.preset}`);
+    if (ov.ocr_engine && ov.ocr_engine !== "auto") parts.push(`engine=${ov.ocr_engine}`);
+    if (ov.ocr_mode && ov.ocr_mode !== "always") parts.push(`ocr=${ov.ocr_mode}`);
+    if (ov.dpi && Number(ov.dpi) !== 280) parts.push(`${ov.dpi}dpi`);
+    if (ov.bleed_clean && ov.bleed_clean !== "soft") parts.push(`bleed=${ov.bleed_clean}`);
+    if (ov.dewarp === true) parts.push("dewarp");
+    if (ov.no_covers === true) parts.push("no-covers");
+    if (ov.use_cache === false) parts.push("fresh-cache");
+    return parts.join(" · ");
+  }
+
+  function openRetryModal(job) {
+    const modal = $("retry-modal");
+    if (!modal || !job) return;
+    retryTargetJobId = job.job_id;
+    const ov = job.config_override || {};
+    const glob = collectGlobalOptions();
+    $("retry-modal-file").textContent = `${job.filename} (${job.n_pages || "?"} pp.)`;
+    const badge = $("retry-modal-badge");
+    if (badge) {
+      badge.textContent = job.retry_count ? `Retry #${job.retry_count + 1}` : (job.status === "error" ? "Failed" : job.status);
+      badge.className = "pill " + (job.status === "error" ? "err" : "warn");
+    }
+    const errEl = $("retry-modal-err");
+    if (job.error) {
+      errEl.textContent = job.error;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+    $("retry-preset").value = ov.preset || glob.preset || "auto";
+    $("retry-mode").value = ov.mode || glob.mode || "auto";
+    $("retry-engine").value = ov.ocr_engine || glob.ocr_engine || "auto";
+    $("retry-ocr").value = ov.ocr_mode || glob.ocr_mode || "always";
+    $("retry-dpi").value = ov.dpi != null ? ov.dpi : (glob.dpi || 280);
+    $("retry-bleed").value = ov.bleed_clean || glob.bleed_clean || "soft";
+    $("retry-dewarp").checked = ov.dewarp != null ? Boolean(ov.dewarp) : Boolean(glob.dewarp);
+    $("retry-no-covers").checked = ov.no_covers != null ? Boolean(ov.no_covers) : Boolean(glob.no_covers);
+    // Default Use Cache to false on failed jobs so stale cache won't repeat the same failure
+    $("retry-cache").checked = ov.use_cache != null ? Boolean(ov.use_cache) : (job.status !== "error");
+    $("retry-move-end").checked = true;
+    const nowBtn = $("btn-retry-now");
+    if (nowBtn) nowBtn.textContent = appState.running ? "Queue Behind Active" : "Retry Now";
+    modal.classList.remove("hidden");
+  }
+
+  function closeRetryModal() {
+    const modal = $("retry-modal");
+    if (modal) modal.classList.add("hidden");
+    retryTargetJobId = "";
+  }
+
+  async function submitRetryModal(autoStart) {
+    if (!retryTargetJobId) return;
+    const jobId = retryTargetJobId;
+    const configOverride = {
+      preset: $("retry-preset").value,
+      mode: $("retry-mode").value,
+      ocr_engine: $("retry-engine").value,
+      ocr_mode: $("retry-ocr").value,
+      dpi: parseInt($("retry-dpi").value, 10) || 280,
+      bleed_clean: $("retry-bleed").value,
+      dewarp: $("retry-dewarp").checked,
+      no_covers: $("retry-no-covers").checked,
+      use_cache: $("retry-cache").checked,
+    };
+    const moveToEnd = $("retry-move-end").checked;
+    closeRetryModal();
+    await apiPost("/api/queue/retry", {
+      job_id: jobId,
+      config_override: configOverride,
+      move_to_end: moveToEnd,
+      auto_start: Boolean(autoStart),
+      global_opts: collectGlobalOptions(),
     });
     await pollState();
+  }
+
+  if ($("btn-retry-cancel")) $("btn-retry-cancel").addEventListener("click", closeRetryModal);
+  if ($("btn-retry-queue")) $("btn-retry-queue").addEventListener("click", () => submitRetryModal(false));
+  if ($("btn-retry-now")) $("btn-retry-now").addEventListener("click", () => submitRetryModal(true));
+  if ($("retry-modal")) {
+    $("retry-modal").addEventListener("click", (e) => {
+      if (e.target === $("retry-modal")) closeRetryModal();
+    });
   }
 
   function findStrongVlmRec() {
@@ -470,7 +567,10 @@
         const tdArch = document.createElement("td");
         tdArch.innerHTML = `<span class="pill info">${escapeHtml(j.archetype || "pending")}</span>`;
         const tdSt = document.createElement("td");
-        tdSt.innerHTML = `<span class="pill ${badgeClassForStatus(j.status)}">${escapeHtml(j.stage || j.status)}</span>` + (j.elapsed_s ? ` <span class="muted small">${j.elapsed_s}s</span>` : "") + (j.error ? `<div class="muted small" style="color:#fca5a5">${escapeHtml(j.error)}</div>` : "");
+        const ovSummary = formatOverrideSummary(j.config_override);
+        const retryTag = j.retry_count ? ` <span class="pill info">Retry #${j.retry_count}</span>` : "";
+        const ovTag = ovSummary ? `<div><span class="pill override-pill">${escapeHtml(ovSummary)}</span></div>` : "";
+        tdSt.innerHTML = `<span class="pill ${badgeClassForStatus(j.status)}">${escapeHtml(j.stage || j.status)}</span>` + retryTag + (j.elapsed_s ? ` <span class="muted small">${j.elapsed_s}s</span>` : "") + ovTag + (j.error ? `<div class="muted small" style="color:#fca5a5">${escapeHtml(j.error)}</div>` : "");
         const tdMet = document.createElement("td");
         tdMet.textContent = mets.length ? mets.join(" · ") : "—";
         const tdEc = document.createElement("td");
@@ -516,7 +616,16 @@
           await apiPost("/api/queue/remove", { job_id: j.job_id });
           await pollState();
         };
-        tdAct.append(bPre, " ", bInsp, " ", bAud, " ", bDel);
+        if (j.status === "error" || j.status === "stopped") {
+          const bRetry = document.createElement("button");
+          bRetry.className = "btn sm accent";
+          bRetry.textContent = "Retry…";
+          bRetry.title = "Retry this document with custom conversion settings without blocking the queue";
+          bRetry.onclick = () => openRetryModal(j);
+          tdAct.append(bRetry, " ", bPre, " ", bInsp, " ", bAud, " ", bDel);
+        } else {
+          tdAct.append(bPre, " ", bInsp, " ", bAud, " ", bDel);
+        }
         tr.append(tdName, tdPg, tdArch, tdSt, tdMet, tdEc, tdAct);
         tbody.appendChild(tr);
       }

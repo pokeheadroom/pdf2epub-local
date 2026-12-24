@@ -370,6 +370,71 @@
     </div>
   </div>
 
+  <div id="retry-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="retry-modal-title">
+    <div class="modal-card card" style="max-width:580px;border-color:rgba(245,158,11,0.55);">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+        <div id="retry-modal-title" class="section-title" style="margin:0;">Retry Document with Custom Config</div>
+        <span id="retry-modal-badge" class="pill warn">Failed</span>
+      </div>
+      <div id="retry-modal-file" class="small" style="margin:6px 0 8px;font-weight:600;"></div>
+      <div id="retry-modal-err" class="retry-err-box small hidden"></div>
+      <div class="retry-grid">
+        <label>Preset
+          <select id="retry-preset">
+            <option value="auto">auto</option>
+            <option value="scanned-no-ocr">scanned-no-ocr</option>
+            <option value="photographed-pages">photographed-pages</option>
+            <option value="born-digital">born-digital</option>
+          </select>
+        </label>
+        <label>Mode
+          <select id="retry-mode">
+            <option value="auto">auto</option>
+            <option value="reflow">reflow</option>
+            <option value="hybrid">hybrid (ONNX figures)</option>
+            <option value="fxl">fxl (fixed layout)</option>
+          </select>
+        </label>
+        <label>Engine
+          <select id="retry-engine">
+            <option value="auto">auto (GLM-OCR recommended)</option>
+            <option value="glm-ocr">glm-ocr (1.37 GB · MIT)</option>
+            <option value="paddle-vl">paddle-vl (PaddleOCR-VL-1.6)</option>
+            <option value="classic">classic (Tesseract+RapidOCR)</option>
+          </select>
+        </label>
+        <label>OCR
+          <select id="retry-ocr">
+            <option value="always">always</option>
+            <option value="auto">auto</option>
+            <option value="embedded">embedded</option>
+          </select>
+        </label>
+        <label>DPI
+          <input type="number" id="retry-dpi" value="280" min="120" max="400" step="10" />
+        </label>
+        <label>Bleed
+          <select id="retry-bleed">
+            <option value="soft">soft</option>
+            <option value="strong">strong</option>
+          </select>
+        </label>
+      </div>
+      <div class="retry-checks">
+        <label class="chk"><input type="checkbox" id="retry-dewarp" /> Dewarp</label>
+        <label class="chk"><input type="checkbox" id="retry-no-covers" /> No Covers</label>
+        <label class="chk"><input type="checkbox" id="retry-cache" /> Use Cache</label>
+        <label class="chk"><input type="checkbox" id="retry-move-end" checked /> Move to end of queue</label>
+      </div>
+      <div class="muted small" style="margin:6px 0 12px;">These overrides apply <strong>only to this document</strong> — other queued files keep the global options bar settings. Unchecking <em>Use Cache</em> forces a clean re-run from scratch.</div>
+      <div class="btn-group" style="justify-content:flex-end;">
+        <button id="btn-retry-cancel" class="btn ghost">Cancel</button>
+        <button id="btn-retry-queue" class="btn">Queue Retry</button>
+        <button id="btn-retry-now" class="btn accent">Retry Now</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/app.js"></script>
 </body>
 </html>

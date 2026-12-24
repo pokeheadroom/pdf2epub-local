@@ -230,5 +230,120 @@ class TestBootstrapAndGuiServer(unittest.TestCase):
                 srv.server_close()
 
 
+    def test_retry_failed_job_with_custom_config_and_queue_isolation(self) -> None:
+        """Retrying a failed job applies per-job config_override, moves it to the end, and isolates other queued jobs."""
+        from unittest.mock import patch
+
+        from pdf2epub_local.gui_server import GuiAppState, start_gui_server
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            pdf_a = td_path / "doc_a.pdf"
+            pdf_b = td_path / "doc_b.pdf"
+            for pdf_p in (pdf_a, pdf_b):
+                img = Image.new("RGB", (180, 240), (255, 255, 255))
+                img.save(pdf_p, "PDF")
+
+            out_dir = td_path / "out"
+            ts_dir = td_path / "ts"
+            state = GuiAppState(output_dir=out_dir, toolset_dir=ts_dir, data_root=td_path)
+            added = state.add_files([str(pdf_a), str(pdf_b)])
+            self.assertEqual(len(added), 2)
+            jid_a, jid_b = added[0]["job_id"], added[1]["job_id"]
+
+            # Simulate doc_a failing while doc_b is still queued
+            state.jobs_by_id[jid_a].status = "error"
+            state.jobs_by_id[jid_a].stage = "Error"
+            state.jobs_by_id[jid_a].error = "Simulated hybrid crash"
+
+            # Verify HTTP /api/queue/retry endpoint re-queues doc_a at the end with custom config
+            srv, port = start_gui_server(state, port=0)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                html_doc = urllib.request.urlopen(f"{base}/", timeout=5).read().decode("utf-8")
+                self.assertIn('id="retry-modal"', html_doc)
+
+                # Unknown job returns 400
+                bad_req = urllib.request.Request(
+                    f"{base}/api/queue/retry",
+                    data=json.dumps({"job_id": "nonexistent"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-PDF2EPUB-Token": state.token},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                    urllib.request.urlopen(bad_req, timeout=5)
+                self.assertEqual(ctx_bad.exception.code, 400)
+
+                # Retry doc_a with custom mode=reflow, dpi=200, use_cache=False, move_to_end=True
+                ok_req = urllib.request.Request(
+                    f"{base}/api/queue/retry",
+                    data=json.dumps({
+                        "job_id": jid_a,
+                        "config_override": {"mode": "reflow", "dpi": 200, "use_cache": False, "bleed_clean": "strong"},
+                        "move_to_end": True,
+                        "auto_start": False,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-PDF2EPUB-Token": state.token},
+                    method="POST",
+                )
+                resp = json.loads(urllib.request.urlopen(ok_req, timeout=5).read().decode("utf-8"))
+                self.assertTrue(resp["ok"])
+                self.assertEqual(resp["retry_count"], 1)
+                self.assertEqual(resp["config_override"]["mode"], "reflow")
+                self.assertEqual(resp["config_override"]["use_cache"], False)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # doc_b must now be ahead of retried doc_a so failed doc does not clog the queue
+            self.assertEqual([j.job_id for j in state.jobs], [jid_b, jid_a])
+            self.assertEqual(state.jobs_by_id[jid_a].status, "queued")
+            self.assertEqual(state.jobs_by_id[jid_a].error, "")
+
+            # Persistence check: reloading GuiAppState preserves config_override and retry_count
+            reloaded = GuiAppState(output_dir=out_dir, toolset_dir=ts_dir, data_root=td_path)
+            self.assertEqual(reloaded.jobs_by_id[jid_a].retry_count, 1)
+            self.assertEqual(reloaded.jobs_by_id[jid_a].config_override.get("mode"), "reflow")
+
+            # Execute queue with mocked run_pipeline and confirm doc_b gets global config while doc_a gets override
+            calls: list[tuple[str, dict]] = []
+
+            def _fake_run_pipeline(pdf_path, out_epub, work_dir, **kwargs):
+                calls.append((Path(pdf_path).name, dict(kwargs)))
+                Path(out_epub).write_bytes(b"PK\x03\x04fake")
+                return {
+                    "mode": kwargs.get("mode", "auto"),
+                    "epub": {"size_mb": 0.1},
+                    "epubcheck": {"ok": True, "errors": 0, "warnings": 0},
+                    "forensics_summary": {"archetype": "text_reflowable_1col"},
+                }
+
+            with patch("pdf2epub_local.gui_server.run_pipeline", side_effect=_fake_run_pipeline):
+                started = state.start_queue({
+                    "preset": "auto",
+                    "mode": "auto",
+                    "ocr_mode": "always",
+                    "dpi": 280,
+                    "bleed_clean": "soft",
+                    "use_cache": True,
+                })
+                self.assertTrue(started)
+                assert state.worker_thread is not None
+                state.worker_thread.join(timeout=10)
+
+            self.assertEqual([c[0] for c in calls], ["doc_b.pdf", "doc_a.pdf"])
+            # doc_b kept global options
+            self.assertEqual(calls[0][1]["mode"], "auto")
+            self.assertEqual(calls[0][1]["dpi"], 280)
+            self.assertEqual(calls[0][1]["use_cache"], True)
+            self.assertEqual(calls[0][1]["bleed_strength"], "soft")
+            # doc_a received its custom retry overrides
+            self.assertEqual(calls[1][1]["mode"], "reflow")
+            self.assertEqual(calls[1][1]["dpi"], 200)
+            self.assertEqual(calls[1][1]["use_cache"], False)
+            self.assertEqual(calls[1][1]["bleed_strength"], "strong")
+            self.assertEqual(state.jobs_by_id[jid_a].status, "done")
+            self.assertEqual(state.jobs_by_id[jid_b].status, "done")
+
 if __name__ == "__main__":
     unittest.main()

@@ -717,9 +717,10 @@ def _render_paragraphs_html(
     seen_pbreaks: set[int] = set()
     for cp in paras:
         pb = ""
-        if cp.printed_page is not None and cp.printed_page not in seen_pbreaks:
-            seen_pbreaks.add(cp.printed_page)
-            pb = f'<span id="pg_{cp.printed_page}" epub:type="pagebreak" role="doc-pagebreak" aria-label="Página {cp.printed_page}"/>'
+        eff_pg = cp.printed_page if cp.printed_page is not None else cp.pdf_page
+        if eff_pg is not None and eff_pg not in seen_pbreaks:
+            seen_pbreaks.add(eff_pg)
+            pb = f'<span id="pg_{eff_pg}" epub:type="pagebreak" role="doc-pagebreak" aria-label="Página {eff_pg}"/>'
         if cp.kind == "h1":
             parts.append(f"    <h1>{pb}{_esc(cp.text)}</h1>")
             first_after_heading = True
@@ -1116,7 +1117,7 @@ def convert_reflowable_book(
         back_lines = [] if no_covers else (ocr_pages[n].lines if n in ocr_pages else [])
         meta = extract_metadata_cascade(forensics, doc, back_lines, front_texts, col_pages, normalizer)
 
-        title_text = "\n".join(ocr_pages[p].plain_text() for p in range(6, 10) if p in ocr_pages)
+        title_text = "\n".join(ocr_pages[p].plain_text() for p in range(1, min(10, n + 1)) if p in ocr_pages)
         for pno, ctxt in col_pages.items():
             for m_bad in re.finditer(r"ISBN\s*[:\-]?\s*(97[89][-\s]?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,6}[-\s]?\d)", ctxt, re.I):
                 raw_d = re.sub(r"\D", "", m_bad.group(1))
@@ -1257,17 +1258,26 @@ def convert_reflowable_book(
                     plate_assets_by_pdf_page[p.pdf_page] = (href, cap)
 
         skip_roles = {"cover", "back_cover", "ia_boilerplate", "blank", "colophon"}
+        p1_has_body_reflow = bool(
+            forensics.pages
+            and forensics.pages[0].born_digital_text
+            and forensics.pages[0].chars >= 300
+            and forensics.pages[0].photo_score < 0.25
+        )
+        is_short_or_article_reflow = bool(no_covers or p1_has_body_reflow or n <= 40)
         first_body_pno = 1
-        if skip_photo_plates:
-            for p in forensics.pages:
-                if p.pdf_page >= 8 and p.role not in skip_roles and p.pdf_page not in toc_pnos:
-                    first_body_pno = p.pdf_page
-                    break
-        else:
-            for p in forensics.pages:
-                if p.pdf_page >= 8 and p.role in ("body_1col", "body_2col") and p.pdf_page not in toc_pnos:
-                    first_body_pno = p.pdf_page
-                    break
+        if not is_short_or_article_reflow:
+            min_scan_pno = 2
+            if skip_photo_plates:
+                for p in forensics.pages:
+                    if p.pdf_page >= min_scan_pno and p.role not in skip_roles and p.pdf_page not in toc_pnos:
+                        first_body_pno = p.pdf_page
+                        break
+            else:
+                for p in forensics.pages:
+                    if p.pdf_page >= min_scan_pno and p.role in ("body_1col", "body_2col") and p.pdf_page not in toc_pnos:
+                        first_body_pno = p.pdf_page
+                        break
         has_endnote_last_reflow = bool(
             forensics.pages
             and forensics.pages[-1].born_digital_text
@@ -1293,7 +1303,11 @@ def convert_reflowable_book(
             if first_body_pno <= cp.pdf_page <= last_body_pno
             and cp.pdf_page not in toc_pnos
             and cp.pdf_page not in name_index_pnos
-            and forensics.pages[cp.pdf_page - 1].role not in skip_roles
+            and (
+                forensics.pages[cp.pdf_page - 1].role not in skip_roles
+                or (cp.pdf_page == 1 and (no_covers or p1_has_body_reflow))
+                or (cp.pdf_page == n and (no_covers or has_endnote_last_reflow))
+            )
             and cp.pdf_page not in plate_assets_by_pdf_page
         ]
         body_pages = merge_cross_page_paragraphs(body_pages, normalizer)
@@ -1418,8 +1432,9 @@ def convert_reflowable_book(
                 else:
                     cur_sec["paras"].append(para)
             cur_sec["footnotes"].extend(cp.footnotes)
-            if cp.printed_page is not None:
-                cur_sec["printed_pages"].append(cp.printed_page)
+            eff_cp_pg = cp.printed_page if cp.printed_page is not None else cp.pdf_page
+            if eff_cp_pg is not None:
+                cur_sec["printed_pages"].append(eff_cp_pg)
             cur_sec["pdf_pages"].append(cp.pdf_page)
         _flush_sec()
 

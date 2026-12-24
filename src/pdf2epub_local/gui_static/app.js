@@ -370,7 +370,7 @@
   }
 
   function renderUpdateModalMeta() {
-    if ($("upd-cur-ver")) $("upd-cur-ver").textContent = `v${appState.version || "2.1.0"}`;
+    if ($("upd-cur-ver") && appState.version) $("upd-cur-ver").textContent = `v${appState.version}`;
     const kind = appState.is_frozen ? (appState.is_portable ? "Portable" : "Installed") : "Source / Python";
     const preset = (appState.install_state && appState.install_state.selected_preset) || "recommended";
     if ($("upd-paths")) {

@@ -81,10 +81,12 @@ def _compute_sha256(path: Path) -> str:
     return h.hexdigest().lower()
 
 
-def _http_get_text(url: str, *, timeout: float = 15.0, user_agent: str = "pdf2epub-local-updater/2.1.0") -> str:
+def _http_get_text(url: str, *, timeout: float = 15.0, user_agent: str | None = None) -> str:
     _validate_https_url(url)
     opener = urllib.request.build_opener(_UpdateRedirectHandler())
-    req = urllib.request.Request(url, headers={"User-Agent": user_agent, "Accept": "application/vnd.github+json"})
+    from . import __version__ as _app_ver
+    ua = user_agent or f"pdf2epub-local-updater/{_app_ver}"
+    req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept": "application/vnd.github+json"})
     with opener.open(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
@@ -203,7 +205,8 @@ def download_and_verify_update(
     part = dest.with_suffix(dest.suffix + ".part")
 
     opener = urllib.request.build_opener(_UpdateRedirectHandler())
-    req = urllib.request.Request(url, headers={"User-Agent": "pdf2epub-local-updater/2.1.0"})
+    from . import __version__ as _app_ver
+    req = urllib.request.Request(url, headers={"User-Agent": f"pdf2epub-local-updater/{_app_ver}"})
     downloaded = 0
     try:
         with opener.open(req, timeout=120) as resp, part.open("wb") as fh:

@@ -1432,5 +1432,84 @@ class TestV05KnownIssuesFixes(unittest.TestCase):
         self.assertLess(joined.index("Rene Ramirez Gallegos"), joined.index("Columna izquierda linea 1"))
         self.assertLess(joined.index("Columna izquierda linea 6"), joined.index("Columna derecha linea 1"))
 
+    def test_no_hardcoded_stale_version_strings_in_source(self) -> None:
+        """Guardrail: only __init__.py (and cache schema constants) may hold literal 2.x.y version strings."""
+        import re as _re
+
+        src_root = Path(__file__).resolve().parent.parent / "src" / "pdf2epub_local"
+        allowed_files = {"__init__.py", "vlm_ocr.py"}
+        hits: list[str] = []
+        for p in sorted(src_root.rglob("*")):
+            if not p.is_file() or p.suffix not in (".py", ".html", ".js"):
+                continue
+            if p.name in allowed_files:
+                continue
+            for idx, ln in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                if _re.search(r"\b2\.(?:0|1)\.\d+\b", ln):
+                    hits.append(f"{p.relative_to(src_root)}:{idx}: {ln.strip()}")
+        self.assertEqual(hits, [], f"Hardcoded stale version strings found: {hits}")
+
+    def test_short_article_reflow_preserves_page1_and_clean_digits(self) -> None:
+        """Regression + guardrail: short 2-col articles keep Page 1 in reflow mode and do not split tabular digits like 2018."""
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen import canvas as _rl_canvas
+        from unittest.mock import patch
+
+        from pdf2epub_local.forensics import inspect_pdf
+        from pdf2epub_local.normalize import SpanishNormalizer
+        from pdf2epub_local.ocr import PageTextResult, extract_embedded_lines
+        from pdf2epub_local.pdf_backend import open_pdf
+        from pdf2epub_local.pipeline import convert_reflowable_book
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            pdf_p = td_p / "short_article.pdf"
+            epub_p = td_p / "short_article.epub"
+            wdir = td_p / "work"
+            wdir.mkdir()
+
+            c = _rl_canvas.Canvas(str(pdf_p), pagesize=A4)
+            W, H = A4
+            c.setFont("Helvetica-Bold", 12)
+            c.drawCentredString(W / 2, H - 100, "CONOCIMIENTOS O BARBARIE EN AMERICA LATINA")
+            c.setFont("Helvetica", 9.5)
+            c.drawString(55, H - 160, "RECIBIDO: 17/10/2018  ACEPTADO: 25/10/2018")
+            for idx in range(10):
+                y = H - 220 - idx * 16
+                c.drawString(55, y, f"1. En este 2018 linea izquierda {idx + 1} del ensayo academico.")
+                c.drawString(W / 2 + 16, y, f"Columna derecha linea {idx + 1} sobre autonomia en 2018.")
+            c.showPage()
+            c.save()
+
+            forensics = inspect_pdf(pdf_p, sample_metrics_all=True)
+            doc = open_pdf(pdf_p)
+            pw, ph, lns = extract_embedded_lines(doc, 0)
+            doc.close()
+            raw_joined = " ".join(l.text for l in lns)
+            self.assertIn("17/10/2018", raw_joined)
+            self.assertIn("25/10/2018", raw_joined)
+            self.assertIn("2018", raw_joined)
+            self.assertNotIn("201 8", raw_joined)
+            self.assertNotIn("1 7/", raw_joined)
+
+            ocr_map = {
+                1: PageTextResult(
+                    pdf_page=1, width=pw, height=ph, source="embedded",
+                    score_selected=1.0, score_embedded=1.0, score_tesseract=0.0,
+                    deskew_angle=0.0, rotated_cw=0, lines=lns,
+                )
+            }
+            with (
+                patch("pdf2epub_local.pipeline.load_or_run_ocr", return_value=ocr_map),
+                patch("pdf2epub_local.pipeline.validate_epub", return_value={"ok": True, "errors": 0, "warnings": 0}),
+            ):
+                rep = convert_reflowable_book(
+                    pdf_path=pdf_p, out_epub=epub_p, work_dir=wdir,
+                    forensics=forensics, normalizer=SpanishNormalizer(enable_symspell=False),
+                    workers=1,
+                )
+            self.assertGreater(rep["total_body_words"], 40)
+            self.assertTrue(epub_p.exists())
+
 if __name__ == "__main__":
     unittest.main()

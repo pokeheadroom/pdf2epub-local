@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-_USER_AGENT = "pdf2epub-local/2.1.1 (https://github.com/pokeheadroom/pdf2epub-local)"
+from . import __version__ as _APP_VERSION
+
+_USER_AGENT = f"pdf2epub-local/{_APP_VERSION} (https://github.com/pokeheadroom/pdf2epub-local)"
 _ISBN_CLEAN_RE = re.compile(r"[^0-9Xx]")
 _ISBN_EXTRACT_RE = re.compile(r"\b(?:97[89][- ]?)?\d[- ]?\d{2,5}[- ]?\d{2,7}[- ]?[\dXx]\b")
 

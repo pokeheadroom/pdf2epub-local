@@ -397,6 +397,91 @@ blockquote.pullquote cite.pullquote-cite {{
   color: #334155;
   text-align: right;
 }}
+/* Semantic bullet & numbered lists (real <ul>/<ol> for clean copy/paste & reflow) */
+ul.bullet-list, ol.num-list {{
+  margin: 0.6em 0 1em 0;
+  padding-left: 1.45em;
+}}
+ul.bullet-list li, ol.num-list li {{
+  margin-bottom: 0.45em;
+  line-height: 1.54;
+  text-align: left;
+}}
+ul.bullet-list li::marker, ol.num-list li::marker {{
+  color: {p.accent_hex};
+  font-weight: 700;
+}}
+aside.summary-card ul.bullet-list {{
+  margin: 0.35em 0 0 0;
+}}
+/* Responsive Flexbox editorial cards (adapt seamlessly to phones & dark mode) */
+aside.editorial-card {{
+  box-sizing: border-box;
+  max-width: 100%;
+  overflow-wrap: break-word;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.9em 1.25em;
+  align-items: center;
+  background: {p.accent_tint_hex};
+  border: 1px solid {p.accent_soft_hex};
+  border-left: 4px solid {p.accent_hex};
+  border-radius: 6px;
+  padding: 0.95em 1.1em;
+  margin: 1.25em 0;
+  page-break-inside: avoid;
+  break-inside: avoid;
+}}
+aside.editorial-card .ec-side {{
+  flex: 0 0 132px;
+  max-width: 100%;
+  text-align: center;
+}}
+aside.editorial-card .ec-side img {{
+  max-width: 118px;
+  width: 100%;
+  height: auto;
+  border-radius: 4px;
+  display: block;
+  margin: 0 auto;
+}}
+aside.editorial-card .ec-badge {{
+  margin: 0.4em 0 0 0;
+  font-size: 1.02em;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  line-height: 1.14;
+  text-transform: uppercase;
+  text-align: center;
+  text-indent: 0;
+}}
+aside.editorial-card .ec-body {{
+  flex: 1 1 220px;
+  min-width: 0;
+}}
+aside.editorial-card .ec-title {{
+  margin: 0 0 0.35em 0;
+  font-size: 1.08em;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  text-indent: 0;
+}}
+aside.editorial-card .ec-body p {{
+  margin: 0;
+  text-indent: 0;
+}}
+aside.editorial-card .ec-body blockquote.pullquote {{
+  margin: 0;
+  border-left: none;
+  background: transparent;
+  padding: 0;
+}}
+@media (max-width: 520px) {{
+  aside.editorial-card {{ flex-direction: column; text-align: center; }}
+  aside.editorial-card .ec-side {{ flex: 0 0 auto; }}
+  aside.editorial-card .ec-body blockquote.pullquote cite.pullquote-cite {{ text-align: center; }}
+}}
 /* Responsive semantic HTML tables & complex table figure fallback */
 table.data-table {{
   width: 100%;
@@ -486,6 +571,16 @@ def classify_semantic_paragraph(text: str, *, is_italic: bool = False) -> str:
         and (t.endswith(('”', '"', '»', '.')) or is_italic)
         and (t[0] in '“"«' or t.count('"') >= 2 or t.count('“') >= 1)
     ):
+        # Reject titled book/movie mentions (`“La chica...” (2011) es una película...`)
+        _close_pos = -1
+        if t[0] == '“':
+            _close_pos = t.find('”', 1)
+        elif t[0] == '«':
+            _close_pos = t.find('»', 1)
+        elif t[0] == '"':
+            _close_pos = t.find('"', 1)
+        if _close_pos != -1 and _close_pos < len(t) * 0.55:
+            return "p"
         # Only pull-quote standalone framed aphorisms, not short dialogue lines in fiction
         if len(t) >= 45 and (is_italic or len(t.split()) >= 12):
             return "pullquote"
@@ -553,8 +648,18 @@ def assemble_pullquote_blocks(paras: list[Any], page_w: float = 612.0) -> list[A
         p_col = getattr(p, "color_hex", "") or ""
         p_fs = float(getattr(p, "font_size", 0.0) or 0.0)
         unclosed_q = _has_open_unclosed(t_st)
+        # Reject titled book/movie mentions (`“La chica...” (2011) es una película...`)
+        _cp_a = -1
+        if t_st[0] == '“':
+            _cp_a = t_st.find('”', 1)
+        elif t_st[0] == '«':
+            _cp_a = t_st.find('»', 1)
+        elif t_st[0] == '"':
+            _cp_a = t_st.find('"', 1)
+        is_titled_mention = (not unclosed_q) and _cp_a != -1 and _cp_a < len(t_st) * 0.55
         is_styled_q = (
             t_st[0] in _open_qs
+            and (not is_titled_mention)
             and (unclosed_q or bool(p_col) or p_fs >= 13.5 or bool(getattr(p, "is_italic", False)))
         )
         # Do not treat ordinary black body dialogue as a multi-paragraph pull-quote
@@ -682,6 +787,299 @@ def assemble_pullquote_blocks(paras: list[Any], page_w: float = 612.0) -> list[A
                 consumed.discard(k - 1)
         i += 1
     return out
+
+
+_SUMMARY_HEAD_RE = re.compile(
+    r"^(?:en\s+resumen|resumen|puntos\s+clave|key\s+takeaways|summary|en\s+bref|resumo)\s*:?$",
+    re.I,
+)
+_EXPLICIT_BULLET_RE = re.compile(r"^[•◦▪▸●·]\s+|^[-\u2013]\s+(?=[A-ZÁÉÍÓÚÜÑa-záéíóúüñ\"“«(])|^\*\s+")
+_EXPLICIT_NUM_RE = re.compile(r"^(\d{1,2})[.)]\s*(?=[A-ZÁÉÍÓÚÜÑa-záéíóúüñ\"“«(])")
+_FEATURE_HEAD_RE = re.compile(
+    r"^(?:cine\s+recomendaci[oó]n|recomendamos|dato\s+clave|para\s+saber\s+m[aá]s|sab[ií]as\s+que|consejo\s+de\s+oro|key\s+fact|did\s+you\s+know|watch\s+list)\b",
+    re.I,
+)
+
+
+def _strip_prefix_from_runs(
+    runs: list[tuple[str, bool, bool]] | None,
+    prefix_len: int,
+) -> list[tuple[str, bool, bool]] | None:
+    if not runs or prefix_len <= 0:
+        return runs
+    rem = prefix_len
+    out: list[tuple[str, bool, bool]] = []
+    for rt, rb, ri in runs:
+        if rem >= len(rt):
+            rem -= len(rt)
+            continue
+        if rem > 0:
+            out.append((rt[rem:], rb, ri))
+            rem = 0
+        else:
+            out.append((rt, rb, ri))
+    return out or None
+
+
+@dataclass
+class EditorialNode:
+    kind: str  # "block" | "ul_list" | "ol_list" | "summary_card" | "editorial_card"
+    block: AssembledBlock | None = None
+    title_text: str = ""
+    title_color: str = ""
+    badge_text: str = ""
+    badge_color: str = ""
+    items: list[AssembledBlock] | None = None
+    item_strips: list[int] | None = None
+    card_fig: Any | None = None
+    slot_indices: list[int] | None = None
+
+
+def group_semantic_cards_and_lists(
+    blocks: list[AssembledBlock],
+    small_figs: list[Any] | None = None,
+) -> tuple[list[EditorialNode], set[str]]:
+    """Convert flat `AssembledBlock`s into real responsive HTML5 lists and Flexbox editorial cards.
+
+    Returns `(nodes, consumed_fig_ids)` so figures placed inside cards are not emitted twice.
+    Everything emitted is real selectable, adaptable text (zero rasterized page snapshots).
+    """
+    if not blocks:
+        return [], set()
+
+    # Step 1: Merge consecutive short ALL-CAPS badge fragments (`CONSEJO` + `DE ORO`)
+    merged: list[AssembledBlock] = []
+    bi = 0
+    while bi < len(blocks):
+        cur = blocks[bi]
+        ct = (getattr(cur.para, "text", "") or "").strip()
+        cc = cur.color_hex or getattr(cur.para, "color_hex", "") or ""
+        if (
+            cur.sem_kind == ""
+            and ct
+            and ct.isupper()
+            and len(ct.split()) <= 3
+            and len(ct) <= 18
+            and bi + 1 < len(blocks)
+        ):
+            nxt = blocks[bi + 1]
+            nt = (getattr(nxt.para, "text", "") or "").strip()
+            nc = nxt.color_hex or getattr(nxt.para, "color_hex", "") or ""
+            cy1 = float(getattr(cur.para, "y1", 0.0) or 0.0)
+            ny0 = float(getattr(nxt.para, "y0", 0.0) or 0.0)
+            if (
+                nxt.sem_kind == ""
+                and nt
+                and nt.isupper()
+                and len(nt.split()) <= 3
+                and len(nt) <= 18
+                and cc == nc
+                and abs(ny0 - cy1) <= 45.0
+            ):
+                comb_slots = list(cur.slot_indices or []) + list(nxt.slot_indices or [])
+                merged.append(
+                    AssembledBlock(
+                        para=cur.para,
+                        sem_kind="badge",
+                        merged_text=f"{ct} {nt}",
+                        color_hex=cc,
+                        slot_indices=comb_slots,
+                    )
+                )
+                bi += 2
+                continue
+        merged.append(cur)
+        bi += 1
+
+    figs_avail = list(small_figs or [])
+    consumed_figs: set[str] = set()
+
+    def _pop_matching_fig(y0: float, y1: float, max_gap: float = 95.0) -> Any | None:
+        best_f = None
+        best_dist = 1e9
+        for fg in figs_avail:
+            fid = str(getattr(fg, "fig_id", "") or getattr(fg, "filename", ""))
+            if fid in consumed_figs:
+                continue
+            bb = getattr(fg, "bbox_px", None) or []
+            if len(bb) != 4:
+                continue
+            fx0, fy0, fx1, fy1 = [float(v) for v in bb]
+            fw, fh = fx1 - fx0, fy1 - fy0
+            if fw <= 0 or fh <= 0 or max(fw, fh) > 195.0:
+                continue
+            # Prefer small square/icon illustrations overlapping vertically or directly above the card
+            if fy1 >= y0 - max_gap and fy0 <= y1 + 35.0:
+                dist = 0.0 if (fy1 >= y0 and fy0 <= y1) else min(abs(y0 - fy1), abs(fy0 - y1))
+                if dist < best_dist:
+                    best_dist = dist
+                    best_f = fg
+        if best_f is not None:
+            consumed_figs.add(str(getattr(best_f, "fig_id", "") or getattr(best_f, "filename", "")))
+        return best_f
+
+    nodes: list[EditorialNode] = []
+    consumed_b: set[int] = set()
+    n = len(merged)
+    i = 0
+    while i < n:
+        if i in consumed_b:
+            i += 1
+            continue
+        cur = merged[i]
+        t = (cur.merged_text or getattr(cur.para, "text", "") or "").strip()
+        col = cur.color_hex or getattr(cur.para, "color_hex", "") or ""
+        cy0 = float(getattr(cur.para, "y0", 0.0) or 0.0)
+        cy1 = float(getattr(cur.para, "y1", 0.0) or cy0 + 20.0)
+        p_kind = getattr(cur.para, "kind", "p")
+
+        # 1. Advice/Pull-quote card pairing adjacent badge (`CONSEJO DE ORO`) and/or small icon figure
+        if cur.sem_kind == "pullquote":
+            adj_badge = ""
+            adj_badge_col = ""
+            slots = list(cur.slot_indices or [])
+            if i + 1 < n and (i + 1) not in consumed_b and merged[i + 1].sem_kind == "badge":
+                nb = merged[i + 1]
+                nb_y0 = float(getattr(nb.para, "y0", 0.0) or 0.0)
+                nb_y1 = float(getattr(nb.para, "y1", 0.0) or nb_y0 + 25.0)
+                if nb_y0 <= cy1 + 40.0 and nb_y1 >= cy0 - 30.0:
+                    adj_badge = nb.merged_text
+                    adj_badge_col = nb.color_hex
+                    slots.extend(nb.slot_indices or [])
+                    consumed_b.add(i + 1)
+            match_fig = _pop_matching_fig(cy0, cy1, max_gap=60.0) if (adj_badge or cur.cite_text) else None
+            if adj_badge or match_fig is not None:
+                nodes.append(
+                    EditorialNode(
+                        kind="editorial_card",
+                        block=cur,
+                        badge_text=adj_badge,
+                        badge_color=adj_badge_col,
+                        card_fig=match_fig,
+                        slot_indices=slots,
+                    )
+                )
+                i += 1
+                continue
+            nodes.append(EditorialNode(kind="block", block=cur, slot_indices=slots))
+            i += 1
+            continue
+
+        # 2. Summary callout card + real `<ul>` list (`EN RESUMEN:` + 2+ concise summary sentences)
+        if _SUMMARY_HEAD_RE.match(t):
+            items: list[AssembledBlock] = []
+            slots = list(cur.slot_indices or [])
+            j = i + 1
+            while j < n and (j - i) <= 8:
+                nxt = merged[j]
+                nt = (nxt.merged_text or getattr(nxt.para, "text", "") or "").strip()
+                nk = getattr(nxt.para, "kind", "p")
+                nfs = float(getattr(nxt.para, "font_size", 0.0) or 0.0)
+                if (
+                    nxt.sem_kind != ""
+                    or nk != "p"
+                    or not nt
+                    or len(nt) > 480
+                    or nfs >= 16.0
+                    or _CALLOUT_LABEL_RE.match(nt)
+                    or _SUMMARY_HEAD_RE.match(nt)
+                    or _FEATURE_HEAD_RE.match(nt)
+                    or _EXPLICIT_NUM_RE.match(nt)
+                ):
+                    break
+                items.append(nxt)
+                slots.extend(nxt.slot_indices or [])
+                consumed_b.add(j)
+                j += 1
+            if len(items) >= 2:
+                nodes.append(
+                    EditorialNode(
+                        kind="summary_card",
+                        title_text=t.rstrip(":").strip(),
+                        title_color=col,
+                        items=items,
+                        slot_indices=slots,
+                    )
+                )
+                i = j
+                continue
+            # Undo if fewer than 2 items
+            for k in range(i + 1, j):
+                consumed_b.discard(k)
+
+        # 3. Feature card (`CINE RECOMENDACIÓN` + blurb + adjacent small icon)
+        if _FEATURE_HEAD_RE.match(t) and len(t) <= 45 and i + 1 < n and (i + 1) not in consumed_b:
+            nxt = merged[i + 1]
+            nt = (nxt.merged_text or getattr(nxt.para, "text", "") or "").strip()
+            ny1 = float(getattr(nxt.para, "y1", 0.0) or cy1 + 40.0)
+            if getattr(nxt.para, "kind", "p") == "p" and nxt.sem_kind == "" and 15 <= len(nt) <= 360:
+                icon_fg = _pop_matching_fig(cy0, ny1, max_gap=110.0)
+                if icon_fg is not None:
+                    consumed_b.add(i + 1)
+                    nodes.append(
+                        EditorialNode(
+                            kind="editorial_card",
+                            block=nxt,
+                            title_text=t.rstrip(":").strip(),
+                            title_color=col,
+                            card_fig=icon_fg,
+                            slot_indices=list(cur.slot_indices or []) + list(nxt.slot_indices or []),
+                        )
+                    )
+                    i += 2
+                    continue
+
+        # 4. Explicit bullet list (`• ...`, `- ...`, `* ...`)
+        m_bul = _EXPLICIT_BULLET_RE.match(t)
+        if p_kind == "p" and cur.sem_kind == "" and m_bul:
+            b_items = [cur]
+            b_strips = [m_bul.end()]
+            slots = list(cur.slot_indices or [])
+            j = i + 1
+            while j < n:
+                nxt = merged[j]
+                nt = (getattr(nxt.para, "text", "") or "").strip()
+                mb2 = _EXPLICIT_BULLET_RE.match(nt)
+                if getattr(nxt.para, "kind", "p") != "p" or nxt.sem_kind != "" or not mb2:
+                    break
+                b_items.append(nxt)
+                b_strips.append(mb2.end())
+                slots.extend(nxt.slot_indices or [])
+                consumed_b.add(j)
+                j += 1
+            if len(b_items) >= 2:
+                nodes.append(EditorialNode(kind="ul_list", items=b_items, item_strips=b_strips, slot_indices=slots))
+                i = j
+                continue
+
+        # 5. Explicit sequential numbered list (`1. ...`, `2. ...`, skipping quiz questions)
+        m_num = _EXPLICIT_NUM_RE.match(t)
+        if p_kind == "p" and cur.sem_kind == "" and m_num and int(m_num.group(1)) == 1 and "?" not in t:
+            n_items = [cur]
+            n_strips = [m_num.end()]
+            slots = list(cur.slot_indices or [])
+            expect = 2
+            j = i + 1
+            while j < n:
+                nxt = merged[j]
+                nt = (getattr(nxt.para, "text", "") or "").strip()
+                mn2 = _EXPLICIT_NUM_RE.match(nt)
+                if getattr(nxt.para, "kind", "p") != "p" or nxt.sem_kind != "" or not mn2 or int(mn2.group(1)) != expect or "?" in nt:
+                    break
+                n_items.append(nxt)
+                n_strips.append(mn2.end())
+                slots.extend(nxt.slot_indices or [])
+                consumed_b.add(j)
+                j += 1
+                expect += 1
+            if len(n_items) >= 2:
+                nodes.append(EditorialNode(kind="ol_list", items=n_items, item_strips=n_strips, slot_indices=slots))
+                i = j
+                continue
+
+        nodes.append(EditorialNode(kind="block", block=cur, slot_indices=list(cur.slot_indices or [])))
+        i += 1
+    return nodes, consumed_figs
 
 
 def detect_table_boxes_from_layout(

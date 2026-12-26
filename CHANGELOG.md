@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.1 — Real Responsive Editorial Cards, Semantic Lists, Descender-Safe Word Order & Glued Footnotes
+
+Pure adaptable, reflowable HTML/CSS upgrade inside EPUB3 — zero page snapshots, zero hidden overlays — verified on both desktop/Thorium and mobile screens with clean rich-text copy/paste (`<strong>`, `<em>`, `<ul>`/`<li>`, `<ol>`/`<li>`, `<blockquote>`/`<cite>`, `<aside class="editorial-card">`, `<aside class="summary-card">`).
+
+### Added
+- **Responsive Flexbox editorial cards (`design_style.py`, `pipeline.py`):** Merges adjacent ALL-CAPS badge fragments (`CONSEJO` + `DE ORO`) and pairs small inset icons/badges with pull-quotes + `<cite>` or short feature blurbs (`CINE RECOMENDACIÓN`) inside `<aside class="editorial-card">` (`flex-wrap: wrap`, `box-sizing: border-box`, stacks cleanly at `<= 520px`, zero clipping/overflow on mobile).
+- **Real semantic `<ul>` / `<ol>` lists & summary cards (`design_style.py`, `pipeline.py`):** Converts `EN RESUMEN:` / `SUMMARY:` / `KEY TAKEAWAYS:` blocks into `<aside class="callout summary-card">` with native `<ul><li>`, and wraps explicit bullet (`•`/`-`/`*`) and sequential numbered (`1.`/`2.`) sequences into `<ul class="bullet-list">` / `<ol class="num-list">` while preserving inline `<strong>`/`<em>` formatting for clean copy/paste into Word, Docs, or Notion.
+- **Regression tests (`tests/test_v214_design_style.py`, `146/146` passing):** Covers descender word ordering, glued `4Cfr.`/`5Cfr.` footnote splitting, titled-mention pull-quote guard, `summary_card`, and `ol_list`. Verified zero false positives on archival photography book (`193` plates, `7` panoramas, `47` inset figures, `0` misclassified cards/lists, `EPUBCheck 5.4.0` `0F/0E/0W`).
+
+### Fixed
+- **Descender-center baseline sorting (`pdf_backend.py`):** Added local line-height and vertical-overlap clustering (`descender_band` when X does not collide) so descender words on large display/quote lines (`libres que a los partidos opositores`) never drop behind neighboring words.
+- **Glued footnotes without period/space (`layout.py`):** Extended `_split_column_footnotes()` and `_explode_numbered_footnotes()` to split concatenated notes like `4Cfr. ... 5Cfr. ...` into separate semantic `<aside epub:type="footnote">` blocks with backlinks.
+- **Mid-sentence bold-to-mixed line break (`layout.py`):** Suppressed `style_break` splits when the following line begins lowercase without sentence termination (`2. Presentación... que se va a tratar: es deseable...` stays a single `<li>`).
+- **Titled-mention pull-quote guard (`design_style.py`):** Prevents opening blurbs that quote a short book/movie title (`“La chica del dragón tatuado” (2011) ...`) from being misclassified as pull-quotes.
+
 ## 3.0.1 — Remove Non-Reflowable Snapshot Shortcut, Keep Adaptable Hybrid EPUB3 as Sole Path
 
 ### Removed

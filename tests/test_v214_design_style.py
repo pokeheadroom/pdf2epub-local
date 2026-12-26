@@ -238,6 +238,66 @@ class TestV214DesignStyle(unittest.TestCase):
         self.assertEqual(b50[0].cite_text, "Daphne Keats · ESCRITORA AUSTRALIANA")
         self.assertEqual(b50[1].para.text, "CONSEJO DE ORO")
 
+    def test_descender_word_order_glued_footnotes_lists_and_cards(self) -> None:
+        from pdf2epub_local.design_style import (
+            AssembledBlock,
+            classify_semantic_paragraph,
+            group_semantic_cards_and_lists,
+        )
+        from pdf2epub_local.layout import CleanParagraph, _explode_numbered_footnotes
+        from pdf2epub_local.pdf_backend import RawWordBox, group_words_into_lines
+
+        # 1. Descender word `que` on an 18pt line must keep exact left-to-right order (`libres que a los`)
+        words = [
+            RawWordBox(405.3, 268.1, 441.2, 282.8, "libres", font_size=18.0),
+            RawWordBox(446.7, 272.1, 469.2, 286.1, "que", font_size=18.0),
+            RawWordBox(474.6, 272.1, 481.2, 282.8, "a", font_size=18.0),
+            RawWordBox(486.8, 268.1, 504.5, 282.8, "los", font_size=18.0),
+            # Add enough 11pt body lines so global median height is smaller than 18pt display line
+            RawWordBox(60, 420, 120, 431, "cuerpo", font_size=11.0),
+            RawWordBox(130, 420, 180, 431, "normal", font_size=11.0),
+            RawWordBox(60, 440, 120, 451, "texto", font_size=11.0),
+            RawWordBox(130, 440, 180, 451, "base", font_size=11.0),
+        ]
+        lines = group_words_into_lines(words)
+        self.assertEqual(lines[0].text, "libres que a los")
+
+        # 2. Glued footnotes without dot/space (`4Cfr. ... 5Cfr. ...`) must explode cleanly
+        fns = _explode_numbered_footnotes([
+            CleanParagraph(
+                "4Cfr. Espiritusanto, Óscar, Periodismo ciudadano, 2011, p.11. 5Cfr. Bowman, Shayne y Willis, Chris, We Media, 2003, p.99.",
+                kind="footnote",
+            )
+        ])
+        self.assertEqual(len(fns), 2)
+        self.assertEqual(fns[0].footnote_num, "4")
+        self.assertEqual(fns[1].footnote_num, "5")
+        self.assertTrue(fns[0].text.startswith("Cfr."))
+        self.assertTrue(fns[1].text.startswith("Cfr."))
+
+        # 3. Quoted movie/book title inside opening blurb must NOT be classified as pull-quote
+        self.assertEqual(
+            classify_semantic_paragraph(
+                "“La chica del dragón tatuado” (2011) David Fincher, es una película que nos adentra al dilema ético acerca del uso de las fuentes."
+            ),
+            "p",
+        )
+
+        # 4. EN RESUMEN -> summary_card (real <ul><li>); sequential 1./2. -> ol_list (real <ol><li>)
+        blocks = [
+            AssembledBlock(para=CleanParagraph("EN RESUMEN:", font_size=20.0, color_hex="#ff8a57")),
+            AssembledBlock(para=CleanParagraph("Primer punto importante de síntesis editorial.")),
+            AssembledBlock(para=CleanParagraph("Segundo punto clave para el lector.")),
+            AssembledBlock(para=CleanParagraph("1. Título: explicación inicial.", style_runs=[("1. Título: ", True, False), ("explicación inicial.", False, False)])),
+            AssembledBlock(para=CleanParagraph("2. Cuerpo: desarrollo claro.", style_runs=[("2. Cuerpo: ", True, False), ("desarrollo claro.", False, False)])),
+        ]
+        nodes, _ = group_semantic_cards_and_lists(blocks)
+        self.assertEqual(nodes[0].kind, "summary_card")
+        self.assertEqual(len(nodes[0].items or []), 2)
+        self.assertEqual(nodes[1].kind, "ol_list")
+        self.assertEqual(len(nodes[1].items or []), 2)
+        self.assertEqual(nodes[1].item_strips, [3, 3])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,11 +35,13 @@ from .diagnostics import (
     validate_or_reset_cache,
 )
 from .design_style import (
+    _strip_prefix_from_runs,
     assemble_pullquote_blocks,
     build_clean_html_table_from_words,
     classify_semantic_paragraph,
     detect_book_design_profile,
     detect_table_boxes_from_layout,
+    group_semantic_cards_and_lists,
     is_sparse_divider_page,
     render_dynamic_epub_css,
     save_table_crop_jpeg,
@@ -2803,6 +2805,9 @@ def convert_hybrid_illustrated_book(
                 def _emit_inset_figs(slot_idx: int) -> None:
                     nonlocal fig_counter, emitted_pb
                     for fg in inset_anchors.get(slot_idx, []):
+                        fid_chk = str(getattr(fg, "fig_id", "") or getattr(fg, "filename", ""))
+                        if fid_chk in consumed_card_fig_ids:
+                            continue
                         fig_counter += 1
                         fpath = fig_dir / fg.filename
                         if fpath.exists():
@@ -2867,6 +2872,7 @@ def convert_hybrid_illustrated_book(
                     tbl_slots[0] = p_tables_cur
 
                 is_div_p = (not page_figs) and (not p_tables_cur) and is_sparse_divider_page(hres.lines, hres.width_pt, hres.height_pt)
+                consumed_card_fig_ids: set[str] = set()
                 if is_div_p and paras:
                     tag_pb_d = pb if not emitted_pb else ""
                     emitted_pb = True
@@ -2879,15 +2885,149 @@ def convert_hybrid_illustrated_book(
                     )
                     total_body_words += sum(len(x.text.split()) for x in paras)
                 elif paras and not is_short_caption_only:
+                    def _render_para_inline(p_obj: Any, strip_n: int = 0) -> str:
+                        if p_obj.style_runs and p_obj.kind == "p":
+                            runs_use = _strip_prefix_from_runs(p_obj.style_runs, strip_n) or p_obj.style_runs
+                            rp_list = []
+                            for r_txt, r_b, r_i in runs_use:
+                                chunk = _render_text_with_pdf_links(r_txt, pno, fname)
+                                if r_b and r_i:
+                                    chunk = f"<strong><em>{chunk}</em></strong>"
+                                elif r_b:
+                                    chunk = f"<strong>{chunk}</strong>"
+                                elif r_i:
+                                    chunk = f"<em>{chunk}</em>"
+                                rp_list.append(chunk)
+                            return "".join(rp_list)
+                        txt_use = p_obj.text[strip_n:].lstrip() if strip_n > 0 else p_obj.text
+                        out_in = _render_text_with_pdf_links(txt_use, pno, fname)
+                        if p_obj.kind == "p":
+                            if p_obj.is_bold:
+                                out_in = f"<strong>{out_in}</strong>"
+                            elif p_obj.is_italic:
+                                out_in = f"<em>{out_in}</em>"
+                        return out_in
+
+                    def _render_quote_inner(blk_q: Any) -> str:
+                        if blk_q.merged_runs:
+                            rp_q = []
+                            for r_txt, r_b, r_i in blk_q.merged_runs:
+                                ch_q = _render_text_with_pdf_links(r_txt, pno, fname)
+                                if r_b and r_i:
+                                    ch_q = f"<strong><em>{ch_q}</em></strong>"
+                                elif r_b:
+                                    ch_q = f"<strong>{ch_q}</strong>"
+                                elif r_i:
+                                    ch_q = f"<em>{ch_q}</em>"
+                                rp_q.append(ch_q)
+                            return "".join(rp_q)
+                        return _render_text_with_pdf_links(blk_q.merged_text or blk_q.para.text, pno, fname)
+
+                    blocks_p = assemble_pullquote_blocks(paras, page_w=float(hres.width_pt))
+                    # Collect small inset figures as card-pairing candidates (in PDF pt coordinates)
+                    small_card_figs = []
+                    for _sl_f, _f_list in inset_anchors.items():
+                        for _fg in _f_list:
+                            _bb = getattr(_fg, "bbox_px", None) or []
+                            if len(_bb) == 4:
+                                sx_pt = float(hres.width_pt) / max(1.0, float(hres.img_w))
+                                sy_pt = float(hres.height_pt) / max(1.0, float(hres.img_h))
+                                _fw_pt = (_bb[2] - _bb[0]) * sx_pt
+                                _fh_pt = (_bb[3] - _bb[1]) * sy_pt
+                                if max(_fw_pt, _fh_pt) <= 195.0:
+                                    # Shallow proxy carrying pt-scaled bbox for vertical overlap matching
+                                    class _FigProxy:
+                                        pass
+                                    fp = _FigProxy()
+                                    fp.fig_id = str(getattr(_fg, "fig_id", "") or _fg.filename)
+                                    fp.filename = _fg.filename
+                                    fp.bbox_px = [_bb[0] * sx_pt, _bb[1] * sy_pt, _bb[2] * sx_pt, _bb[3] * sy_pt]
+                                    small_card_figs.append(fp)
+
+                    nodes_p, consumed_card_fig_ids = group_semantic_cards_and_lists(blocks_p, small_figs=small_card_figs)
                     _emit_inset_figs(0)
                     _emit_table_items(tbl_slots.get(0, []))
-                    blocks_p = assemble_pullquote_blocks(paras, page_w=float(hres.width_pt))
-                    for b_i, blk in enumerate(blocks_p):
-                        para = blk.para
+
+                    for n_i, node in enumerate(nodes_p):
                         tag_pb = pb if not emitted_pb else ""
                         emitted_pb = True
+                        slot_list = node.slot_indices or [n_i + 1]
+
+                        if node.kind == "summary_card":
+                            t_col = wcag_safe_color_hex(node.title_color or "")
+                            t_style = f' style="color:{t_col};"' if t_col else ""
+                            co_style = f' style="border-left-color:{t_col};"' if t_col else ""
+                            li_html = "\n".join(f"        <li>{_render_para_inline(it.para)}</li>" for it in (node.items or []))
+                            parts.append(
+                                f'    <aside class="callout summary-card"{co_style}>'
+                                f'<p class="callout-title"{t_style}>{tag_pb}<strong>{_esc(node.title_text)}</strong></p>\n'
+                                f'      <ul class="bullet-list">\n{li_html}\n      </ul>\n    </aside>'
+                            )
+                            total_body_words += len(node.title_text.split()) + sum(len(it.para.text.split()) for it in (node.items or []))
+                            for sl in slot_list:
+                                _emit_inset_figs(sl)
+                                _emit_table_items(tbl_slots.get(sl, []))
+                            continue
+
+                        if node.kind in ("ul_list", "ol_list"):
+                            tag_l = "ul" if node.kind == "ul_list" else "ol"
+                            cls_l = "bullet-list" if node.kind == "ul_list" else "num-list"
+                            strips = node.item_strips or [0] * len(node.items or [])
+                            li_items = []
+                            for idx_li, (it, st_n) in enumerate(zip(node.items or [], strips)):
+                                pb_li = tag_pb if idx_li == 0 else ""
+                                ic_col = wcag_safe_color_hex(it.color_hex or getattr(it.para, "color_hex", "") or "")
+                                li_st = f' style="color:{ic_col};"' if ic_col else ""
+                                li_items.append(f"      <li{li_st}>{pb_li}{_render_para_inline(it.para, strip_n=st_n)}</li>")
+                                total_body_words += len(it.para.text.split())
+                            parts.append(f'    <{tag_l} class="{cls_l}">\n' + "\n".join(li_items) + f"\n    </{tag_l}>")
+                            for sl in slot_list:
+                                _emit_inset_figs(sl)
+                                _emit_table_items(tbl_slots.get(sl, []))
+                            continue
+
+                        if node.kind == "editorial_card" and node.block is not None:
+                            blk_c = node.block
+                            side_parts: list[str] = []
+                            if node.card_fig is not None:
+                                fpath_c = fig_dir / node.card_fig.filename
+                                if fpath_c.exists():
+                                    fig_counter += 1
+                                    aid_c = f"hyb-fig-{fig_counter:03d}"
+                                    href_c = f"images/{node.card_fig.filename}"
+                                    assets.append(EpubAsset(id=aid_c, href=href_c, media_type="image/jpeg", data=fpath_c.read_bytes()))
+                                    alt_c = node.title_text or node.badge_text or f"Figura {fig_counter} (p. {printed_pg})"
+                                    side_parts.append(f'<img src="{_esc(href_c)}" alt="{_esc(alt_c)}"/>')
+                            if node.badge_text:
+                                b_col = wcag_safe_color_hex(node.badge_color or "")
+                                b_st = f' style="color:{b_col};"' if b_col else ""
+                                side_parts.append(f'<p class="ec-badge"{b_st}><strong>{_esc(node.badge_text)}</strong></p>')
+                            side_html = f'<div class="ec-side">{"".join(side_parts)}</div>' if side_parts else ""
+                            eff_c = wcag_safe_color_hex(blk_c.color_hex or getattr(blk_c.para, "color_hex", "") or node.title_color or "")
+                            card_st = f' style="border-left-color:{eff_c};"' if eff_c else ""
+                            if blk_c.sem_kind == "pullquote":
+                                q_in = _render_quote_inner(blk_c)
+                                bq_st = f' style="color:{eff_c};"' if eff_c else ""
+                                cite_h = f'<cite class="pullquote-cite">— {_esc(blk_c.cite_text)}</cite>' if blk_c.cite_text else ""
+                                body_html = f'<blockquote class="pullquote"{bq_st}><p>{tag_pb}{q_in}</p>{cite_h}</blockquote>'
+                                total_body_words += len((blk_c.merged_text or blk_c.para.text).split()) + len((blk_c.cite_text or "").split())
+                            else:
+                                t_col = wcag_safe_color_hex(node.title_color or "")
+                                t_st = f' style="color:{t_col};"' if t_col else ""
+                                p_st = f' style="color:{eff_c};"' if eff_c else ""
+                                t_html = f'<p class="ec-title"{t_st}><strong>{_esc(node.title_text)}</strong></p>' if node.title_text else ""
+                                body_html = f'{t_html}<p{p_st}>{tag_pb}{_render_para_inline(blk_c.para)}</p>'
+                                total_body_words += len(node.title_text.split()) + len(blk_c.para.text.split())
+                            parts.append(f'    <aside class="editorial-card"{card_st}>{side_html}<div class="ec-body">{body_html}</div></aside>')
+                            for sl in slot_list:
+                                _emit_inset_figs(sl)
+                                _emit_table_items(tbl_slots.get(sl, []))
+                            continue
+
+                        blk = node.block
+                        assert blk is not None
+                        para = blk.para
                         p_norm = strip_accents(para.text).strip().lower()
-                        slot_list = blk.slot_indices or [b_i + 1]
                         if para.kind == "h2" and p_norm == sec_title_norm:
                             if tag_pb:
                                 parts.append(f'    <p class="first">{tag_pb}</p>')
@@ -2898,20 +3038,7 @@ def convert_hybrid_illustrated_book(
                         eff_col = wcag_safe_color_hex(blk.color_hex or getattr(para, "color_hex", "") or "")
                         col_style = f' style="color:{eff_col};"' if eff_col else ""
                         if blk.sem_kind == "pullquote":
-                            if blk.merged_runs:
-                                r_parts = []
-                                for r_txt, r_b, r_i in blk.merged_runs:
-                                    chunk = _render_text_with_pdf_links(r_txt, pno, fname)
-                                    if r_b and r_i:
-                                        chunk = f"<strong><em>{chunk}</em></strong>"
-                                    elif r_b:
-                                        chunk = f"<strong>{chunk}</strong>"
-                                    elif r_i:
-                                        chunk = f"<em>{chunk}</em>"
-                                    r_parts.append(chunk)
-                                q_inner = "".join(r_parts)
-                            else:
-                                q_inner = _render_text_with_pdf_links(blk.merged_text or para.text, pno, fname)
+                            q_inner = _render_quote_inner(blk)
                             bq_style = f' style="border-left-color:{eff_col};color:{eff_col};"' if eff_col else ""
                             cite_html = f'<cite class="pullquote-cite">— {_esc(blk.cite_text)}</cite>' if blk.cite_text else ""
                             parts.append(f'    <blockquote class="pullquote"{bq_style}><p>{tag_pb}{q_inner}</p>{cite_html}</blockquote>')
@@ -2920,20 +3047,14 @@ def convert_hybrid_illustrated_book(
                                 _emit_inset_figs(sl)
                                 _emit_table_items(tbl_slots.get(sl, []))
                             continue
-                        if para.style_runs and para.kind == "p":
-                            rendered_parts = []
-                            for r_txt, r_b, r_i in para.style_runs:
-                                chunk = _render_text_with_pdf_links(r_txt, pno, fname)
-                                if r_b and r_i:
-                                    chunk = f"<strong><em>{chunk}</em></strong>"
-                                elif r_b:
-                                    chunk = f"<strong>{chunk}</strong>"
-                                elif r_i:
-                                    chunk = f"<em>{chunk}</em>"
-                                rendered_parts.append(chunk)
-                            linked_inner = "".join(rendered_parts)
-                        else:
-                            linked_inner = _render_text_with_pdf_links(para.text, pno, fname)
+                        if blk.sem_kind == "badge":
+                            parts.append(f'    <p class="callout-title"{col_style}>{tag_pb}<strong>{_esc(blk.merged_text)}</strong></p>')
+                            total_body_words += len(blk.merged_text.split())
+                            for sl in slot_list:
+                                _emit_inset_figs(sl)
+                                _emit_table_items(tbl_slots.get(sl, []))
+                            continue
+                        linked_inner = _render_para_inline(para)
                         if para.kind == "h2":
                             parts.append(f"    <h2{col_style}>{tag_pb}{linked_inner}</h2>")
                             headings_emitted += 1
@@ -2941,11 +3062,6 @@ def convert_hybrid_illustrated_book(
                             parts.append(f"    <h3{col_style}>{tag_pb}{linked_inner}</h3>")
                             headings_emitted += 1
                         else:
-                            if not para.style_runs:
-                                if para.is_bold:
-                                    linked_inner = f"<strong>{linked_inner}</strong>"
-                                elif para.is_italic:
-                                    linked_inner = f"<em>{linked_inner}</em>"
                             sem_h = classify_semantic_paragraph(para.text, is_italic=bool(para.is_italic))
                             if sem_h == "callout":
                                 co_style = f' style="border-left-color:{eff_col};"' if eff_col else ""
@@ -2954,7 +3070,7 @@ def convert_hybrid_illustrated_book(
                                 bq_style = f' style="border-left-color:{eff_col};color:{eff_col};"' if eff_col else ""
                                 parts.append(f'    <blockquote class="pullquote"{bq_style}><p>{tag_pb}{linked_inner}</p></blockquote>')
                             else:
-                                cls = ' class="first"' if b_i == 0 else ""
+                                cls = ' class="first"' if n_i == 0 else ""
                                 parts.append(f"    <p{cls}{col_style}>{tag_pb}{linked_inner}</p>")
                         total_body_words += len(para.text.split())
                         for sl in slot_list:

@@ -612,6 +612,10 @@ def _cluster_column_words_into_lines(
         row_y0 = min(x.y0 for x in prev_row)
         row_y1 = max(x.y1 for x in prev_row)
         wd_h = max(2.0, wd.y1 - wd.y0)
+        row_h = max(2.0, float(np.median([max(2.0, x.y1 - x.y0) for x in prev_row])))
+        local_h = max(med_h, wd_h, row_h)
+        y_ov = min(wd.y1, row_y1) - max(wd.y0, row_y0)
+        x_collides = any(min(wd.x1, x.x1) - max(wd.x0, x.x0) > 1.5 for x in prev_row)
         inside_row_band = (
             (wd.y0 >= row_y0 - 2.0 and wd.y1 <= row_y1 + 2.0)
             and (len(wd.text.strip()) <= 2 or wd_h < med_h * 0.72)
@@ -619,9 +623,11 @@ def _cluster_column_words_into_lines(
             (row_y0 >= wd.y0 - 2.0 and row_y1 <= wd.y1 + 2.0)
             and all(len(x.text.strip()) <= 2 for x in prev_row)
         )
+        # Allow descender words (`que`, `por`, `muy`) on larger display/quote lines to stay on their true line
+        descender_band = (not x_collides) and (y_ov >= 0.55 * min(wd_h, row_h))
         # Allow slightly larger baseline jitter for short ascender-less words (`para`, `sus`, `e`) inside the same line
         short_word_band = (wd_h < med_h * 0.78) and (abs(yc - prev_yc) <= med_h * 0.52)
-        if abs(yc - prev_yc) <= v_tol or inside_row_band or short_word_band:
+        if abs(yc - prev_yc) <= max(2.8, local_h * 0.38) or inside_row_band or descender_band or short_word_band:
             prev_row.append(wd)
         else:
             rows.append([wd])

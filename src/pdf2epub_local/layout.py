@@ -378,7 +378,10 @@ def _join_lines_into_paragraphs(
         prev_col = getattr(prev, "color_hex", "") or ""
         ln_col = getattr(ln, "color_hex", "") or ""
         color_break = bool(prev_col and ln_col and prev_col != ln_col)
-        style_break = (
+        # Never split mid-sentence on bold->regular/mixed when the next line continues lowercase
+        # (e.g. `2. Presentación... que se va a` + `tratar: es deseable...`)
+        mid_sentence_cont = bool(txt and txt[0].islower() and not prev_term and dy <= med_pitch * 1.45 and not color_break)
+        style_break = (not mid_sentence_cont) and (
             (prev.is_bold != ln.is_bold and (prev.is_bold or len(ln.text.strip()) <= 110))
             or (abs(float(ln.font_size or 0) - float(prev.font_size or 0)) >= 3.0 and (prev.font_size or 0) > 0 and (ln.font_size or 0) > 0)
             or color_break
@@ -479,8 +482,11 @@ def _split_column_footnotes(col_lines: list[LineBox], ph: float) -> tuple[list[L
             h_small = tail_h <= body_head_h * 0.85
             wide_gap = gap >= max(med_gap * 1.8, body_head_h * 0.55)
             t_st = ln.text.strip()
-            looks_note = bool(re.match(r"^[A-ZÁÉÍÓÚÜÑ*†‡]", t_st)) and not re.match(r"^(?:[IVXLCDM]+\.|CAP[IÍ]TULO|CHAPTER)\b", t_st, re.I)
-            if wide_gap and (h_small or fs_small) and looks_note and len(tail) <= 5:
+            looks_note = (
+                bool(re.match(r"^(?:[A-ZÁÉÍÓÚÜÑ*†‡]|\d{1,3}[.)]?\s*[A-ZÁÉÍÓÚÜÑ])", t_st))
+                and not re.match(r"^(?:[IVXLCDM]+\.|CAP[IÍ]TULO|CHAPTER)\b", t_st, re.I)
+            )
+            if wide_gap and (h_small or fs_small) and looks_note and len(tail) <= 8:
                 split_idx = i
                 break
 
@@ -490,22 +496,26 @@ def _split_column_footnotes(col_lines: list[LineBox], ph: float) -> tuple[list[L
 
 
 def _explode_numbered_footnotes(fn_paras: list[CleanParagraph]) -> list[CleanParagraph]:
-    """Split consecutive numbered footnotes glued into one paragraph (e.g. `56. ... 57. ...`)."""
+    """Split consecutive numbered footnotes glued into one paragraph (e.g. `56. ... 57. ...` or `4Cfr. ... 5Cfr. ...`)."""
     out: list[CleanParagraph] = []
+    _num_lead_re = re.compile(r"^(\d{1,3})(?:[.)]\s+|\s+|(?=[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]{1,}))(.*)$")
     for fp in fn_paras:
-        chunks = re.split(r"(?<=[.;])\s+(?=\d{1,3}[.)]\s+[A-ZÁÉÍÓÚÜÑ\"“«(])", fp.text.strip())
+        chunks = re.split(
+            r"(?<=[.;])\s+(?=\d{1,3}(?:[.)]\s+[A-ZÁÉÍÓÚÜÑ\"“«(]|[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]{1,}))",
+            fp.text.strip(),
+        )
         if len(chunks) <= 1:
-            m = re.match(r"^(\d{1,3})[.)]?\s+(.*)$", fp.text)
+            m = _num_lead_re.match(fp.text.strip())
             fp.kind = "footnote"
             fp.footnote_num = m.group(1) if m else None
-            fp.text = m.group(2) if m else fp.text
+            fp.text = m.group(2).strip() if m else fp.text
             out.append(fp)
             continue
         for ch in chunks:
-            m = re.match(r"^(\d{1,3})[.)]?\s+(.*)$", ch.strip())
+            m = _num_lead_re.match(ch.strip())
             out.append(
                 CleanParagraph(
-                    text=m.group(2) if m else ch.strip(),
+                    text=m.group(2).strip() if m else ch.strip(),
                     kind="footnote",
                     pdf_page=fp.pdf_page,
                     printed_page=fp.printed_page,

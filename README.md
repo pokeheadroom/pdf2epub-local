@@ -4,7 +4,7 @@
   <p><b>Offline-first local PDF &amp; photographed-book to EPUB3 converter.<br/>Adaptable reflowable books, design-aware hybrid manuals &amp; real built-in <code>foliate-js</code> reader — zero cloud calls, zero GPL/AGPL.</b></p>
   <p><b>English</b> · <a href="README_ES.md">Español</a> · <a href="README_PT.md">Português</a> · <a href="README_FR.md">Français</a></p>
   <p>
-    <a href="https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v3.0.1"><img alt="Release" src="https://img.shields.io/badge/release-v3.0.1-10b981?style=flat-square" /></a>
+    <a href="https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v3.1"><img alt="Release" src="https://img.shields.io/badge/release-v3.1-10b981?style=flat-square" /></a>
     <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square" /></a>
     <img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-475569?style=flat-square" />
@@ -17,18 +17,18 @@
 
 ---
 
-## What's New in `v3.0.1`
+## What's New in `v3.1`
 
-- **Adaptable Reflowable EPUB3 Only (Removed Snapshot Shortcuts):** Removed the non-reflowable JPEG-overlay snapshot modes (`fxl-editorial` / `html`) introduced in `v3.0`. Everything stays real, selectable, adaptable HTML/CSS inside EPUB3 with clean copy/paste.
-- **Automatic Editorial Complexity Classifier (`complexity.py`):** Zero-OCR, zero-LLM scoring (`0–100` in ~1s) detects heavily designed magazines, workbooks, and manuals and labels them in Pre-flight & CLI (`reflowable` / `hybrid_rich` / `designed_editorial` → **`epub_hybrid_design`**).
-- **Design-Aware Reflowable & Hybrid EPUB3 (`v2.14`+):** Real adaptable HTML/CSS text with per-book font/spacing/WCAG-AA accent profiles, hybrid `PP-DocLayoutV3` table/diagram figures with collapsible `<details>` text, pull-quote + `<cite>` assembly, lossless `/SMask` born-digital routing, and built-in `foliate-js` EPUB3 reader.
-- **Upstream Horizontal 2-Page Spread Splitting & Silent Windows Subprocesses (`v2.13`):** Lossless `CropBox` vector splitting + upright scanned spread splitting and zero `cmd.exe` popup flashes.
+- **Responsive Editorial Cards (`design_style.py`, `pipeline.py`):** Pairs inset icons/badges with pull-quotes + `<cite>` (`CONSEJO DE ORO`, `— Author · Role`) or short feature blurbs (`CINE RECOMENDACIÓN`) using 100% real adaptable CSS Flexbox (`@media (max-width: 520px)` stacks cleanly on phones — zero raster snapshots, zero hidden overlays).
+- **Real Semantic Lists & Summary Cards:** Emits native `<ul class="bullet-list">`, `<ol class="num-list">`, and `<aside class="callout summary-card">` (`EN RESUMEN` + `<ul><li>`) so copy/paste into Word, Google Docs, or Notion preserves bold, italics, headings, quotes, citations, and real lists.
+- **Reading-Order & Footnote Fixes:** Descender-safe line clustering (`libres que a los partidos opositores`), glued footnote splitting (`4Cfr.` / `5Cfr.` → separate footnotes with backlinks), mid-sentence bold-lead list merging, and titled-mention pull-quote guard.
+- **Verified Adaptable EPUB3 Only:** Full `EPUBCheck 5.4.0` `0F/0E/0W` across designed manuals, born-digital prose, and MRC scans; confirmed working on both desktop (Thorium / built-in `foliate-js` reader) and mobile.
 
 ---
 
 ## Features
 
-- **Branded Setup Wizard & In-Place Updater (`v3.0`):** Install once with **`pdf2epub-local-Setup-v3.0.1-win-x64.exe`** (per-user, zero Admin/UAC required) featuring hardware compatibility detection (`NVIDIA CUDA` vs `Vulkan` vs `CPU`), recommended tool presets, Start Menu/Desktop shortcuts, and an in-app **Setup & Updates** manager that verifies `SHA256SUMS.txt` and upgrades in-place with `.bak` rollback while preserving all downloaded models, dictionaries, settings, and job history.
+- **Branded Setup Wizard & In-Place Updater (`v3.1`):** Install once with **`pdf2epub-local-Setup-v3.1-win-x64.exe`** (per-user, zero Admin/UAC required) featuring hardware compatibility detection (`NVIDIA CUDA` vs `Vulkan` vs `CPU`), recommended tool presets, Start Menu/Desktop shortcuts, and an in-app **Setup & Updates** manager that verifies `SHA256SUMS.txt` and upgrades in-place with `.bak` rollback while preserving all downloaded models, dictionaries, settings, and job history.
 - **Smart Engine Routing (`--ocr-engine auto`):** Fast lossless vector extraction for born-digital PDFs, classic `Tesseract 5` + `RapidOCR` (`Latin PP-OCRv5` ONNX) consensus for standard CPU OCR, and **`GLM-OCR Q8_0` (1.37 GB, MIT)** as the **default local Vision-LLM engine** for photographed folders or low-readability scans — with **`PaddleOCR-VL-1.6` (1.73 GB, Apache-2.0)** available as an optional alternative on the same `llama.cpp` runtime.
 - **Auto Recommendation Prompt (GUI + CLI):** When `Engine` is set to `auto` and a job consists of photographed pages, low embedded text, or poor OCR confidence, `pdf2epub-local` actively prompts you to use or fetch **`GLM-OCR Q8_0`** instead of silently settling for degraded CPU OCR.
 - **Loop & Markup Safety Ladder:** Normalizes VLM LaTeX/HTML superscripts (`\(^{35}\)`, `<sup>12</sup>`), matches plain-digit `GLM-OCR` footnote markers (`confusión.21`, `gobierno". 35`, `[57]`), splits inline-merged notes, detects runaway/counting/bleed-through loops, retries gently flattened input, and falls back to non-autoregressive OCR when needed.
@@ -103,17 +103,17 @@
 
 ### 1. Windows Setup Wizard (Recommended — Install Once & Update In-Place)
 
-1. Download **`pdf2epub-local-Setup-v3.0.1-win-x64.exe`** from [Releases](https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v3.0.1) and launch it (per-user install, no Administrator prompt required).
+1. Download **`pdf2epub-local-Setup-v3.1-win-x64.exe`** from [Releases](https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v3.1) and launch it (per-user install, no Administrator prompt required).
 2. Choose **Recommended for This PC** (auto-detects `NVIDIA CUDA`, `Vulkan`, `Tesseract`, `Java`, and free disk space) or customize individual tools (`Core ONNX`, `tessdata_fast`, `EPUBCheck 5.4.0`, `GLM-OCR Q8_0`, `PaddleOCR-VL-1.6`, `CUDA 12.4`, `Vulkan`).
 3. Finish to create Start Menu / Desktop shortcuts and launch the app. For future versions, click **`Setup & Updates`** inside the app (or run `pdf2epub-local update`) — your models, dictionaries, settings, and conversion history stay intact!
 
-> *Prefer a zero-install folder?* **`pdf2epub-local-v3.0.1-win-x64-portable.zip`** + `fetch_deps.bat` is still published alongside every release (zero `.onnx`/`.gguf` weights bundled).
+> *Prefer a zero-install folder?* **`pdf2epub-local-v3.1-win-x64-portable.zip`** + `fetch_deps.bat` is still published alongside every release (zero `.onnx`/`.gguf` weights bundled).
 
 ### 2. Python / CLI / Source Install (Windows, Linux, macOS)
 
 ```bash
 # From release wheel (core CLI)
-pip install pdf2epub_local-3.0.1-py3-none-any.whl
+pip install pdf2epub_local-3.1-py3-none-any.whl
 
 # Recommended extras: layer check + ONNX figure separation + RapidOCR + Desktop GUI
 pip install "pdf2epub-local[inspect,layout,neural-ocr,gui]"
@@ -198,7 +198,7 @@ pdf2epub-local validate "out/book.epub"                                        #
 ## Tests, License & Security
 
 ```bash
-python -m unittest discover -s tests -v   # 145/145 unit tests passing
+python -m unittest discover -s tests -v   # 146/146 unit tests passing
 ```
 
 - **Code license:** MIT ([`LICENSE`](LICENSE)). Bundled Spanish dictionary `es_50k.txt` is **CC BY-SA 4.0**; vendored `foliate-js` is **MIT** / `@zip.js/zip.js` is **BSD-3-Clause** ([`NOTICE.md`](NOTICE.md)). Zero GPL/AGPL dependencies.

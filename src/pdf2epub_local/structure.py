@@ -152,6 +152,12 @@ def _looks_like_person_name_line(cand: str) -> bool:
     return True
 
 
+_TITLE_CONT_TAIL_RE = re.compile(
+    r"\b(?:de|del|la|las|el|los|y|e|a|en|por|para|con|un|una|al|the|of|and|to|for|in|an|on|with|des|du|et|les|le)\s*$",
+    re.I,
+)
+
+
 def split_cover_title_and_author(lines: list[LineBox], ph: float) -> tuple[str, list[str]]:
     """Split sparse cover/title-page lines into `(title, [authors])` when size drops >= 18%.
 
@@ -189,7 +195,9 @@ def split_cover_title_and_author(lines: list[LineBox], ph: float) -> tuple[str, 
             in_author_zone = True
             continue
         # Size drop >= 18% relative to the last title line (or max title line)
-        if title_parts and not in_author_zone and sz <= prev_sz * 0.82:
+        # Never treat a line following a dangling preposition/article ("Y COMBATE A LAS" -> "FAKE NEWS") as an author!
+        prev_open_title = bool(title_parts and _TITLE_CONT_TAIL_RE.search(title_parts[-1]))
+        if title_parts and not in_author_zone and not prev_open_title and sz <= prev_sz * 0.82:
             if _looks_like_person_name_line(txt):
                 authors.append(txt.title() if txt.isupper() else txt)
                 in_author_zone = True
@@ -243,7 +251,7 @@ def is_junk_metadata_author(raw: str) -> bool:
         return True
     if re.search(r"\d|https?://|www\.|@|\.(?:qxd|indd|doc|docx|pdf|jpg|png)$", s, re.I):
         return True
-    if _JUNK_AUTHOR_WORD_RE.search(s):
+    if _JUNK_AUTHOR_WORD_RE.search(s) or _HALF_TITLE_IMPRINT_RE.search(s):
         return True
     # Reject garbled vowel-starved OCR words (counting `y` as vowel for names like Trotsky/Lynch)
     toks = [re.sub(r"[^a-záéíóúüñ]", "", t.lower()) for t in s.split()]
@@ -665,8 +673,14 @@ def parse_printed_toc(
                     page_num = pv
                     title_part = strip_leader_noise(normalizer.normalize_line(" ".join(l.text.strip() for l in row[:-1])))
             else:
-                m_tail = re.search(r"(?:[\s.…·,;:_o0c]{2,}|\s+)(\d{1,4}|[IVX]{1,5})\s*$", joined)
-                if m_tail:
+                m_slash_pg = re.search(r"\s*/\s*p[aá]g\.?\s*(\d{1,4})\s*$", joined, re.I)
+                m_tail = None if m_slash_pg else re.search(r"(?:[\s.…·,;:_o0c]{2,}|\s+)(\d{1,4}|[IVX]{1,5})\s*$", joined)
+                if m_slash_pg:
+                    pv = int(m_slash_pg.group(1))
+                    if 1 <= pv <= 2000:
+                        page_num = pv
+                        title_part = joined[: m_slash_pg.start()].strip()
+                elif m_tail:
                     cand = m_tail.group(1)
                     p_val = int(cand) if cand.isdigit() else roman_to_int(cand)
                     has_leader = bool(re.search(r"(?:\.\s*){2,}|…|·{2,}|ooo|000|\s{2,}", raw_joined[: max(0, len(raw_joined) - len(cand))]))

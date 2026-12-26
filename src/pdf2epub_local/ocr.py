@@ -855,6 +855,16 @@ def _escalate_flagged_pages(
 
     # Classic Sauvola adaptive bleed-through fallback for any flagged page not resolved by VLM
     rem_pnos = [p for p in flagged_pnos if p not in vlm_used_pnos]
+    max_auto_sauvola = 40
+    if len(rem_pnos) > max_auto_sauvola:
+        rem_pnos = sorted(rem_pnos, key=lambda p: results[p].score_selected)[:max_auto_sauvola]
+        record_pipeline_error(
+            "sauvola_escalation",
+            "auto_sauvola_budget_capped",
+            f"Capping Sauvola escalation to worst {max_auto_sauvola} remaining flagged pages",
+            level="warn",
+            extra={"total_remaining": len(flagged_pnos) - len(vlm_used_pnos), "escalated": max_auto_sauvola},
+        )
     if rem_pnos:
         doc_s = open_pdf(pdf_path)
         try:

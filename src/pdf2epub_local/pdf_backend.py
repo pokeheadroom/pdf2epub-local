@@ -297,8 +297,8 @@ def _assemble_words_from_charboxes(
             )
             gap_x = x0 - prev_x1
             narrow_sidebearing = (prev_ch in ("1", "i", "l", "I", "t", "f", "r", ".", ",", "/")) or (ch in ("1", ".", ",", "/"))
-            gap_mult = 0.52 if narrow_sidebearing else 0.34
-            word_gap = gap_x > max(2.2 if narrow_sidebearing else 1.7, cur_h * gap_mult)
+            gap_mult = 0.54 if narrow_sidebearing else 0.42
+            word_gap = gap_x > max(2.6 if narrow_sidebearing else 2.2, cur_h * gap_mult)
             if line_break or word_gap:
                 _flush()
 

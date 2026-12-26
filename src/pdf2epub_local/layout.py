@@ -447,8 +447,9 @@ def _split_column_footnotes(col_lines: list[LineBox], ph: float) -> tuple[list[L
                 break
 
     # Geometric bottom-band rule for UNNUMBERED publisher/editorial notes (e.g. "Originally published in...")
+    # Scan bottom-up so a smaller-font blockquote above the note is never swallowed into the note!
     if split_idx is None:
-        for i in range(max(2, len(ordered) - 6), len(ordered)):
+        for i in range(len(ordered) - 1, max(1, len(ordered) - 6), -1):
             ln = ordered[i]
             prev = ordered[i - 1]
             if ln.y0 < 0.72 * ph:
@@ -475,6 +476,34 @@ def _split_column_footnotes(col_lines: list[LineBox], ph: float) -> tuple[list[L
     if split_idx is None:
         return ordered, []
     return ordered[:split_idx], ordered[split_idx:]
+
+
+def _explode_numbered_footnotes(fn_paras: list[CleanParagraph]) -> list[CleanParagraph]:
+    """Split consecutive numbered footnotes glued into one paragraph (e.g. `56. ... 57. ...`)."""
+    out: list[CleanParagraph] = []
+    for fp in fn_paras:
+        chunks = re.split(r"(?<=[.;])\s+(?=\d{1,3}[.)]\s+[A-ZÁÉÍÓÚÜÑ\"“«(])", fp.text.strip())
+        if len(chunks) <= 1:
+            m = re.match(r"^(\d{1,3})[.)]?\s+(.*)$", fp.text)
+            fp.kind = "footnote"
+            fp.footnote_num = m.group(1) if m else None
+            fp.text = m.group(2) if m else fp.text
+            out.append(fp)
+            continue
+        for ch in chunks:
+            m = re.match(r"^(\d{1,3})[.)]?\s+(.*)$", ch.strip())
+            out.append(
+                CleanParagraph(
+                    text=m.group(2) if m else ch.strip(),
+                    kind="footnote",
+                    pdf_page=fp.pdf_page,
+                    printed_page=fp.printed_page,
+                    footnote_num=m.group(1) if m else None,
+                    x0=fp.x0, y0=fp.y0, x1=fp.x1, y1=fp.y1,
+                    is_bold=fp.is_bold, is_italic=fp.is_italic, font_size=fp.font_size,
+                )
+            )
+    return out
 
 
 def _stitch_two_paragraphs(last: CleanParagraph, first: CleanParagraph, normalizer: SpanishNormalizer) -> bool:
@@ -682,12 +711,7 @@ def clean_pages_and_infer_offset(
             if gutter_r is None:
                 c_b, c_f = _split_column_footnotes(reg_lines, reg_h)
                 r_paras.extend(_join_lines_into_paragraphs(c_b, normalizer, pno, printed))
-                for fp in _join_lines_into_paragraphs(c_f, normalizer, pno, printed):
-                    m = re.match(r"^(\d{1,3})[.)]?\s+(.*)$", fp.text)
-                    fp.kind = "footnote"
-                    fp.footnote_num = m.group(1) if m else None
-                    fp.text = m.group(2) if m else fp.text
-                    r_fns.append(fp)
+                r_fns.extend(_explode_numbered_footnotes(_join_lines_into_paragraphs(c_f, normalizer, pno, printed)))
                 return 1, r_paras, r_fns
 
             med_h = float(np.median([max(4.0, ln.y1 - ln.y0) for ln in reg_lines])) if reg_lines else 12.0
@@ -729,12 +753,7 @@ def clean_pages_and_infer_offset(
             for col in (left_col, right_col):
                 c_body, c_fn = _split_column_footnotes(col, reg_h)
                 col_bodies.append(_join_lines_into_paragraphs(c_body, normalizer, pno, printed))
-                for fp in _join_lines_into_paragraphs(c_fn, normalizer, pno, printed):
-                    m = re.match(r"^(\d{1,3})[.)]?\s+(.*)$", fp.text)
-                    fp.kind = "footnote"
-                    fp.footnote_num = m.group(1) if m else None
-                    fp.text = m.group(2) if m else fp.text
-                    r_fns.append(fp)
+                r_fns.extend(_explode_numbered_footnotes(_join_lines_into_paragraphs(c_fn, normalizer, pno, printed)))
             # Stitch hyphenated top_full -> left_col and left_col -> right_col cleanly
             if top_paras and col_bodies[0]:
                 if _stitch_two_paragraphs(top_paras[-1], col_bodies[0][0], normalizer):

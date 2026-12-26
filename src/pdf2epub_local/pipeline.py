@@ -3212,21 +3212,12 @@ def _run_pipeline_impl(
     if complexity_rep.classification == "designed_editorial" and mode == "auto":
         print(
             f"  [Complexity] score={complexity_rep.score}/100 ({complexity_rep.classification}) -> "
-            f"recommended={complexity_rep.recommended_output} (use --mode html or --mode fxl-editorial for 1:1 layout)",
+            "using adaptable design-aware hybrid reflowable EPUB3 (real text & CSS)",
             flush=True,
         )
 
     normalizer = SpanishNormalizer(enable_symspell=True)
-    if mode == "fxl-editorial":
-        from .html_export import export_editorial_fxl_epub
-
-        res = export_editorial_fxl_epub(
-            active_pdf,
-            out_epub,
-            dpi=max(120, min(240, dpi if dpi <= 240 else 160)),
-            epubcheck_jar=epubcheck_jar,
-        )
-    elif mode == "hybrid":
+    if mode == "hybrid":
         res = convert_hybrid_illustrated_book(
             active_pdf, out_epub, work_dir, forensics, normalizer,
             workers=workers, bleed_strength=bleed_strength,

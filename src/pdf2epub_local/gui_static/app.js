@@ -441,7 +441,7 @@
     const ty = pf.typography_sample || {};
     const cx = pf.complexity || null;
     const cxPill = cx
-      ? `<span class="pill ${cx.classification === "designed_editorial" ? "warn" : "ok"}" title="${escapeHtml((cx.reasons || []).join("; "))}">Design: ${escapeHtml(cx.classification || "")} (${cx.score}/100 → ${escapeHtml(cx.recommended_output || "")})</span>`
+      ? `<span class="pill info" title="${escapeHtml((cx.reasons || []).join("; "))}">Design: ${escapeHtml(cx.classification || "")} (${cx.score}/100 → ${escapeHtml(cx.recommended_output || "")})</span>`
       : "";
     const warnHtml = (pf.warnings || []).length
       ? `<div class="muted small" style="color:#fcd34d;margin-top:6px;">${pf.warnings.map((w) => "• " + escapeHtml(w)).join("<br/>")}</div>`

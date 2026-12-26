@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.0.1 — Remove Non-Reflowable Snapshot Shortcut, Keep Adaptable Hybrid EPUB3 as Sole Path
+
+### Removed
+- **Removed non-reflowable page-image snapshot modes (`html_export.py`, `--mode fxl-editorial`, `--mode html`):** Eliminated JPEG-background + absolute-positioned transparent-`<span>` overlays, which prevented reflow, font/theme adaptability, and clean copy/paste. Re-aligned `complexity.py`, `preflight.py`, `pipeline.py`, `cli.py`, `gui_server.py`, and Desktop GUI labels so heavily designed manuals route squarely to adaptable design-aware hybrid reflowable EPUB3 (`epub_hybrid_design`).
+
 ## 3.0 — Editorial Complexity Classifier, 1:1 `pre-paginated` EPUB3 & Standalone HTML Viewer, Real `foliate-js` Reader
 
 Major release completing the full spectrum from reflowable books to heavily designed magazines, manuals, and textbooks — 100% offline, MIT/Apache-2.0, zero GPL/AGPL.

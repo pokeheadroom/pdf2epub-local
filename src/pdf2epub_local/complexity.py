@@ -26,7 +26,7 @@ from .pdf_backend import open_pdf, extract_page_lines_from_doc, render_page_rgb_
 class LayoutComplexityReport:
     score: float = 0.0
     classification: str = "reflowable"  # "reflowable" | "hybrid_rich" | "designed_editorial"
-    recommended_output: str = "epub_reflow"  # "epub_reflow" | "epub_hybrid" | "html_or_fxl"
+    recommended_output: str = "epub_reflow"  # "epub_reflow" | "epub_hybrid" | "epub_hybrid_design"
     reasons: list[str] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
 
@@ -204,7 +204,7 @@ def assess_layout_complexity(
 
         if score >= 60.0:
             cls = "designed_editorial"
-            rec = "html_or_fxl"
+            rec = "epub_hybrid_design"
         elif score >= 35.0:
             cls = "hybrid_rich"
             rec = "epub_hybrid"

@@ -206,7 +206,7 @@ def run_preflight_check(
     if cx_rep.classification == "designed_editorial":
         warnings.append(
             f"Heavily designed editorial layout detected (score={cx_rep.score}/100): "
-            "consider `--mode html` (standalone HTML) or `--mode fxl-editorial` (pre-paginated EPUB3) for 1:1 visual fidelity."
+            "using adaptable design-aware hybrid reflowable EPUB3 (real text, adaptive CSS, crisp table/diagram figures)."
         )
     pf_payload["vlm_recommendation"] = assess_vlm_recommendation(input_kind="pdf", preflight=pf_payload)
     return pf_payload

@@ -4,7 +4,7 @@
   <p><b>Conversor local e offline de PDFs e livros fotografados para EPUB3.<br/>Extração vetorial sem perdas para PDFs digitais, <code>GLM-OCR Q8_0</code> (MIT) local como padrão para fotos e digitalizações difíceis, sem nuvem e sem AGPL.</b></p>
   <p><a href="README.md">English</a> · <a href="README_ES.md">Español</a> · <b>Português</b> · <a href="README_FR.md">Français</a></p>
   <p>
-    <a href="https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.12"><img alt="Versão" src="https://img.shields.io/badge/vers%C3%A3o-v2.12-10b981?style=flat-square" /></a>
+    <a href="https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.12.1"><img alt="Versão" src="https://img.shields.io/badge/vers%C3%A3o-v2.12.1-10b981?style=flat-square" /></a>
     <a href="LICENSE"><img alt="Licença" src="https://img.shields.io/badge/licen%C3%A7a-MIT-3b82f6?style=flat-square" /></a>
     <img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white" />
     <img alt="Plataforma" src="https://img.shields.io/badge/plataforma-Windows%20%7C%20Linux%20%7C%20macOS-475569?style=flat-square" />
@@ -77,9 +77,9 @@
 ## Instalação
 
 ### Assistente de instalação Windows (recomendado)
-1. Baixe e execute **`pdf2epub-local-Setup-v2.12-win-x64.exe`** em [Releases](https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.12) (instalação por usuário, sem UAC).
+1. Baixe e execute **`pdf2epub-local-Setup-v2.12.1-win-x64.exe`** em [Releases](https://github.com/pokeheadroom/pdf2epub-local/releases/tag/v2.12.1) (instalação por usuário, sem UAC).
 2. Escolha **Recommended for This PC** (detecta `NVIDIA CUDA`, `Vulkan`, `Tesseract`, `Java` e disco) ou personalize as ferramentas.
-3. Atualize depois pelo botão **`Setup & Updates`** no app (`pdf2epub-local update`) preservando modelos e progresso. *(O `pdf2epub-local-v2.12-win-x64-portable.zip` + `fetch_deps.bat` continua disponível.)*
+3. Atualize depois pelo botão **`Setup & Updates`** no app (`pdf2epub-local update`) preservando modelos e progresso. *(O `pdf2epub-local-v2.12.1-win-x64-portable.zip` + `fetch_deps.bat` continua disponível.)*
 
 ### Python / CLI
 

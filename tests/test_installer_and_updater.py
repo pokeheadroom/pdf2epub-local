@@ -369,6 +369,29 @@ class TestInstallerAndUpdater(unittest.TestCase):
         self.assertIn("/XF .portable", cmd)
         self.assertIn("PYINSTALLER_RESET_ENVIRONMENT=1", cmd)
         self.assertIn("explorer.exe", cmd)
+        # Regression guards for v2.12.1 relaunch bugs:
+        # 1. No `timeout /t` (fails under stdin=DEVNULL)
+        self.assertNotIn("timeout /t", cmd.lower())
+        self.assertIn("ping -n", cmd.lower())
+        # 2. No parenthesized `if (...)` blocks that break when echo text contains `(` or `)`
+        for ln in cmd.splitlines():
+            ls = ln.strip()
+            if ls.lower().startswith("if "):
+                self.assertNotIn("(", ls, f"Unexpected parenthesized if block in apply_update.cmd: {ls}")
+            if ls.lower().startswith("echo "):
+                self.assertNotIn("(%RC%)", ls, f"Unescaped (%RC%) in echo breaks cmd.exe: {ls}")
+        # 3. Raw bytes written by stage_in_place_update must never contain doubled `\r\r\n`
+        with tempfile.TemporaryDirectory() as td2:
+            root2 = Path(td2)
+            z_p = root2 / "u.zip"
+            with zipfile.ZipFile(z_p, "w") as z:
+                z.writestr("pdf2epub-local-gui.exe", b"MZ")
+            app_d = root2 / "app (test)"
+            app_d.mkdir()
+            res = stage_in_place_update(z_p, app_d, new_version="2.12.1", pid_to_wait=0, relaunch=True, launch_helper=False, work_dir=root2 / "upd")
+            raw_b = Path(res["script_path"]).read_bytes()
+            self.assertNotIn(b"\r\r\n", raw_b)
+            self.assertIn(b"\r\n", raw_b)
 
     def test_wizard_detects_existing_install_for_branching_update(self) -> None:
         from pdf2epub_local.install_state import save_install_state

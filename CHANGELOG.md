@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.12.1 — Fix Windows Auto-Update Relaunch
+
+### Fixed
+- **Windows in-place updater relaunch (`updater.py`):**
+  - Replaced parenthesized `if (...)` blocks in generated `apply_update.cmd` with `goto` labels and single-line conditionals, eliminating the unescaped `(%RC%)` parser crash inside `if %RC% GEQ 8 (...)` that silently exited `cmd.exe` after `robocopy` completed without relaunching the app.
+  - Wrote `apply_update.cmd` via UTF-8 bytes (`write_bytes`) so CRLF endings are emitted cleanly without `\r\r\n` doubling.
+  - Replaced `timeout /t` with `ping -n 2|3 127.0.0.1 >nul` so wait steps work under `stdin=subprocess.DEVNULL`.
+  - Switched the process-exit wait from global `IMAGENAME` matching to the launching instance's exact PID (`WAIT_PID`).
+  - Converted Windows registry/path literals to raw strings (eliminating Python `SyntaxWarning`s under `-W error::SyntaxWarning`).
+  - Redirected helper stdout/stderr to `apply_update_runner.log` separately from `apply_update.log` for diagnosing future failures.
+- **Regression tests (`tests/test_installer_and_updater.py`):** Guarded generated `apply_update.cmd` against `timeout /t`, parenthesized `if (` blocks, `(%RC%)` in `echo`, and `\r\r\n` bytes (including install paths containing parentheses), and verified end-to-end live Windows `cmd.exe` update + `--post-update 2.12.1` relaunch while preserving `toolset/`.
+
 ## 2.12 — Sliding-Window Corruption Audit, Embedded-Layer Health Check & Targeted Escalation
 
 ### Added

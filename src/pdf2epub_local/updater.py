@@ -392,7 +392,7 @@ def build_apply_update_cmd(
     preserve_portable: bool,
     relaunch: bool,
 ) -> str:
-    """Generate a tufup-style Windows .cmd updater using native robocopy + clean PyInstaller relaunch."""
+    """Generate a parenthesis-free Windows .cmd updater using robocopy + PID wait + clean PyInstaller relaunch."""
     src_s = str(staged_dir)
     dst_s = str(install_dir)
     ver_s = str(new_version or "")
@@ -400,59 +400,62 @@ def build_apply_update_cmd(
     reg_line = (
         ""
         if preserve_portable
-        else f'reg add "HKCU\{APP_UNINSTALL_KEY}" /v DisplayVersion /t REG_SZ /d "{ver_s}" /f >nul 2>&1'
+        else rf'reg add "HKCU\{APP_UNINSTALL_KEY}" /v DisplayVersion /t REG_SZ /d "{ver_s}" /f >nul 2>&1'
     )
     if relaunch:
         relaunch_lines = [
-            'if exist "%EXE%" (',
-            f'  echo [%DATE% %TIME%] Relaunching "%EXE%" --post-update "{ver_s}" >> "%LOG%"',
-            '  set "PYINSTALLER_RESET_ENVIRONMENT=1"',
-            '  set "_MEIPASS2="',
-            '  set "_PYI_APPLICATION_HOME_DIR="',
-            '  set "_PYI_ARCHIVE_FILE="',
-            '  set "_PYI_PARENT_PROCESS_LEVEL="',
-            f'  start "" /D "%DST%" "%EXE%" --post-update "{ver_s}"',
-            "  if errorlevel 1 (",
-            '    echo [%DATE% %TIME%] start failed, falling back to explorer.exe >> "%LOG%"',
-            '    explorer.exe "%EXE%"',
-            "  )",
-            ") else (",
-            '  echo [%DATE% %TIME%] Relaunch skipped: "%EXE%" not found >> "%LOG%"',
-            ")",
+            'if not exist "%EXE%" goto no_exe',
+            f'echo [%DATE% %TIME%] Relaunching "%EXE%" --post-update "{ver_s}" >> "%LOG%"',
+            'set "PYINSTALLER_RESET_ENVIRONMENT=1"',
+            'set "_MEIPASS2="',
+            'set "_PYI_APPLICATION_HOME_DIR="',
+            'set "_PYI_ARCHIVE_FILE="',
+            'set "_PYI_PARENT_PROCESS_LEVEL="',
+            f'start "" /D "%DST%" "%EXE%" --post-update "{ver_s}"',
+            'if not errorlevel 1 goto relaunch_done',
+            'echo [%DATE% %TIME%] start failed, falling back to explorer.exe >> "%LOG%"',
+            'explorer.exe "%EXE%"',
+            'goto relaunch_done',
+            ':no_exe',
+            'echo [%DATE% %TIME%] Relaunch skipped: "%EXE%" not found >> "%LOG%"',
+            ':relaunch_done',
         ]
     else:
         relaunch_lines = ['echo [%DATE% %TIME%] Relaunch disabled. >> "%LOG%"']
+
+    wait_lines = [
+        'if "%WAIT_PID%"=="0" goto wait_done',
+        'set /a TRIES=0',
+        ':wait_loop',
+        r'tasklist /FI "PID eq %WAIT_PID%" /FO CSV /NH 2>nul | findstr /C:"\"%WAIT_PID%\"" >nul',
+        'if errorlevel 1 goto wait_done',
+        'set /a TRIES+=1',
+        'if %TRIES% GEQ 60 goto wait_done',
+        'ping -n 2 127.0.0.1 >nul',
+        'goto wait_loop',
+        ':wait_done',
+        'ping -n 3 127.0.0.1 >nul',
+    ]
 
     lines = [
         "@echo off",
         "setlocal EnableExtensions",
         f'set "SRC={src_s}"',
         f'set "DST={dst_s}"',
-        'set "EXE=%DST%\pdf2epub-local-gui.exe"',
+        r'set "EXE=%DST%\pdf2epub-local-gui.exe"',
         f'set "WAIT_PID={int(pid_to_wait)}"',
         'set "LOG=%~dp0apply_update.log"',
         "",
-        f'echo [%DATE% %TIME%] Starting in-place update to {ver_s} (waitPid=%WAIT_PID%, dst=%DST%) >> "%LOG%"',
+        f'echo [%DATE% %TIME%] Starting in-place update to {ver_s} waitPid=%WAIT_PID% dst=%DST% >> "%LOG%"',
         "",
-        "REM Wait up to 60s for the exiting GUI and any remaining pdf2epub-local-gui.exe processes",
-        "set /a TRIES=0",
-        ":wait_loop",
-        'tasklist /FI "IMAGENAME eq pdf2epub-local-gui.exe" 2>nul | find /I "pdf2epub-local-gui.exe" >nul',
-        "if errorlevel 1 goto wait_done",
-        "set /a TRIES+=1",
-        "if %TRIES% GEQ 60 goto wait_done",
-        "timeout /t 1 /nobreak >nul",
-        "goto wait_loop",
-        ":wait_done",
-        "timeout /t 2 /nobreak >nul",
+        "REM Wait up to 60s for the exiting GUI PID (uses ping because timeout fails with stdin=DEVNULL)",
+        *wait_lines,
         "",
         'if not exist "%DST%" mkdir "%DST%"',
         f'robocopy "%SRC%" "%DST%" /E /R:15 /W:1 /XD toolset data {exclude_files} /NFL /NDL /NJH /NJS >> "%LOG%" 2>&1',
         "set RC=%ERRORLEVEL%",
         'echo [%DATE% %TIME%] robocopy finished with exit code %RC% >> "%LOG%"',
-        "if %RC% GEQ 8 (",
-        '  echo [%DATE% %TIME%] robocopy reported an error (%RC%); relaunching existing binary. >> "%LOG%"',
-        ")",
+        'if %RC% GEQ 8 echo [%DATE% %TIME%] robocopy reported an error RC=%RC% - relaunching existing binary. >> "%LOG%"',
     ]
     if reg_line:
         lines.append(reg_line)
@@ -490,23 +493,26 @@ def stage_in_place_update(
         relaunch=relaunch,
     )
     script_path = up_root / "apply_update.cmd"
-    script_path.write_text(cmd_txt, encoding="utf-8")
+    # Write raw bytes so Windows text mode never doubles `\r\n` into `\r\r\n`.
+    script_path.write_bytes(cmd_txt.encode("utf-8"))
 
     if launch_helper and sys.platform == "win32":
         # Note: Windows CreateProcess forbids combining CREATE_NO_WINDOW with DETACHED_PROCESS (WinError 87).
         # Use cmd.exe + robocopy with PYINSTALLER_RESET_ENVIRONMENT=1 (per PyInstaller 6.x docs) and cwd outside $dst.
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         comspec = os.environ.get("COMSPEC") or "cmd.exe"
-        subprocess.Popen(
-            [comspec, "/d", "/c", str(script_path)],
-            cwd=str(up_root),
-            env=build_clean_subprocess_env(),
-            creationflags=flags,
-            close_fds=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        runner_log = up_root / "apply_update_runner.log"
+        with runner_log.open("wb") as rl_fh:
+            subprocess.Popen(
+                [comspec, "/d", "/c", str(script_path)],
+                cwd=str(up_root),
+                env=build_clean_subprocess_env(),
+                creationflags=flags,
+                close_fds=True,
+                stdin=subprocess.DEVNULL,
+                stdout=rl_fh,
+                stderr=subprocess.STDOUT,
+            )
     return {
         "ok": True,
         "staged_dir": str(app_src),

@@ -1024,13 +1024,342 @@ def _xhtml_to_plain_text(raw_xhtml: str) -> str:
     return re.sub(r"\s+", " ", _html.unescape(text)).strip()
 
 
+_PUNCT_BURST_RE = re.compile(r"(?:::|;;|¡¡|¿¿|\|\||\{\{|\}\}|~~|[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,}:{2,}|[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,};{2,}|[¡¿]\s*[:;])")
+_DIGIT_IN_WORD_NOISE_RE = re.compile(
+    r"(?:[A-Za-záéíóúüñÁÉÍÓÚÜÑ][0-9][A-Za-záéíóúüñÁÉÍÓÚÜÑ]|[0-9][A-Za-záéíóúüñÁÉÍÓÚÜÑ]{3,}|[A-Za-záéíóúüñÁÉÍÓÚÜÑ]{4,}[1-9]$)"
+)
+_MIDWORD_GLITCH_RE = re.compile(r"[A-Za-záéíóúüñÁÉÍÓÚÜÑ][:;\|¿¡][A-Za-záéíóúüñÁÉÍÓÚÜÑ]")
+_ACADEMIC_ABBR = frozenset({
+    "cit", "op", "ibid", "ibíd", "pág", "págs", "pag", "pags", "núm", "num", "vol", "vols",
+    "ed", "eds", "coord", "coords", "comp", "trad", "pp", "fig", "figs", "cap", "caps",
+    "art", "arts", "cf", "vs", "et", "al", "etc", "ss", "rev", "univ", "dept", "inc", "ltd",
+    "sr", "sra", "dr", "dra", "gral", "lic", "prof", "ing", "tel", "dir", "col", "av", "esq",
+    "no", "nos", "eeuu", "onu", "oea", "fmi", "bm", "oms", "unam", "uam", "ipn",
+})
+_ES_PROD_PREFIX_RE = re.compile(
+    r"^(?:neo|anti|pre|post|pos|auto|inter|sub|super|sobre|multi|macro|micro|semi|trans|tras|re|des|co|ultra|contra|socio|poli|bio|geo|eco|euro|latino|pan|proto|meta|hiper|infra|extra|agro|narco)(.+)$"
+)
+_ES_PROD_SUFFIX_RE = re.compile(
+    r"^(.{4,}?)(?:ismos?|istas?|ables?|ibles?|idades?|mente|ciones?|siones?|mientos?|ivos?|ivas?|icos?|icas?|osos?|osas?|anzas?|encias?|ancias?|ando|iendo|izaron|izar)$"
+)
+_FOREIGN_STOPWORDS = frozenset({
+    "the", "and", "of", "with", "from", "that", "this", "for", "was", "were", "have", "been",
+    "les", "des", "une", "pour", "avec", "sur", "dans", "par", "pas", "édition", "préface", "corrigée",
+    "der", "die", "das", "und", "ein", "eine", "einem", "einer", "von", "für", "nicht", "selbst", "auch",
+    "não", "com", "uma", "para", "pelo", "pela", "dos", "das",
+})
+
+
+def _is_known_spanish_variant(bl: str, normalizer: SpanishNormalizer) -> bool:
+    if bl in _ACADEMIC_ABBR or normalizer.is_known_word(bl):
+        return True
+    from .normalize import strip_accents as _sa
+
+    sa = _sa(bl)
+    if normalizer.is_known_word(sa):
+        return True
+    if len(bl) >= 5 and bl.endswith("s") and (normalizer.is_known_word(bl[:-1]) or normalizer.is_known_word(sa[:-1])):
+        return True
+    if len(bl) >= 6 and bl.endswith("es") and (normalizer.is_known_word(bl[:-2]) or normalizer.is_known_word(sa[:-2])):
+        return True
+    if len(bl) >= 7 and bl.endswith("mente") and normalizer.is_known_word(bl[:-5]):
+        return True
+    # Productive academic Spanish prefixes (`neodependentismo`, `interdependencias`, `neocolonialismo`)
+    m_pre = _ES_PROD_PREFIX_RE.match(bl)
+    if m_pre:
+        stem = m_pre.group(1)
+        if len(stem) >= 4 and (normalizer.is_known_word(stem) or (stem.endswith("s") and normalizer.is_known_word(stem[:-1]))):
+            return True
+        m_pre_suf = _ES_PROD_SUFFIX_RE.match(stem)
+        if m_pre_suf and len(m_pre_suf.group(1)) >= 4:
+            return True
+    # Productive Spanish derivational suffixes on well-formed stems (`exportables`, `cognitivo`)
+    m_suf = _ES_PROD_SUFFIX_RE.match(bl)
+    if m_suf:
+        root = m_suf.group(1)
+        if normalizer.is_known_word(root) or normalizer.is_known_word(root + "o") or normalizer.is_known_word(root + "a") or normalizer.is_known_word(root + "e") or normalizer.is_known_word(root + "ar") or normalizer.is_known_word(root + "er") or normalizer.is_known_word(root + "ir"):
+            return True
+        # Well-formed Latinate academic adjective/noun stems (regular CV pattern, >= 5 chars)
+        if len(bl) >= 8 and re.fullmatch(r"[a-záéíóúüñ]+", bl) and not re.search(r"[bcdfghjklmnpqrstvwxz]{4,}", bl):
+            v_cnt = sum(1 for c in bl if c in "aeiouáéíóúü")
+            if 0.30 <= (v_cnt / len(bl)) <= 0.60:
+                return True
+    return False
+_APOS_ORDINAL_ERR_RE = re.compile(r"\b(?:[0-9]{1,2}|[lIOo]{2})['’`](?:h|th|st|nd|rd)\b")
+_FUSED_FUNC_CAMEL_RE = re.compile(
+    r"\b(?:of|in|to|by|on|at|as|is|or|an|de|la|el|en|al|del|the|and|for|was|not|his|her|its|but|had|who)([A-Z][a-z]{3,})\b"
+)
+_MISSING_LIG_EN_RE = re.compile(
+    r"\b(?:oficial\w*|ofice\w*|ofer(?:s|ed|ing)?|efort\w*|efects?|afect\w*|sufer\w*|difer(?:s|ed|ing|ent|ence)?|cofee|eficien\w*|sufficien\w*|atempt\w*|comit+e\w*)\b",
+    re.I,
+)
+_ROMAN_NUM_ONLY_RE = re.compile(r"^[IVXLCDMivxlcdm]+\.?$")
+_EN_COMMON_WORDS = frozenset({
+    "the", "be", "to", "of", "and", "a", "in", "that", "have", "i", "it", "for", "not", "on", "with", "he", "as", "you",
+    "do", "at", "this", "but", "his", "by", "from", "they", "we", "say", "her", "she", "or", "an", "will", "my", "one",
+    "all", "would", "there", "their", "what", "so", "up", "out", "if", "about", "who", "get", "which", "go", "me", "when",
+    "make", "can", "like", "time", "no", "just", "him", "know", "take", "people", "into", "year", "your", "good", "some",
+    "could", "them", "see", "other", "than", "then", "now", "look", "only", "come", "its", "over", "think", "also", "back",
+    "after", "use", "two", "how", "our", "work", "first", "well", "way", "even", "new", "want", "because", "any", "these",
+    "give", "day", "most", "us", "was", "were", "been", "had", "has", "are", "is", "did", "said", "more", "very", "such",
+    "through", "between", "under", "still", "where", "while", "during", "before", "without", "against", "within", "many",
+    "those", "both", "each", "own", "same", "long", "great", "little", "world", "life", "state", "chapter", "part", "book",
+    "literature", "art", "revolution", "party", "history", "political", "social", "theory", "published", "translated", "august",
+    "september", "october", "november", "december", "january", "february", "march", "april", "may", "june", "july", "london",
+    "moscow", "paris", "york", "english", "russian", "soviet", "french", "german", "spanish", "materialistic", "dialectics",
+})
+
+
+def _is_token_noisy_for_window(
+    raw_tok: str,
+    *,
+    normalizer: SpanishNormalizer | None,
+    lang: str,
+    is_line_start: bool,
+) -> bool:
+    t = raw_tok.strip()
+    if not t:
+        return False
+    # Ignore URLs, pure numbers, years, currency amounts, percentages, fractions, Roman numerals
+    if re.match(r"^(?:https?://|www\.)", t, re.I):
+        return False
+    if re.fullmatch(r"[\$€£]?\d+(?:[.,/:–-]\d+)*%?[.,;:!?»”\"'\)\]]*", t):
+        return False
+    if _ROMAN_NUM_ONLY_RE.match(t.strip("()[].,;:")):
+        return False
+    if _PUNCT_BURST_RE.search(t):
+        return True
+    if _APOS_ORDINAL_ERR_RE.search(t):
+        return True
+    # Lone symbol garbage (`|`, `{`, `}`, `~`, `^`, `$`)
+    if re.fullmatch(r"[\|\{\}~^`¡¿:;]+", t):
+        return True
+    bare = t.strip(".,;:!?\"“”‘’'«»()[]")
+    if not bare:
+        return False
+    if _DIGIT_IN_WORD_NOISE_RE.search(bare):
+        return True
+    if _MIDWORD_GLITCH_RE.search(t.strip("()[]\"“”«».,;:")):
+        return True
+    # Mixed-case garbage inside a word (e.g. `ofJoseph`, `aBcDe`, excluding legitimate `ePub`/`McX`/`iPhone`)
+    if re.search(r"[a-z][A-Z]", bare) and _FUSED_FUNC_CAMEL_RE.search(bare):
+        return True
+    if len(bare) >= 4 and sum(1 for c in bare if c.isupper()) >= 2 and any(c.islower() for c in bare) and not bare.istitle():
+        # Mixed internal caps like `iVtaAd` or `cRa`
+        if not re.match(r"^(?:Mc|Mac|De|La|Van|Von|O'|D'|ePub|iOS|iPhone|PhD|YouTube|GitHub)", bare):
+            return True
+
+    if not any(c.isalpha() for c in bare):
+        return False
+    # Vowel-starved alpha fragments >= 3 chars (e.g. `dls`, `mrx`, `frst`, `gnt`)
+    if re.fullmatch(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+", bare):
+        bl = bare.lower()
+        # Allow short all-caps acronyms (2-4 chars like `ONU`, `USA`, `PRI`, `EZLN`, `PDF`, `FBI`, `CIA`)
+        if bare.isupper() and len(bare) <= 5:
+            # All-caps 3-5 char with 0 vowels like `GNT` / `CRA`? Still skip common acronyms unless clearly gibberish
+            pass
+        else:
+            if len(bl) >= 3 and not any(v in bl for v in "aeiouyáéíóúü"):
+                return True
+            if lang == "es" and normalizer is not None and getattr(normalizer, "words", None):
+                # Exempt capitalized proper nouns (unless all-lowercase OOV fragment) and dotted initials
+                if len(bl) >= 3 and bare[0].islower():
+                    if not _is_known_spanish_variant(bl, normalizer):
+                        # Trailing single `;`/`:` on a short truncated fragment (e.g. `poblac:`, `suse;`) is caught here because stem is OOV
+                        return True
+            elif lang == "en":
+                if _MISSING_LIG_EN_RE.match(bare):
+                    return True
+                # Vowel-starved or illegal consonant runs in English lowercase words
+                if bare[0].islower() and len(bl) >= 4 and re.search(r"(?:[bcdfghjklmnpqrstvwxz]{5,}|[q][^(u)])", bl):
+                    return True
+    return False
+
+
+def detect_sliding_window_corruption(
+    text_or_lines: str | list[str],
+    normalizer: SpanishNormalizer | None = None,
+    *,
+    lang: str = "es",
+    window_size: int = 3,
+    noise_ratio_threshold: float = 0.30,
+    min_window_tokens: int = 10,
+) -> dict[str, Any]:
+    """3-line sliding-window corruption detector catching localized bleed-through / garble.
+
+    Catches pages where clean bottom paragraphs dilute the page average (e.g. classic OCR
+    top-half bleed-through scoring 0.89–0.91 while emitting `Se Una Liha`, `GENT dls`, `¡ : a $50`).
+    """
+    if isinstance(text_or_lines, str):
+        raw_lines = [ln.strip() for ln in text_or_lines.splitlines() if ln.strip()]
+        # If flat text (e.g. extracted XHTML paragraph), chunk into ~10-word pseudo-lines
+        if len(raw_lines) < window_size:
+            ws = re.sub(r"\s+", " ", text_or_lines).strip().split()
+            raw_lines = [" ".join(ws[i : i + 10]) for i in range(0, len(ws), 10)]
+    else:
+        raw_lines = [str(ln).strip() for ln in text_or_lines if str(ln).strip()]
+
+    eff_lang = (lang or (getattr(normalizer, "language", "es") if normalizer else "es")).lower().split("-")[0]
+    flagged_windows: list[dict[str, Any]] = []
+    worst_ratio = 0.0
+
+    if len(raw_lines) < window_size:
+        windows = [raw_lines] if raw_lines else []
+    else:
+        windows = [raw_lines[i : i + window_size] for i in range(len(raw_lines) - window_size + 1)]
+
+    for wi, win in enumerate(windows):
+        # Exempt genuine foreign-language bibliographic/quoted passages inside Spanish books
+        if eff_lang == "es":
+            win_low_toks = [re.sub(r"[^a-záéíóúüñ]", "", x.lower()) for ln in win for x in ln.split()]
+            f_hits = sum(1 for tk in win_low_toks if tk in _FOREIGN_STOPWORDS)
+            if f_hits >= 3 and f_hits >= max(3, int(len(win_low_toks) * 0.14)):
+                continue
+        toks_scored = 0
+        toks_noisy = 0
+        noisy_samples: list[str] = []
+        for ln in win:
+            parts = ln.split()
+            for pi, tok in enumerate(parts):
+                # Skip tiny standalone single-char words in ratio denominator only when pure Spanish/English particles
+                if re.fullmatch(r"[aAeEiIoOuUyY]", tok) and len(parts) >= 3:
+                    toks_scored += 1
+                    continue
+                if not re.search(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ\|¿¡;:]", tok):
+                    continue
+                toks_scored += 1
+                if _is_token_noisy_for_window(tok, normalizer=normalizer, lang=eff_lang, is_line_start=(pi == 0)):
+                    toks_noisy += 1
+                    if len(noisy_samples) < 6:
+                        noisy_samples.append(tok)
+        if toks_scored < min_window_tokens:
+            continue
+        ratio = toks_noisy / float(toks_scored)
+        if ratio > worst_ratio:
+            worst_ratio = ratio
+        if ratio > noise_ratio_threshold:
+            flagged_windows.append({
+                "line_start": wi + 1,
+                "noise_ratio": round(ratio, 3),
+                "noisy_tokens": toks_noisy,
+                "total_tokens": toks_scored,
+                "sample": " ".join(win)[:140],
+                "bad_tokens": noisy_samples,
+            })
+
+    return {
+        "flagged": bool(flagged_windows),
+        "flagged_windows_count": len(flagged_windows),
+        "worst_noise_ratio": round(worst_ratio, 3),
+        "windows": flagged_windows[:10],
+    }
+
+
+def assess_embedded_ocr_health(
+    text: str,
+    normalizer: SpanishNormalizer | None = None,
+    *,
+    lang: str = "es",
+) -> dict[str, Any]:
+    """Check whether an embedded OCR text layer (`ocr_mode='embedded'`) is noisy/corrupted.
+
+    Detects elevated missing-ligature rates (`oficial`, `suferings`), fused function+Name tokens
+    (`ofJoseph`), apostrophe-digit artifacts (`20'h`, `16'h`), inline flattened superscripts
+    (`tendency1`, `1936.6`), and sliding-window corruption.
+    """
+    t = re.sub(r"\s+", " ", (text or "")).strip()
+    if not t:
+        return {
+            "healthy": True,
+            "corruption_score": 0.0,
+            "flagged_signals": [],
+            "sample_hits": [],
+            "recommend_vlm": False,
+        }
+    eff_lang = (lang or "es").lower().split("-")[0]
+    words = t.split()
+    n_words = max(1, len(words))
+
+    signals: list[str] = []
+    hits: list[str] = []
+
+    lig_hits = [m.group(0) for m in _MISSING_LIG_EN_RE.finditer(t)] if eff_lang == "en" else []
+    if lig_hits:
+        signals.append("missing_ligature")
+        hits.extend(lig_hits[:4])
+
+    fused_hits = [m.group(0) for m in _FUSED_FUNC_CAMEL_RE.finditer(t)]
+    if fused_hits:
+        signals.append("fused_words")
+        hits.extend(fused_hits[:4])
+
+    apos_hits = [m.group(0) for m in _APOS_ORDINAL_ERR_RE.finditer(t)]
+    if apos_hits:
+        signals.append("apostrophe_digit_artifact")
+        hits.extend(apos_hits[:4])
+
+    sup_hits = [m.group(0) for m in re.finditer(r"\b[a-z]{4,}[1-9]\b|\b(?:19|20)\d{2}\.[1-9]\b", t)]
+    if sup_hits:
+        signals.append("inline_superscript_digit")
+        hits.extend(sup_hits[:4])
+
+    sw = detect_sliding_window_corruption(text, normalizer, lang=eff_lang)
+    if sw["flagged"]:
+        signals.append("sliding_window_corruption")
+        hits.extend(sw["windows"][0]["bad_tokens"][:3])
+
+    total_hits = len(lig_hits) + len(fused_hits) + len(apos_hits) + len(sup_hits)
+    score = round(min(1.0, (total_hits / max(10.0, n_words * 0.25)) * 0.5 + (sw["worst_noise_ratio"] * 0.6 if sw["flagged"] else 0.0)), 3)
+    # Trigger escalation on clearly elevated embedded-layer artifacts (>=2 distinct error hits or >=1 strong signal + sliding window)
+    unhealthy = (
+        sw["flagged"]
+        or total_hits >= 2
+        or (bool(apos_hits) and n_words >= 40)
+        or (bool(fused_hits) and n_words >= 40)
+    )
+    return {
+        "healthy": not unhealthy,
+        "corruption_score": score,
+        "flagged_signals": signals,
+        "sample_hits": list(dict.fromkeys(hits))[:8],
+        "recommend_vlm": bool(unhealthy),
+        "sliding_window": sw,
+    }
+
+
+def sauvola_bleed_preprocess(rgb_or_gray: np.ndarray, *, window_size: int = 31, k: float = 0.22) -> np.ndarray:
+    """Adaptive local Sauvola thresholding for vintage/bleed-through scanned pages.
+
+    Uses scikit-image `threshold_sauvola` when installed, with a fast OpenCV integral fallback.
+    """
+    gray = cv2.cvtColor(rgb_or_gray, cv2.COLOR_RGB2GRAY) if rgb_or_gray.ndim == 3 else rgb_or_gray.copy()
+    bg = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (51, 51)))
+    bg = cv2.GaussianBlur(bg, (31, 31), 0)
+    flat = cv2.divide(gray, np.maximum(bg, 1), scale=255)
+    try:
+        from skimage.filters import threshold_sauvola  # type: ignore
+
+        win = window_size if window_size % 2 == 1 else window_size + 1
+        thresh = threshold_sauvola(flat, window_size=win, k=k)
+        # Keep true ink crisp and lift reverse-side bleed-through softly to pure white
+        out = np.where(flat > thresh, 255, np.clip(flat.astype(np.float32) * 0.85, 0, 255)).astype(np.uint8)
+        return out
+    except ImportError:
+        f32 = flat.astype(np.float32)
+        mean = cv2.boxFilter(f32, cv2.CV_32F, (window_size, window_size), borderType=cv2.BORDER_REPLICATE)
+        sq = cv2.boxFilter(f32 * f32, cv2.CV_32F, (window_size, window_size), borderType=cv2.BORDER_REPLICATE)
+        std = np.sqrt(np.maximum(sq - mean * mean, 0.0))
+        thresh = mean * (1.0 + k * ((std / 128.0) - 1.0))
+        return np.where(f32 > thresh, 255, np.clip(f32 * 0.85, 0, 255)).astype(np.uint8)
+
+
 def audit_epub_text_quality(
     epub_path: Any,
     normalizer: SpanishNormalizer | None = None,
     *,
     max_items: int = 200,
 ) -> dict[str, Any]:
-    """Scan an EPUB3 archive for spaced-letter fragmentation and duplicate-bigram stutter.
+    """Scan an EPUB3 archive for spaced-letter fragmentation, stutter, and sliding-window corruption.
 
     Inspects every XHTML entry (per-`pg_N` slice inside chapter files, full body for front/back
     matter files) plus `content.opf` `<dc:description>`.
@@ -1084,6 +1413,22 @@ def audit_epub_text_quality(
                     pages_scanned += 1
                     txt = _xhtml_to_plain_text(part)
                     res = detect_letter_spacing_anomaly(txt, audit_norm)
+                    sw_lines = [
+                        _xhtml_to_plain_text(blk)
+                        for blk in re.findall(r"<(?:p|li|h[1-6]|figcaption)\b[^>]*>(.*?)</(?:p|li|h[1-6]|figcaption)>", part, flags=re.I | re.S)
+                    ]
+                    sw = detect_sliding_window_corruption(sw_lines if sw_lines else txt, audit_norm, lang=epub_lang)
+                    if sw["flagged"]:
+                        reasons = list(res["reasons"])
+                        if "sliding_window_corruption" not in reasons:
+                            reasons.append("sliding_window_corruption")
+                        res = {
+                            **res,
+                            "flagged": True,
+                            "reasons": reasons,
+                            "sliding_window_worst_ratio": sw["worst_noise_ratio"],
+                            "sample": res["sample"] or sw["windows"][0]["sample"][:120],
+                        }
                     if res["flagged"]:
                         flagged_pages.append({
                             "file": nm,
@@ -1093,6 +1438,22 @@ def audit_epub_text_quality(
             else:
                 txt = _xhtml_to_plain_text(raw)
                 res = detect_letter_spacing_anomaly(txt, audit_norm)
+                sw_lines = [
+                    _xhtml_to_plain_text(blk)
+                    for blk in re.findall(r"<(?:p|li|h[1-6]|figcaption)\b[^>]*>(.*?)</(?:p|li|h[1-6]|figcaption)>", raw, flags=re.I | re.S)
+                ]
+                sw = detect_sliding_window_corruption(sw_lines if sw_lines else txt, audit_norm, lang=epub_lang)
+                if sw["flagged"]:
+                    reasons = list(res["reasons"])
+                    if "sliding_window_corruption" not in reasons:
+                        reasons.append("sliding_window_corruption")
+                    res = {
+                        **res,
+                        "flagged": True,
+                        "reasons": reasons,
+                        "sliding_window_worst_ratio": sw["worst_noise_ratio"],
+                        "sample": res["sample"] or sw["windows"][0]["sample"][:120],
+                    }
                 if res["flagged"]:
                     flagged_files.append({"file": nm, **res})
 

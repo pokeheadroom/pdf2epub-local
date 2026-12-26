@@ -489,6 +489,45 @@ def _gentle_flatten_rgb_to_jpeg(im_rgb: Image.Image, max_long_edge: int = 1600) 
     return _encode_pil_jpeg(out, max_long_edge=max_long_edge, quality=90)
 
 
+def arbitrate_vlm_edge_page(
+    im_rgb: Image.Image,
+    glm_text: str,
+    normalizer: SpanishNormalizer,
+    *,
+    toolset_dir: Path | None = None,
+    lang: str = "es",
+) -> tuple[str, str]:
+    """Fallback single-page coherence arbitration: GLM-OCR vs PaddleOCR-VL-1.6 when flagged.
+
+    Only called when primary VLM output still trips the sliding-window corruption detector
+    or repetition-loop check. Returns `(winning_text, winning_tag)`.
+    """
+    from .recovery import detect_sliding_window_corruption
+
+    if not is_paddleocr_vl_available(toolset_dir):
+        return glm_text, "glm_ocr_q8"
+    try:
+        pad_assets = locate_paddleocr_vl_assets(toolset_dir)
+        jpg = _encode_pil_jpeg(im_rgb, max_long_edge=1600, quality=90)
+        with LocalVlmOcrServer(pad_assets, engine="paddle-vl") as srv_p:
+            pad_txt, _dt = srv_p.ocr_image(jpg, temperature=0.0, repeat_penalty=1.10, max_tokens=1536)
+        pad_txt = unicodedata.normalize("NFKC", normalize_vlm_markup(pad_txt)).strip()
+        is_lp_p, _ = detect_vlm_repetition_loop(pad_txt, normalizer if lang == "es" else None)
+        if not pad_txt or is_lp_p:
+            return glm_text, "glm_ocr_q8"
+        sw_g = detect_sliding_window_corruption(glm_text, normalizer, lang=lang)
+        sw_p = detect_sliding_window_corruption(pad_txt, normalizer, lang=lang)
+        dh_g = normalizer.dict_hit_rate(glm_text) if normalizer and lang == "es" else 0.5
+        dh_p = normalizer.dict_hit_rate(pad_txt) if normalizer and lang == "es" else 0.5
+        score_g = dh_g - sw_g["worst_noise_ratio"]
+        score_p = dh_p - sw_p["worst_noise_ratio"]
+        if score_p > score_g + 0.02:
+            return pad_txt, "paddleocr_vl_arbitrated"
+    except Exception as exc:
+        record_pipeline_error("vlm_arbitration", "paddle_vl_arbitration_failed", exc, level="warn")
+    return glm_text, "glm_ocr_q8"
+
+
 def _fallback_non_autoregressive_ocr(im_rgb: Image.Image, normalizer: SpanishNormalizer) -> tuple[str, str]:
     """Guaranteed loop-free fallback using RapidOCR Latin PP-OCRv5 or Tesseract."""
     from .ocr import get_optional_rapidocr
@@ -920,6 +959,24 @@ def _convert_images_with_vlm_impl(
                         txt = unicodedata.normalize("NFKC", normalize_vlm_markup(txt))
                         src_tag = eng_tag
                         is_loop, reason = detect_vlm_repetition_loop(txt, normalizer)
+                        if not is_loop and eff_eng == "glm-ocr":
+                            from .recovery import detect_sliding_window_corruption
+
+                            sw_v = detect_sliding_window_corruption(txt, normalizer, lang="es")
+                            if sw_v["flagged"]:
+                                arb_txt, arb_tag = arbitrate_vlm_edge_page(
+                                    im_rgb, txt, normalizer, toolset_dir=toolset_dir, lang="es"
+                                )
+                                if arb_tag != "glm_ocr_q8":
+                                    txt = arb_txt
+                                    src_tag = arb_tag
+                                    recovery_events.append({
+                                        "pdf_page": pno,
+                                        "zone": "vlm_arbitration",
+                                        "reason": f"sliding_window={sw_v['worst_noise_ratio']}",
+                                        "winner_recipe": arb_tag,
+                                        "after_sample": re.sub(r"\s+", " ", txt)[:120],
+                                    })
 
                         if is_loop:
                             # Attempt 2: gentle illumination flatten + stronger repeat penalty

@@ -1242,6 +1242,8 @@ def convert_reflowable_book(
             tessdata_dir=tessdata_dir,
             skip_bg_norm=skip_bg_norm,
             use_cache=use_cache,
+            allow_targeted_escalation=True,
+            enable_vlm_escalation=True,
         )
 
         # Stage-2 RapidOCR Latin PP-OCRv5 + token-level consensus on flagged reflow pages

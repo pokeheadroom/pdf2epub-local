@@ -541,6 +541,8 @@ def load_or_run_ocr(
     ocr_engine: str = "classic",
     model_version: str = "tesseract-5+rapidocr-ppocrv5",
     use_cache: bool = True,
+    allow_targeted_escalation: bool = False,
+    enable_vlm_escalation: bool = False,
 ) -> dict[int, PageTextResult]:
     """Run (or resume from fingerprinted JSONL cache) geometry-preserving OCR across requested pages."""
     check_osd_pages = check_osd_pages or set()
@@ -715,4 +717,185 @@ def load_or_run_ocr(
                             flush=True,
                         )
 
+    # Optional targeted escalation helper: re-run flagged pages with Sauvola bleed-through recipe
+    # or local GLM-OCR (if installed and enabled) and keep the higher-coherence result.
+    flagged_for_escalation: list[int] = []
+    if allow_targeted_escalation:
+        from .recovery import assess_embedded_ocr_health, detect_sliding_window_corruption
+
+        eff_iso = (normalizer.language if normalizer else "es") or "es"
+        for pno_chk in sorted(results):
+            r_chk = results[pno_chk]
+            if not r_chk.lines or r_chk.source in ("error", "skipped"):
+                continue
+            lines_txt = [l.text for l in r_chk.lines]
+            if r_chk.source.startswith("ia_embedded"):
+                eh = assess_embedded_ocr_health("\n".join(lines_txt), normalizer, lang=eff_iso)
+                if not eh["healthy"]:
+                    flagged_for_escalation.append(pno_chk)
+                    record_pipeline_error(
+                        "embedded_health",
+                        "noisy_embedded_layer",
+                        f"p.{pno_chk} signals={eh['flagged_signals']} hits={eh['sample_hits'][:4]}",
+                        level="warn",
+                        extra={"pdf_page": pno_chk, "corruption_score": eh["corruption_score"]},
+                    )
+            else:
+                sw = detect_sliding_window_corruption(lines_txt, normalizer, lang=eff_iso)
+                if sw["flagged"]:
+                    flagged_for_escalation.append(pno_chk)
+                    record_pipeline_error(
+                        "text_audit",
+                        "sliding_window_flagged",
+                        f"p.{pno_chk} worst_noise_ratio={sw['worst_noise_ratio']}",
+                        level="warn",
+                        extra={"pdf_page": pno_chk, "bad_tokens": sw["windows"][0]["bad_tokens"][:4]},
+                    )
+
+        if flagged_for_escalation:
+            _escalate_flagged_pages(
+                pdf_path,
+                results,
+                flagged_for_escalation,
+                cache_path,
+                normalizer,
+                lang=lang,
+                dpi=dpi,
+                enable_vlm=enable_vlm_escalation,
+            )
+
     return results
+
+
+def _escalate_flagged_pages(
+    pdf_path: Path,
+    results: dict[int, PageTextResult],
+    flagged_pnos: list[int],
+    cache_path: Path,
+    normalizer: SpanishNormalizer,
+    *,
+    lang: str = "spa",
+    dpi: int = 240,
+    enable_vlm: bool = False,
+) -> int:
+    """Escalate ONLY flagged pages via adaptive Sauvola bleed-through OCR (or optional GLM-OCR VLM)."""
+    from .recovery import detect_sliding_window_corruption, sauvola_bleed_preprocess
+
+    eff_iso = (normalizer.language if normalizer else "es") or "es"
+    upgraded = 0
+    vlm_used_pnos: set[int] = set()
+
+    if enable_vlm:
+        try:
+            from .vlm_ocr import (
+                LocalVlmOcrServer,
+                _encode_pil_jpeg,
+                detect_vlm_repetition_loop,
+                is_glm_ocr_available,
+                locate_glm_ocr_assets,
+                normalize_vlm_markup,
+            )
+            from PIL import Image as _PILImage
+
+            if is_glm_ocr_available():
+                vlm_targets = list(flagged_pnos)
+                max_auto_vlm = 40
+                if len(vlm_targets) > max_auto_vlm:
+                    # Keep targeted auto-escalation fast; prioritize worst pages and advise full-book VLM if widespread
+                    vlm_targets = sorted(
+                        vlm_targets,
+                        key=lambda p: results[p].score_selected,
+                    )[:max_auto_vlm]
+                    record_pipeline_error(
+                        "vlm_escalation",
+                        "auto_vlm_budget_capped",
+                        f"{len(flagged_pnos)} pages flagged; auto-escalating worst {max_auto_vlm} pages (use --ocr-engine glm-ocr for full-book VLM)",
+                        level="warn",
+                        extra={"total_flagged": len(flagged_pnos), "escalated": max_auto_vlm},
+                    )
+                assets = locate_glm_ocr_assets()
+                doc_v = open_pdf(pdf_path)
+                try:
+                    with LocalVlmOcrServer(assets, engine="glm-ocr") as srv:
+                        for pno in vlm_targets:
+                            res_p = results[pno]
+                            rgb = render_page_rgb(doc_v, pno - 1, dpi=min(240, max(180, dpi)))
+                            jpg = _encode_pil_jpeg(_PILImage.fromarray(rgb), max_long_edge=1600, quality=90)
+                            txt, _dt = srv.ocr_image(jpg, temperature=0.0, repeat_penalty=1.08, max_tokens=1536)
+                            txt = normalize_vlm_markup(txt).strip()
+                            is_lp, _why = detect_vlm_repetition_loop(txt, normalizer if eff_iso == "es" else None)
+                            sw_new = detect_sliding_window_corruption(txt, normalizer, lang=eff_iso)
+                            if txt and not is_lp:
+                                cur_lines = [l.text for l in res_p.lines]
+                                sw_old = detect_sliding_window_corruption(cur_lines, normalizer, lang=eff_iso)
+                                if sw_new["worst_noise_ratio"] < sw_old["worst_noise_ratio"] or (not sw_new["flagged"] and sw_old["flagged"]) or res_p.source.startswith("ia_embedded"):
+                                    new_raw = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+                                    ph_step = res_p.height / max(1, len(new_raw))
+                                    res_p.lines = [
+                                        LineBox(
+                                            x0=round(res_p.width * 0.08, 1),
+                                            y0=round(i * ph_step, 1),
+                                            x1=round(res_p.width * 0.92, 1),
+                                            y1=round((i + 0.85) * ph_step, 1),
+                                            text=ln_t,
+                                            conf=96.0,
+                                            font_size=round(max(8.0, min(14.0, ph_step * 0.65)), 1),
+                                        )
+                                        for i, ln_t in enumerate(new_raw)
+                                    ]
+                                    res_p.source = "glm_ocr_escalated"
+                                    res_p.score_selected = _score_quality(txt, normalizer)
+                                    res_p.notes.append("Auto-escalated flagged page to local GLM-OCR")
+                                    vlm_used_pnos.add(pno)
+                                    upgraded += 1
+                finally:
+                    doc_v.close()
+        except Exception as exc:
+            record_pipeline_error("vlm_escalation", "glm_ocr_escalation_failed", exc, level="warn")
+
+    # Classic Sauvola adaptive bleed-through fallback for any flagged page not resolved by VLM
+    rem_pnos = [p for p in flagged_pnos if p not in vlm_used_pnos]
+    if rem_pnos:
+        doc_s = open_pdf(pdf_path)
+        try:
+            for pno in rem_pnos:
+                res_p = results[pno]
+                rgb = render_page_rgb(doc_s, pno - 1, dpi=dpi)
+                sauv = sauvola_bleed_preprocess(rgb)
+                sh, sw_w = sauv.shape[:2]
+                alt_lines = _tesseract_tsv_to_lines(
+                    sauv,
+                    res_p.width / max(1, sw_w),
+                    res_p.height / max(1, sh),
+                    lang=lang,
+                    psm=3,
+                )
+                if not alt_lines:
+                    continue
+                cur_txt = "\n".join(l.text for l in res_p.lines)
+                alt_txt = "\n".join(l.text for l in alt_lines)
+                sw_old = detect_sliding_window_corruption(cur_txt, normalizer, lang=eff_iso)
+                sw_new = detect_sliding_window_corruption(alt_txt, normalizer, lang=eff_iso)
+                old_sc = _score_quality(cur_txt, normalizer)
+                new_sc = _score_quality(alt_txt, normalizer)
+                if (sw_new["worst_noise_ratio"] + 0.05 < sw_old["worst_noise_ratio"]) or (
+                    not sw_new["flagged"] and sw_old["flagged"] and new_sc >= old_sc - 0.04
+                ) or (res_p.source.startswith("ia_embedded") and new_sc > old_sc + 0.03):
+                    res_p.lines = alt_lines
+                    res_p.source = "tesseract_sauvola_escalated"
+                    res_p.score_selected = new_sc
+                    res_p.notes.append("Auto-escalated flagged page via adaptive Sauvola thresholding")
+                    upgraded += 1
+        except Exception as exc:
+            record_pipeline_error("sauvola_escalation", "sauvola_escalation_failed", exc, level="warn")
+        finally:
+            doc_s.close()
+
+    if upgraded > 0:
+        try:
+            with cache_path.open("w", encoding="utf-8") as fh_u:
+                for pno_u in sorted(results):
+                    fh_u.write(json.dumps(asdict(results[pno_u]), ensure_ascii=False) + "\n")
+        except OSError as exc:
+            record_pipeline_error("ocr_cache", "escalation_cache_rewrite_failed", exc, level="warn")
+    return upgraded

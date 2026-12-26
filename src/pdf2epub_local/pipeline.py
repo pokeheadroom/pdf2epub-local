@@ -553,9 +553,12 @@ def _enrich_metadata_from_title_and_colophon(
     if not meta.authors:
         title_norm_low = re.sub(r"\s+", " ", strip_accents((meta.title or "").lower())).strip()
         tl_lines = [ln.strip() for ln in title_text.splitlines() if ln.strip()]
-        for cand in tl_lines[:8]:
+        _cont_tail_re = re.compile(r"\b(?:de|del|la|las|el|los|y|e|a|en|por|para|con|un|una|al|the|of|and|to|for|in|an|on|with|des|du|et|les|le)\s*$", re.I)
+        for tl_i, cand in enumerate(tl_lines[:8]):
             cu = cand.upper()
             cand_norm = re.sub(r"\s+", " ", strip_accents(cand.lower())).strip()
+            if tl_i > 0 and _cont_tail_re.search(tl_lines[tl_i - 1]):
+                continue
             if title_norm_low and len(cand_norm) >= 6 and cand_norm in title_norm_low:
                 continue
             if (
@@ -2002,7 +2005,7 @@ def convert_hybrid_illustrated_book(
             )
             if m:
                 f = int(m.group(1) or m.group(2))
-                if 1 <= f <= n + 40 and -30 <= (i + 1 - f) <= 30:
+                if 1 <= f <= n + 40 and -120 <= (i + 1 - f) <= 120:
                     folio_sample_pairs.append((i + 1, f))
         is_two_col_book = forensics.archetype == "text_reflowable_2col"
         p1_has_body = bool(
@@ -2016,7 +2019,7 @@ def convert_hybrid_illustrated_book(
             or p1_has_body
             or (forensics.archetype in ("text_reflowable_1col", "text_reflowable_2col") and born_dig_frac >= 0.80)
         )
-        cons_off = compute_consensus_folio_offset(folio_sample_pairs, max_abs_offset=30)
+        cons_off = compute_consensus_folio_offset(folio_sample_pairs, max_abs_offset=120)
         offset = cons_off if cons_off is not None else (0 if is_text_article else 2)
         toc_entries = parse_printed_toc(toc_pages_info, normalizer, offset=offset, page_heights_by_page=toc_heights)
         bookmarks_used = 0
@@ -2326,7 +2329,7 @@ def convert_hybrid_illustrated_book(
                 lines=prose_lines,
             )
         cleaned_list, inferred_off = clean_pages_and_infer_offset(ocr_map, normalizer, is_two_col_book=is_two_col_book)
-        if inferred_off is not None and abs(inferred_off) <= 30:
+        if inferred_off is not None and abs(inferred_off) <= 120:
             offset = inferred_off
         cleaned_by_pno = {cp.pdf_page: cp for cp in cleaned_list}
 

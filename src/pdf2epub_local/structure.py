@@ -14,7 +14,7 @@ from typing import Any
 import networkx as nx
 
 from .forensics import BookForensics, NAME_INDEX_HEAD_RE
-from .layout import roman_to_int
+from .layout import is_horizontal_spread, roman_to_int, split_horizontal_spread_lines
 from .normalize import SpanishNormalizer, clean_catalog_title, detect_document_language, strip_leader_noise
 from .ocr import LineBox
 from .vision import extract_barcodes, render_page_rgb
@@ -249,7 +249,7 @@ def is_junk_metadata_author(raw: str) -> bool:
     alpha = [c for c in s if c.isalpha()]
     if len(alpha) <= 2:
         return True
-    if re.search(r"\d|https?://|www\.|@|\.(?:qxd|indd|doc|docx|pdf|jpg|png)$", s, re.I):
+    if re.search(r"[\d!|]|https?://|www\.|@|\.(?:qxd|indd|doc|docx|pdf|jpg|png)$", s, re.I):
         return True
     if _JUNK_AUTHOR_WORD_RE.search(s) or _HALF_TITLE_IMPRINT_RE.search(s):
         return True
@@ -624,26 +624,37 @@ def parse_printed_toc(
             continue
 
         ph = page_heights_by_page.get(pno, 0.0) or max((ln.y1 for ln in lines), default=1.0)
+        # Split horizontal 2-page spread TOC pages (e.g. `1224x792`) into left half then right half
+        if is_horizontal_spread(lines, pw, ph):
+            l_half, r_half = split_horizontal_spread_lines(lines, pw)
+            sub_pages = [(l_half, pw * 0.5), (r_half, pw * 0.5)]
+        else:
+            sub_pages = [(lines, pw)]
+
         hints = margin_hints_by_page.get(pno, {})
         right_hints = hints.get("right_digits", [])
         left_hints = hints.get("left_roman", [])
 
-        sorted_ln = sorted(lines, key=lambda l: (l.y0, l.x0))
-        rows: list[list[LineBox]] = []
-        for ln in sorted_ln:
-            if not rows:
-                rows.append([ln])
-                continue
-            prev_row = rows[-1]
-            prev_yc = 0.5 * (prev_row[0].y0 + prev_row[0].y1)
-            cur_yc = 0.5 * (ln.y0 + ln.y1)
-            row_h = max(6.0, prev_row[0].y1 - prev_row[0].y0)
-            if abs(cur_yc - prev_yc) <= row_h * 0.65:
-                prev_row.append(ln)
-            else:
-                rows.append([ln])
+        rows_with_pw: list[tuple[list[LineBox], float]] = []
+        for sub_lines, sub_pw in sub_pages:
+            sorted_ln = sorted(sub_lines, key=lambda l: (l.y0, l.x0))
+            sub_rows: list[list[LineBox]] = []
+            for ln in sorted_ln:
+                if not sub_rows:
+                    sub_rows.append([ln])
+                    continue
+                prev_row = sub_rows[-1]
+                prev_yc = 0.5 * (prev_row[0].y0 + prev_row[0].y1)
+                cur_yc = 0.5 * (ln.y0 + ln.y1)
+                row_h = max(6.0, prev_row[0].y1 - prev_row[0].y0)
+                if abs(cur_yc - prev_yc) <= row_h * 0.65:
+                    prev_row.append(ln)
+                else:
+                    sub_rows.append([ln])
+            for sr in sub_rows:
+                rows_with_pw.append((sr, sub_pw))
 
-        for row_idx, row in enumerate(rows):
+        for row_idx, (row, pw) in enumerate(rows_with_pw):
             row.sort(key=lambda l: l.x0)
             row_yc_frac = (0.5 * (row[0].y0 + row[0].y1)) / max(1.0, ph)
             raw_joined = " ".join(l.text.strip() for l in row)

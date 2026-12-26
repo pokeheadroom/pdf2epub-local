@@ -174,7 +174,7 @@ def split_horizontal_spread_lines(lines: list[LineBox], pw: float) -> tuple[list
 def compute_consensus_folio_offset(
     pairs: list[tuple[int, int]],
     *,
-    max_abs_offset: int = 30,
+    max_abs_offset: int = 120,
 ) -> int | None:
     """Compute rolling consensus median of `(pdf_page - printed_folio)` with outlier rejection.
 
@@ -664,7 +664,7 @@ def clean_pages_and_infer_offset(
             folio_pairs.append((pno, folio))
         raw_cleaned.append((res, " ".join(hdr_parts), folio, body_lines))
 
-    offset = compute_consensus_folio_offset(folio_pairs, max_abs_offset=30)
+    offset = compute_consensus_folio_offset(folio_pairs, max_abs_offset=120)
 
     # Build confident monotonic folio anchors for piecewise printed-page resolution
     # (prevents single-global-offset drift when blank or missing leaves were skipped!)

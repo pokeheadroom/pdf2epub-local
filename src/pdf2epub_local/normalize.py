@@ -117,6 +117,48 @@ def strip_leader_noise(text: str) -> str:
     return re.sub(r"\s{2,}", " ", LEADER_NOISE_RE.sub(" ", text)).strip()
 
 
+_OPEN_QUOTES = ('"', "“", "«")
+_CLOSE_QUOTES = ('"', "”")
+_STRAY_SUP_QUOTE_RE = re.compile(r"([.,;])([\"”])(?=\s+(?:[A-ZÁÉÍÓÚÜÑ¡¿]|$)|$)")
+
+
+def disambiguate_stray_closing_quotes(text: str) -> tuple[str, int]:
+    """Strip lone closing double-quote artifacts OCR'd from superscript digits (`segundo." Por`).
+
+    Only removes a `"`/`”` directly after `.`, `,`, or `;` when there is NO matching opening
+    quote (`"`, `“`, `«`) earlier in the same sentence or paragraph (never touching genuine
+    closed dialogue or multi-sentence quotations).
+    """
+    if not text or ('"' not in text and "”" not in text):
+        return text, 0
+    # Fast check: if balanced smart quotes or even straight quotes with opening before closing, preserve
+    removed = 0
+    out_chars: list[str] = []
+    pos = 0
+    for m in _STRAY_SUP_QUOTE_RE.finditer(text):
+        q_pos = m.start(2)
+        q_ch = m.group(2)
+        before = text[:q_pos]
+        # Does any unmatched opening quote exist before this position?
+        has_open = False
+        if q_ch == "”":
+            if before.count("“") > before.count("”"):
+                has_open = True
+        else:
+            # Straight quote `"`: unmatched if odd count before this position
+            if before.count('"') % 2 == 1 or before.count("“") > before.count("”") or before.count("«") > before.count("»"):
+                has_open = True
+        if has_open:
+            continue
+        out_chars.append(text[pos : m.start(2)])
+        pos = m.end(2)
+        removed += 1
+    if not removed:
+        return text, 0
+    out_chars.append(text[pos:])
+    return "".join(out_chars), removed
+
+
 _SPANISH_ONLY_RULES = frozenset({
     "brace_indice",
     "cap_smallcaps_fix",
@@ -378,6 +420,12 @@ class SpanishNormalizer:
         "macro", "micro", "multi", "para", "post", "pre", "semi", "sobre",
         "sub", "super", "tele", "trans", "ultra", "vice",
     })
+    _BOUND_SUFFIXES = frozenset({
+        "miento", "mientos", "ción", "ciones", "sión", "siones", "mente",
+        "dad", "dades", "tad", "tades", "ble", "bles", "ez", "eza",
+        "anza", "anzas", "encia", "encias", "ancia", "ancias",
+        "oso", "osa", "osos", "osas", "ismo", "ismos",
+    })
     _COMPOUND_STEM_RE = re.compile(
         r"(?:istas?|ismos?|icos?|icas?|anos?|anas?|enses?|ales?|ivos?|ivas?|arios?|arias?|cr[aá]t(?:as?|icos?|icas?))$",
         re.I,
@@ -401,6 +449,8 @@ class SpanishNormalizer:
             return False
         merged = (left + right).lower()
         if self.is_known_word(merged):
+            return True
+        if right.lower() in self._BOUND_SUFFIXES:
             return True
         # Preserve hyphen when joining two independently valid words/stems (e.g. zaristas-estalinistas)
         if (

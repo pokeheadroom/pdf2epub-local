@@ -64,9 +64,145 @@ _JUNK_AUTHOR_WORD_RE = re.compile(
     r"\b(?:contents|foreword|preface|introduction|introducci[oó]n|appraisal|influence|"
     r"chapter|cap[ií]tulo|edition|edici[oó]n|copyright|printed|published|press|books?|"
     r"university|universidad|revista|journal|volume|vol\.|issue|issn|isbn|recibido|"
-    r"aceptado|editorial|biblioteca|library|archive|www\.|http|@)\b",
+    r"aceptado|editorial|biblioteca|library|archive|www\.|http|@|"
+    r"an[aá]lis\w*|marxist\w*|mrxist\w*|lucha|revoluci[oó]n|historia|cr[oó]nica|estudio|ensayo|teor[ií]a|"
+    r"london|new\s+york|m[eé]xico|barcelona|madrid|paris|buenos\s+aires)\b",
     re.I,
 )
+_HALF_TITLE_IMPRINT_RE = re.compile(
+    r"(?:\beditores?\s+(?:mexicanos|unidos|[a-záéíóúüñ]+)\b|\bcolecci[oó]n\b|\bs\.\s*a\.(?:\s+de\s+c\.\s*v\.)?|\bno\.\s*\d+\s*[-–]?\s*[a-z]?\b|\bd\.\s*f\.?\b|\bprinted\s+in\b|\bimpreso\s+en\b|\bpublicado\s+por\b|\bpublished\s+by\b|\bisbn\b|\bcopyright\b)",
+    re.I,
+)
+
+
+def sanitize_metadata_title(raw: str) -> str:
+    """Clean raw PDF metadata/inferred titles: collapse stray underscores, trim editor tails, reject mid-word truncation."""
+    s = unicodedata.normalize("NFC", raw or "").strip()
+    if not s:
+        return ""
+    # Collapse stray underscores inserted between words (e.g. "Literature _and Art" -> "Literature and Art")
+    s = re.sub(r"\s*_+\s*", " ", s)
+    # Strip trailing "Edited with an introduction by ..." byline tails (including truncated "introduct")
+    s = re.sub(
+        r"\s+(?:edited\s+(?:with\s+an\s+introduct\w*(?:\s+by\b)?)?|translated\s+by|with\s+an\s+introduct\w*(?:\s+by\b)?).*$",
+        "",
+        s,
+        flags=re.I,
+    )
+    s = re.sub(r"\s+", " ", s).strip(" .,:;-–—_")
+    # Reject obviously mid-word truncated strings (e.g., "...introduct" / "...by Pau")
+    if re.search(r"\b(?:introduct|edit|translat|bibliogr|histori|revoluc)\s*$", s, re.I):
+        return ""
+    return clean_catalog_title(s)
+
+
+def is_truncated_title_string(raw: str) -> bool:
+    """Return True if a title string appears truncated mid-word or ends on a dangling preposition/stub."""
+    s = (raw or "").strip()
+    if not s:
+        return True
+    if re.search(r"\b(?:edited\s+with\s+an\s+introduct\w*|by\s+[A-Z][a-z]{1,2}|and|the|of|de|la|el|en|por|con)\s*$", s, re.I):
+        if len(s) >= 42:
+            return True
+    if "_" in s and re.search(r"\s_[a-z]", s):
+        return True
+    return False
+
+
+def is_half_title_or_imprint_block(text: str, *, allow_all_caps_title: bool = True) -> bool:
+    """Detect isolated half-title / publisher-imprint lines so they don't pollute `ch_001` opening prose."""
+    t = re.sub(r"\s+", " ", (text or "")).strip()
+    if not t or len(t) > 120:
+        return False
+    if _HALF_TITLE_IMPRINT_RE.search(t):
+        return True
+    if allow_all_caps_title:
+        # Very short all-caps title/imprint fragments (e.g. "COLECCION", "LA REVOLUCION MEXICANA")
+        alpha = [c for c in t if c.isalpha()]
+        if len(alpha) >= 4 and len(t) <= 45 and (sum(1 for c in alpha if c.isupper()) / len(alpha)) >= 0.90 and not t.endswith((".", "!", "?")):
+            return True
+    return False
+
+
+def _looks_like_person_name_line(cand: str) -> bool:
+    s = re.sub(r"\s+", " ", (cand or "")).strip(" .,;:")
+    if not s or len(s) < 5 or len(s) > 52:
+        return False
+    if is_junk_metadata_author(s):
+        return False
+    toks = s.split()
+    if not (2 <= len(toks) <= 5):
+        return False
+    connectors = {"de", "la", "del", "las", "los", "van", "von", "da", "do", "dos", "das", "y", "e", "and"}
+    alpha_toks = [t for t in toks if any(c.isalpha() for c in t)]
+    if len(alpha_toks) < 2:
+        return False
+    # Reject garbled vowel-starved OCR words (counting `y` as a vowel for names like Trotsky/Lynch)
+    for t in alpha_toks:
+        tl = t.lower().strip(".,;:")
+        if tl in connectors or len(tl) <= 2:
+            continue
+        vowels = sum(1 for c in tl if c in "aeiouyáéíóúü")
+        if len(tl) >= 4 and vowels / len(tl) < 0.22:
+            return False
+    if any(not (t[0].isupper() or t.lower() in connectors) for t in alpha_toks):
+        # Allow all-caps names like "LEON TROTSKY"
+        if not s.isupper():
+            return False
+    return True
+
+
+def split_cover_title_and_author(lines: list[LineBox], ph: float) -> tuple[str, list[str]]:
+    """Split sparse cover/title-page lines into `(title, [authors])` when size drops >= 18%.
+
+    Uses visual bbox height (`y1 - y0`) whenever PDF font_size is missing/constant (e.g. ClearScan `fs=1.0`).
+    """
+    usable = []
+    for ln in sorted(lines, key=lambda x: (x.y0, x.x0)):
+        t = sanitize_metadata_title(ln.text)
+        if not t or len(t) < 3:
+            continue
+        if re.search(r"^(?:front\s+cover|back\s+cover|previous\s+double\s+page|page\s*\d+|isbn|copyright|\d+$)", t, re.I):
+            continue
+        if ph > 0 and (ln.y0 < ph * 0.04 or ln.y1 > ph * 0.96) and len(t) <= 24:
+            continue
+        eff_sz = max(float(ln.font_size) if float(ln.font_size or 0) > 2.0 else 0.0, float(ln.y1 - ln.y0))
+        if eff_sz <= 1.0:
+            continue
+        usable.append((eff_sz, ln.y0, t))
+    if not usable or len(usable) > 12:
+        return "", []
+
+    # Check if there is a clear font/height drop >= 18% from the title block to a byline/author block
+    max_sz = max(x[0] for x in usable)
+    title_parts: list[str] = []
+    authors: list[str] = []
+    prev_sz = max_sz
+    in_author_zone = False
+    for sz, _y0, txt in usable:
+        # Check explicit "by/edited by/por"
+        m_by = re.match(r"^(?:edited\s+(?:with\s+an\s+introduction\s+)?by|by|por)\s+(.+)$", txt, re.I)
+        if m_by:
+            cand_a = m_by.group(1).strip(" .,;:")
+            if _looks_like_person_name_line(cand_a):
+                authors.append(cand_a.title() if cand_a.isupper() else cand_a)
+            in_author_zone = True
+            continue
+        # Size drop >= 18% relative to the last title line (or max title line)
+        if title_parts and not in_author_zone and sz <= prev_sz * 0.82:
+            if _looks_like_person_name_line(txt):
+                authors.append(txt.title() if txt.isupper() else txt)
+                in_author_zone = True
+                continue
+        if not in_author_zone:
+            if sz >= max_sz * 0.42 and not is_half_title_or_imprint_block(txt, allow_all_caps_title=False):
+                title_parts.append(txt)
+                prev_sz = min(prev_sz, sz)
+        elif _looks_like_person_name_line(txt) and not authors:
+            authors.append(txt.title() if txt.isupper() else txt)
+
+    title_out = sanitize_metadata_title(" ".join(title_parts))
+    return title_out, authors
 _JUNK_BOOKMARK_RE = re.compile(
     r"^(?:[_-]?\d{1,6}(?:\.[a-z0-9]{2,4})?|(?:page|p[aá]g\.?|pag\.?|p\.|img|scan|fig|plate|sheet|leaf|folio)[_-]?\s*\d{1,6}(?:\.[a-z0-9]{2,4})?)$",
     re.I,
@@ -108,6 +244,15 @@ def is_junk_metadata_author(raw: str) -> bool:
     if re.search(r"\d|https?://|www\.|@|\.(?:qxd|indd|doc|docx|pdf|jpg|png)$", s, re.I):
         return True
     if _JUNK_AUTHOR_WORD_RE.search(s):
+        return True
+    # Reject garbled vowel-starved OCR words (counting `y` as vowel for names like Trotsky/Lynch)
+    toks = [re.sub(r"[^a-záéíóúüñ]", "", t.lower()) for t in s.split()]
+    toks = [t for t in toks if len(t) >= 4]
+    if any(sum(1 for c in t if c in "aeiouyáéíóúü") / len(t) < 0.22 for t in toks):
+        return True
+    if any(re.match(r"^(?:mr|bx|cf|df|gz|kr|mrx|pz|qx|zr)", t) and len(t) >= 5 for t in toks):
+        return True
+    if len(s.split()) >= 4 and sum(1 for t in s.lower().split() if t in {"de", "la", "el", "un", "una", "del", "los", "las"}) >= 2:
         return True
     return False
 
@@ -674,11 +819,11 @@ def extract_metadata_cascade(
     """Assemble verified metadata with full source provenance (never blindly trusting filename/PDF tags)."""
     raw_title = forensics.metadata_clean.get("title", "")
     provenance_notes: list[str] = list(forensics.metadata_issues or [])
-    if raw_title and is_junk_metadata_title(raw_title):
-        provenance_notes.append(f"title from PDF metadata discarded as junk/filename: '{raw_title}'")
+    if raw_title and (is_junk_metadata_title(raw_title) or is_truncated_title_string(raw_title)):
+        provenance_notes.append(f"title from PDF metadata discarded as junk/truncated: '{raw_title}'")
         cleaned_title = ""
     else:
-        cleaned_title = clean_catalog_title(raw_title)
+        cleaned_title = sanitize_metadata_title(raw_title)
 
     if not cleaned_title:
         inferred_t, t_src = "", ""

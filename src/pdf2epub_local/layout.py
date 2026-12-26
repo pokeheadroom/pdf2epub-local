@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .normalize import SpanishNormalizer, strip_leader_noise
+from .normalize import SpanishNormalizer, disambiguate_stray_closing_quotes, strip_leader_noise
 from .ocr import LineBox, PageTextResult
 
 ROMAN_RE = re.compile(r"^[IVXLCDMivxlcdm]+$")
@@ -127,6 +127,80 @@ def _is_header_or_folio_line(
     return False, None
 
 
+def is_horizontal_spread(lines: list[LineBox], pw: float, ph: float) -> bool:
+    """Detect facing 2-page horizontal PDF spreads (e.g., 1224x792 = two 612x792 pages side-by-side)."""
+    if ph <= 0 or pw < ph * 1.35:
+        return False
+    body = [ln for ln in lines if len(ln.text.strip()) >= 2]
+    if len(body) < 4:
+        return False
+    cross = sum(1 for ln in body if ln.x0 < pw * 0.47 and ln.x1 > pw * 0.53)
+    if cross > max(0, int(len(body) * 0.03)):
+        return False
+    left_n = sum(1 for ln in body if 0.5 * (ln.x0 + ln.x1) < pw * 0.5)
+    right_n = sum(1 for ln in body if 0.5 * (ln.x0 + ln.x1) >= pw * 0.5)
+    return left_n >= 1 and right_n >= 1
+
+
+def split_horizontal_spread_lines(lines: list[LineBox], pw: float) -> tuple[list[LineBox], list[LineBox]]:
+    """Split a 2-page horizontal spread into left-page and right-page `LineBox` lists (x shifted by -pw/2)."""
+    mid = pw * 0.5
+    left: list[LineBox] = []
+    right: list[LineBox] = []
+    for ln in lines:
+        xc = 0.5 * (ln.x0 + ln.x1)
+        if xc < mid:
+            left.append(ln)
+        else:
+            right.append(
+                LineBox(
+                    x0=round(max(0.0, ln.x0 - mid), 1),
+                    y0=ln.y0,
+                    x1=round(max(0.0, ln.x1 - mid), 1),
+                    y1=ln.y1,
+                    text=ln.text,
+                    conf=ln.conf,
+                    block_id=ln.block_id,
+                    par_id=ln.par_id,
+                    is_italic=ln.is_italic,
+                    is_bold=ln.is_bold,
+                    font_size=ln.font_size,
+                    style_runs=ln.style_runs,
+                )
+            )
+    return left, right
+
+
+def compute_consensus_folio_offset(
+    pairs: list[tuple[int, int]],
+    *,
+    max_abs_offset: int = 30,
+) -> int | None:
+    """Compute rolling consensus median of `(pdf_page - printed_folio)` with outlier rejection.
+
+    Bounded by sanity ceiling `±max_abs_offset` (default ±30, replacing old hard `<= 2` clamp).
+    """
+    diffs = [pno - fol for pno, fol in pairs if 1 <= fol <= 2500 and -max_abs_offset <= (pno - fol) <= max_abs_offset]
+    if len(diffs) < 3:
+        if not diffs:
+            return None
+        cnt = Counter(diffs)
+        val, freq = cnt.most_common(1)[0]
+        return val if freq >= 2 else None
+    arr = np.array(diffs, dtype=np.float64)
+    med = float(np.median(arr))
+    mad = float(np.median(np.abs(arr - med)))
+    tol = max(2.0, 2.5 * mad)
+    inliers = [int(round(d)) for d in diffs if abs(d - med) <= tol]
+    if not inliers:
+        return int(round(med))
+    cnt = Counter(inliers)
+    mode_val, mode_cnt = cnt.most_common(1)[0]
+    if mode_cnt >= max(3, int(len(inliers) * 0.35)):
+        return mode_val
+    return int(round(float(np.median(inliers))))
+
+
 def detect_column_gutter(lines: list[LineBox], pw: float, ph: float) -> float | None:
     body = [ln for ln in lines if 0.06 * ph < ln.y0 and ln.y1 < 0.94 * ph and len(ln.text.strip()) >= 3]
     if len(body) < 8:
@@ -162,7 +236,11 @@ def _join_lines_into_paragraphs(
 ) -> list[CleanParagraph]:
     if not col_lines:
         return []
-    ordered = sorted(col_lines, key=lambda l: (l.y0, l.x0))
+    heights_pre = [max(4.0, l.y1 - l.y0) for l in col_lines]
+    med_h = float(np.median(heights_pre))
+    # Sort by visual line band (~0.35x median height) then strictly left-to-right by x0
+    band_h = max(2.5, med_h * 0.35)
+    ordered = sorted(col_lines, key=lambda l: (round(l.y0 / band_h), l.x0))
     heights = [max(4.0, l.y1 - l.y0) for l in ordered]
     med_h = float(np.median(heights))
     left_xs = [l.x0 for l in ordered]
@@ -186,6 +264,7 @@ def _join_lines_into_paragraphs(
         nonlocal cur_text, cur_boxes
         if cur_text.strip():
             cleaned = normalizer.clean_paragraph(strip_leader_noise(cur_text))
+            cleaned, _q_removed = disambiguate_stray_closing_quotes(cleaned)
             if cleaned:
                 px0 = round(min(b.x0 for b in cur_boxes), 1) if cur_boxes else None
                 py0 = round(min(b.y0 for b in cur_boxes), 1) if cur_boxes else None
@@ -294,7 +373,16 @@ def _join_lines_into_paragraphs(
             or (abs(float(ln.font_size or 0) - float(prev.font_size or 0)) >= 3.0 and (prev.font_size or 0) > 0 and (ln.font_size or 0) > 0)
         )
 
-        new_para = (
+        # Never break mid-word across a soft hyphen (e.g. `me-` + `canismos`) in the same prose column
+        soft_hyphen_cont = (
+            prev.text.rstrip().endswith("-")
+            and not prev.text.rstrip().endswith("--")
+            and bool(re.search(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]-$", prev.text.rstrip()))
+            and bool(txt)
+            and txt[0].islower()
+            and dy <= med_pitch * 2.5
+        )
+        new_para = (not soft_hyphen_cont) and (
             big_gap
             or para_gap
             or style_break
@@ -323,27 +411,67 @@ def _join_lines_into_paragraphs(
 
 
 def _split_column_footnotes(col_lines: list[LineBox], ph: float) -> tuple[list[LineBox], list[LineBox]]:
-    if len(col_lines) < 6:
+    if len(col_lines) < 5:
         return col_lines, []
-    ordered = sorted(col_lines, key=lambda l: l.y0)
+    ordered = sorted(col_lines, key=lambda l: (l.y0, l.x0))
     heights = [max(4.0, l.y1 - l.y0) for l in ordered]
     body_h = float(np.median(heights))
-    med_fs = float(np.median([x.font_size for x in ordered]))
+    fs_vals = [x.font_size for x in ordered if x.font_size > 2.0]
+    med_fs = float(np.median(fs_vals)) if fs_vals else 0.0
+    reliable_fs = len(fs_vals) >= max(3, int(len(ordered) * 0.5)) and (max(fs_vals) - min(fs_vals) >= 0.4)
+    gaps = [
+        ordered[k].y0 - ordered[k - 1].y1
+        for k in range(1, len(ordered))
+        if 0.0 <= (ordered[k].y0 - ordered[k - 1].y1) <= body_h * 1.5
+    ]
+    med_gap = float(np.median(gaps)) if gaps else max(2.0, body_h * 0.25)
+
     split_idx = None
-    for i in range(max(2, int(len(ordered) * 0.55)), len(ordered)):
+    for i in range(max(2, int(len(ordered) * 0.48)), len(ordered)):
         ln = ordered[i]
         prev = ordered[i - 1]
         if ln.y0 < 0.62 * ph:
             continue
         gap = ln.y0 - prev.y1
-        smaller = (ln.y1 - ln.y0) <= body_h * 0.88 or ln.font_size <= (med_fs * 0.89)
-        starts_fn = bool(re.match(r"^[\*\^]?(\d{1,2})\s+[A-ZÁÉÍÓÚÑ“\"'(¿¡]", ln.text.strip()))
-        if starts_fn and (gap > body_h * 0.45 or smaller):
+        ln_h = max(4.0, ln.y1 - ln.y0)
+        smaller_h = ln_h <= body_h * 0.88
+        smaller_fs = reliable_fs and ln.font_size > 2.0 and ln.font_size <= (med_fs * 0.89)
+        smaller = smaller_h or smaller_fs
+        t_strip = ln.text.strip()
+        starts_fn = bool(re.match(r"^[\*\^]?(\d{1,3})[.)]?\s+[A-ZÁÉÍÓÚÑ“\"'(¿¡]", t_strip))
+        if starts_fn and (gap > max(body_h * 0.45, med_gap * 1.6) or smaller):
             tail = ordered[i:]
             tail_h = float(np.median([max(4.0, x.y1 - x.y0) for x in tail]))
             if tail_h <= body_h * 0.95:
                 split_idx = i
                 break
+
+    # Geometric bottom-band rule for UNNUMBERED publisher/editorial notes (e.g. "Originally published in...")
+    if split_idx is None:
+        for i in range(max(2, len(ordered) - 6), len(ordered)):
+            ln = ordered[i]
+            prev = ordered[i - 1]
+            if ln.y0 < 0.72 * ph:
+                continue
+            gap = ln.y0 - prev.y1
+            tail = ordered[i:]
+            tail_h = float(np.median([max(4.0, x.y1 - x.y0) for x in tail]))
+            body_head_h = float(np.median([max(4.0, x.y1 - x.y0) for x in ordered[:i]]))
+            tail_fs_vals = [x.font_size for x in tail if x.font_size > 2.0]
+            head_fs_vals = [x.font_size for x in ordered[:i] if x.font_size > 2.0]
+            fs_small = (
+                bool(tail_fs_vals)
+                and bool(head_fs_vals)
+                and float(np.median(tail_fs_vals)) <= float(np.median(head_fs_vals)) * 0.85
+            )
+            h_small = tail_h <= body_head_h * 0.85
+            wide_gap = gap >= max(med_gap * 1.8, body_head_h * 0.55)
+            t_st = ln.text.strip()
+            looks_note = bool(re.match(r"^[A-ZÁÉÍÓÚÜÑ*†‡]", t_st)) and not re.match(r"^(?:[IVXLCDM]+\.|CAP[IÍ]TULO|CHAPTER)\b", t_st, re.I)
+            if wide_gap and (h_small or fs_small) and looks_note and len(tail) <= 5:
+                split_idx = i
+                break
+
     if split_idx is None:
         return ordered, []
     return ordered[:split_idx], ordered[split_idx:]
@@ -433,16 +561,47 @@ def clean_pages_and_infer_offset(
     repeated_exact_headers = {k for k, v in top_exact_counts.items() if v >= 3}
 
     raw_cleaned: list[tuple[PageTextResult, str, int | None, list[LineBox]]] = []
-    offset_votes: Counter[int] = Counter()
+    folio_pairs: list[tuple[int, int]] = []
 
     for pno in sorted(ocr_pages):
         res = ocr_pages[pno]
         if not res.lines or res.width <= 0:
             raw_cleaned.append((res, "", None, []))
             continue
+        # Horizontal 2-page spreads get header/folio stripping per logical half-page
+        if is_horizontal_spread(res.lines, res.width, res.height):
+            l_half, r_half = split_horizontal_spread_lines(res.lines, res.width)
+            half_w = res.width * 0.5
+            kept_l: list[LineBox] = []
+            kept_r: list[LineBox] = []
+            hdr_parts: list[str] = []
+            folio: int | None = None
+            for side_idx, (h_lines, bucket) in enumerate(((l_half, kept_l), (r_half, kept_r))):
+                h_fs = [ln.font_size for ln in h_lines if ln.font_size > 0 and 0.10 * res.height <= 0.5 * (ln.y0 + ln.y1) <= 0.90 * res.height]
+                h_med_fs = float(np.median(h_fs)) if h_fs else 0.0
+                for ln in h_lines:
+                    is_hf, f = _is_header_or_folio_line(ln, half_w, res.height, page_med_fs=h_med_fs)
+                    if is_hf:
+                        if f is not None and 1 <= f <= 2500 and folio is None:
+                            folio = f
+                        hdr_parts.append(ln.text.strip())
+                    else:
+                        if side_idx == 1:
+                            bucket.append(LineBox(
+                                x0=round(ln.x0 + half_w, 1), y0=ln.y0,
+                                x1=round(ln.x1 + half_w, 1), y1=ln.y1,
+                                text=ln.text, conf=ln.conf, block_id=ln.block_id, par_id=ln.par_id,
+                                is_italic=ln.is_italic, is_bold=ln.is_bold, font_size=ln.font_size,
+                                style_runs=ln.style_runs,
+                            ))
+                        else:
+                            bucket.append(ln)
+            raw_cleaned.append((res, " ".join(hdr_parts), folio, kept_l + kept_r))
+            continue
+
         body_lines: list[LineBox] = []
-        hdr_parts: list[str] = []
-        folio: int | None = None
+        hdr_parts = []
+        folio = None
         body_fs_vals = [
             ln.font_size for ln in res.lines
             if ln.font_size > 0 and 0.10 * res.height <= 0.5 * (ln.y0 + ln.y1) <= 0.90 * res.height
@@ -467,22 +626,16 @@ def clean_pages_and_infer_offset(
                     is_hf = True
                     f = _extract_folio_from_line(ln.text)
             if is_hf:
-                if f is not None and 1 <= f <= 2000 and folio is None:
+                if f is not None and 1 <= f <= 2500 and folio is None:
                     folio = f
                 hdr_parts.append(ln.text.strip())
             else:
                 body_lines.append(ln)
         if folio is not None:
-            diff = pno - folio
-            if -40 <= diff <= 200:
-                offset_votes[diff] += 1
+            folio_pairs.append((pno, folio))
         raw_cleaned.append((res, " ".join(hdr_parts), folio, body_lines))
 
-    offset: int | None = None
-    if offset_votes:
-        best_diff, best_cnt = offset_votes.most_common(1)[0]
-        if best_cnt >= 5:
-            offset = best_diff
+    offset = compute_consensus_folio_offset(folio_pairs, max_abs_offset=30)
 
     # Build confident monotonic folio anchors for piecewise printed-page resolution
     # (prevents single-global-offset drift when blank or missing leaves were skipped!)
@@ -521,16 +674,25 @@ def clean_pages_and_infer_offset(
                 if inferred >= 1:
                     printed = inferred
 
-        gutter = detect_column_gutter(body_lines, res.width, res.height) if (is_two_col_book or len(body_lines) >= 24) else None
-        all_paras: list[CleanParagraph] = []
-        all_fns: list[CleanParagraph] = []
+        # Handle facing 2-page horizontal spreads by processing left half then right half cleanly
+        def _process_single_page_region(reg_lines: list[LineBox], reg_w: float, reg_h: float, allow_2col: bool) -> tuple[int, list[CleanParagraph], list[CleanParagraph]]:
+            gutter_r = detect_column_gutter(reg_lines, reg_w, reg_h) if (allow_2col or len(reg_lines) >= 24) else None
+            r_paras: list[CleanParagraph] = []
+            r_fns: list[CleanParagraph] = []
+            if gutter_r is None:
+                c_b, c_f = _split_column_footnotes(reg_lines, reg_h)
+                r_paras.extend(_join_lines_into_paragraphs(c_b, normalizer, pno, printed))
+                for fp in _join_lines_into_paragraphs(c_f, normalizer, pno, printed):
+                    m = re.match(r"^(\d{1,3})[.)]?\s+(.*)$", fp.text)
+                    fp.kind = "footnote"
+                    fp.footnote_num = m.group(1) if m else None
+                    fp.text = m.group(2) if m else fp.text
+                    r_fns.append(fp)
+                return 1, r_paras, r_fns
 
-        if gutter is not None:
-            cols = 2
-            med_h = float(np.median([max(4.0, ln.y1 - ln.y0) for ln in body_lines])) if body_lines else 12.0
-            # Detect where true side-by-side 2-column content begins (handles journal page 1 with title/authors above 2-col body)
-            l_cand = [ln for ln in body_lines if ln.x1 <= gutter + 0.03 * res.width and (ln.x1 - ln.x0) < 0.52 * res.width]
-            r_cand = [ln for ln in body_lines if ln.x0 >= gutter - 0.03 * res.width and (ln.x1 - ln.x0) < 0.52 * res.width]
+            med_h = float(np.median([max(4.0, ln.y1 - ln.y0) for ln in reg_lines])) if reg_lines else 12.0
+            l_cand = [ln for ln in reg_lines if ln.x1 <= gutter_r + 0.03 * reg_w and (ln.x1 - ln.x0) < 0.52 * reg_w]
+            r_cand = [ln for ln in reg_lines if ln.x0 >= gutter_r - 0.03 * reg_w and (ln.x1 - ln.x0) < 0.52 * reg_w]
             paired_ys = sorted(
                 min(l.y0, r.y0)
                 for l in l_cand
@@ -538,45 +700,64 @@ def clean_pages_and_infer_offset(
                 if abs(l.y0 - r.y0) <= max(2.2 * med_h, 18.0)
             )
             two_col_start_y = paired_ys[0] if paired_ys else 0.0
-            top_full = [
-                ln for ln in body_lines
-                if (
-                    (two_col_start_y > 0.12 * res.height and ln.y1 <= two_col_start_y - 0.3 * med_h)
-                    or ((ln.x1 - ln.x0) >= 0.42 * res.width and ln.x0 < gutter < ln.x1 and ln.y0 < 0.30 * res.height)
-                )
-            ]
+            # Only pull `top_full` lines when there is a genuine wide/spanning line above the 2-column zone
+            # (prevents splitting narrow column-1 lines sitting beside an inset figure, e.g. `me-` / `canismos`!).
+            has_wide_above = any(
+                (ln.x1 - ln.x0) >= 0.50 * reg_w and ln.x0 < gutter_r < ln.x1
+                for ln in reg_lines
+                if two_col_start_y > 0 and ln.y1 <= two_col_start_y
+            )
+            if has_wide_above:
+                top_full = [
+                    ln for ln in reg_lines
+                    if (
+                        (two_col_start_y > 0.12 * reg_h and ln.y1 <= two_col_start_y - 0.3 * med_h)
+                        or ((ln.x1 - ln.x0) >= 0.42 * reg_w and ln.x0 < gutter_r < ln.x1 and ln.y0 < 0.30 * reg_h)
+                    )
+                ]
+            else:
+                top_full = [
+                    ln for ln in reg_lines
+                    if (ln.x1 - ln.x0) >= 0.46 * reg_w and ln.x0 < gutter_r < ln.x1 and ln.y0 < 0.30 * reg_h
+                ]
             top_ids = {id(ln) for ln in top_full}
-            rest = [ln for ln in body_lines if id(ln) not in top_ids]
-            if top_full:
-                all_paras.extend(_join_lines_into_paragraphs(top_full, normalizer, pno, printed))
-            left_col = [ln for ln in rest if 0.5 * (ln.x0 + ln.x1) < gutter]
-            right_col = [ln for ln in rest if 0.5 * (ln.x0 + ln.x1) >= gutter]
+            rest = [ln for ln in reg_lines if id(ln) not in top_ids]
+            top_paras = _join_lines_into_paragraphs(top_full, normalizer, pno, printed) if top_full else []
+            left_col = [ln for ln in rest if 0.5 * (ln.x0 + ln.x1) < gutter_r]
+            right_col = [ln for ln in rest if 0.5 * (ln.x0 + ln.x1) >= gutter_r]
             col_bodies: list[list[CleanParagraph]] = []
             for col in (left_col, right_col):
-                c_body, c_fn = _split_column_footnotes(col, res.height)
+                c_body, c_fn = _split_column_footnotes(col, reg_h)
                 col_bodies.append(_join_lines_into_paragraphs(c_body, normalizer, pno, printed))
                 for fp in _join_lines_into_paragraphs(c_fn, normalizer, pno, printed):
-                    m = re.match(r"^(\d{1,3})\s+(.*)$", fp.text)
+                    m = re.match(r"^(\d{1,3})[.)]?\s+(.*)$", fp.text)
                     fp.kind = "footnote"
                     fp.footnote_num = m.group(1) if m else None
                     fp.text = m.group(2) if m else fp.text
-                    all_fns.append(fp)
-            # Cross-column stitch (e.g. `comenza-` at bottom of col 1 + `mos` at top of col 2)
+                    r_fns.append(fp)
+            # Stitch hyphenated top_full -> left_col and left_col -> right_col cleanly
+            if top_paras and col_bodies[0]:
+                if _stitch_two_paragraphs(top_paras[-1], col_bodies[0][0], normalizer):
+                    col_bodies[0].pop(0)
             if col_bodies[0] and col_bodies[1]:
                 if _stitch_two_paragraphs(col_bodies[0][-1], col_bodies[1][0], normalizer):
                     col_bodies[1].pop(0)
-            all_paras.extend(col_bodies[0])
-            all_paras.extend(col_bodies[1])
+            r_paras.extend(top_paras)
+            r_paras.extend(col_bodies[0])
+            r_paras.extend(col_bodies[1])
+            return 2, r_paras, r_fns
+
+        if is_horizontal_spread(body_lines, res.width, res.height):
+            l_half, r_half = split_horizontal_spread_lines(body_lines, res.width)
+            half_w = res.width * 0.5
+            _cl, lp, lf = _process_single_page_region(l_half, half_w, res.height, is_two_col_book)
+            _cr, rp, rf = _process_single_page_region(r_half, half_w, res.height, is_two_col_book)
+            # Restore right-half paragraph x coords only minimally not needed — reading order is strictly L then R
+            cols = 2
+            all_paras = lp + rp
+            all_fns = lf + rf
         else:
-            cols = 1
-            c_body, c_fn = _split_column_footnotes(body_lines, res.height)
-            all_paras.extend(_join_lines_into_paragraphs(c_body, normalizer, pno, printed))
-            for fp in _join_lines_into_paragraphs(c_fn, normalizer, pno, printed):
-                m = re.match(r"^(\d{1,3})\s+(.*)$", fp.text)
-                fp.kind = "footnote"
-                fp.footnote_num = m.group(1) if m else None
-                fp.text = m.group(2) if m else fp.text
-                all_fns.append(fp)
+            cols, all_paras, all_fns = _process_single_page_region(body_lines, res.width, res.height, is_two_col_book)
 
         cleaned_pages.append(
             CleanedPage(

@@ -50,6 +50,7 @@ from .forensics import (
 from .layout import (
     CleanParagraph,
     clean_pages_and_infer_offset,
+    compute_consensus_folio_offset,
     merge_cross_page_paragraphs,
     roman_to_int,
 )
@@ -100,8 +101,12 @@ from .structure import (
     filter_junk_bookmarks,
     infer_title_from_front_pages,
     is_alphabetical_name_index_page,
+    is_half_title_or_imprint_block,
     is_junk_metadata_author,
+    is_truncated_title_string,
     parse_printed_toc,
+    sanitize_metadata_title,
+    split_cover_title_and_author,
 )
 from .validator import validate_epub
 from .vision import (
@@ -345,6 +350,7 @@ _CHROME_LABELS: dict[str, dict[str, str]] = {
         "intro": "Prólogo / Introducción",
         "text": "Texto",
         "colophon": "Datos de la edición",
+        "notes": "Notas",
     },
     "en": {
         "cover": "Cover",
@@ -360,6 +366,7 @@ _CHROME_LABELS: dict[str, dict[str, str]] = {
         "intro": "Foreword / Introduction",
         "text": "Text",
         "colophon": "Edition Details",
+        "notes": "Notes",
     },
     "pt": {
         "cover": "Capa",
@@ -375,6 +382,7 @@ _CHROME_LABELS: dict[str, dict[str, str]] = {
         "intro": "Prólogo / Introdução",
         "text": "Texto",
         "colophon": "Dados da edição",
+        "notes": "Notas",
     },
     "fr": {
         "cover": "Couverture",
@@ -390,6 +398,7 @@ _CHROME_LABELS: dict[str, dict[str, str]] = {
         "intro": "Avant-propos / Introduction",
         "text": "Texte",
         "colophon": "Mentions légales",
+        "notes": "Notes",
     },
 }
 
@@ -492,9 +501,15 @@ def _enrich_metadata_from_title_and_colophon(
     elif re.search(r"\bBarcelona\b", combined, re.I) and not meta.city:
         meta.city = "Barcelona"
 
-    # Title typo & catalog-colon normalization (collapsing line breaks on title page!)
+    # Title typo, stray-underscore cleanup & catalog-colon normalization
     if meta.title:
-        meta.title = clean_catalog_title(meta.title)
+        san_t = sanitize_metadata_title(meta.title)
+        if san_t:
+            if san_t != meta.title:
+                meta.provenance.append(f"Sanitized metadata title: '{meta.title}' -> '{san_t}'")
+            meta.title = san_t
+        else:
+            meta.title = clean_catalog_title(meta.title)
         title_flat_low = strip_accents(title_flat.lower())
         if "nueva espana" in title_flat_low and "neuva espana" in strip_accents(meta.title.lower()):
             corrected = re.sub(r"\bneuva\s+espana\b", "Nueva España", meta.title, flags=re.I)
@@ -1350,6 +1365,21 @@ def convert_reflowable_book(
                 if all(r["isbn"] != raw_d for r in meta.isbn_all):
                     meta.provenance.append(f"Flagged printed ISBN failing GS1 mod-10 checksum on pdf p.{pno}: {m_bad.group(1).strip()}")
         cover_txt = ocr_pages[1].plain_text() if 1 in ocr_pages else ""
+        # Sparse cover/title font-drop split (handles ClearScan fs=1.0 via visual bbox height)
+        for p_cov in range(1, min(6, n + 1)):
+            if p_cov not in ocr_pages or not ocr_pages[p_cov].lines:
+                continue
+            if len(ocr_pages[p_cov].lines) <= 12:
+                sp_t, sp_auths = split_cover_title_and_author(ocr_pages[p_cov].lines, ocr_pages[p_cov].height)
+                if sp_auths and not meta.authors:
+                    meta.authors.extend(sp_auths)
+                    meta.provenance.append(f"author split from sparse cover p.{p_cov}: {sp_auths}")
+                if sp_t and (not meta.title or is_truncated_title_string(meta.title) or (sp_auths and any(a.lower() in meta.title.lower() for a in sp_auths))):
+                    if len(sp_t) >= 4:
+                        meta.title = sp_t
+                        meta.provenance.append(f"title split from sparse cover p.{p_cov}: '{sp_t}'")
+                if sp_auths:
+                    break
         _enrich_metadata_from_title_and_colophon(meta, title_text, "\n".join(col_pages.values()) + "\n" + cover_txt, forensics)
 
         # Identify Chapter TOC pages and exclude Alphabetical Name Indexes!
@@ -1680,11 +1710,10 @@ def convert_reflowable_book(
                     h_norm_k = re.sub(r"[^a-z0-9]+", " ", strip_accents(h_main.lower())).strip()
                     h_num_k = _leading_chapter_num(h_main)
                     cur_num_k = _leading_chapter_num(cur_sec["title"])
-                    # Skip splitting when a body heading repeats the chapter already opened by TOC/forced_split
-                    if (
-                        (h_num_k is not None and cur_num_k is not None and h_num_k == cur_num_k and len(cur_sec["pdf_pages"]) <= 3)
-                        or (h_norm_k in seen_ch_heading_norms and len(cur_sec["pdf_pages"]) < 6)
-                    ):
+                    # Skip splitting when a body heading or matched TOC entry repeats the active/adjacent chapter
+                    same_num_active = (h_num_k is not None and cur_num_k is not None and h_num_k == cur_num_k)
+                    same_norm_near = (h_norm_k in seen_ch_heading_norms and len(cur_sec["pdf_pages"]) < 6)
+                    if same_num_active or same_norm_near:
                         cur_sec["paras"].append(para)
                         continue
                     seen_ch_heading_norms.add(h_norm_k)
@@ -1702,6 +1731,21 @@ def convert_reflowable_book(
                 cur_sec["printed_pages"].append(eff_cp_pg)
             cur_sec["pdf_pages"].append(cp.pdf_page)
         _flush_sec()
+
+        # Filter isolated half-title / publisher-imprint blocks from `ch_001` opening prose
+        if sec_list and not standalone_doc_r:
+            filtered_p0: list[CleanParagraph] = []
+            for p_idx, p0 in enumerate(sec_list[0]["paras"]):
+                if (
+                    p0.kind == "p"
+                    and (p0.pdf_page or 0) <= 5
+                    and len(filtered_p0) <= 3
+                    and (is_half_title_or_imprint_block(p0.text) or (p_idx == 0 and any(p0.text.strip().lower() == a.lower() for a in meta.authors)))
+                ):
+                    continue
+                filtered_p0.append(p0)
+            if filtered_p0:
+                sec_list[0]["paras"] = filtered_p0
 
         if sec_list and sec_list[0]["title"] == "Inicio":
             sec_list[0]["title"] = meta.title if standalone_doc_r else _lbl(meta.language, "intro")
@@ -1909,6 +1953,20 @@ def convert_hybrid_illustrated_book(
         meta = extract_metadata_cascade(forensics, doc, back_lines, front_texts, colophon_texts, normalizer)
         meta.language = doc_lang
         title_text = "\n".join(ocr_res[p].plain_text() for p in sorted(ocr_res) if 1 <= p <= 11 and len(ocr_res[p].plain_text()) <= 850)
+        for p_cov in range(1, min(6, n + 1)):
+            if p_cov not in ocr_res or not ocr_res[p_cov].lines:
+                continue
+            if len(ocr_res[p_cov].lines) <= 12:
+                sp_t, sp_auths = split_cover_title_and_author(ocr_res[p_cov].lines, ocr_res[p_cov].height)
+                if sp_auths and not meta.authors:
+                    meta.authors.extend(sp_auths)
+                    meta.provenance.append(f"author split from sparse cover p.{p_cov}: {sp_auths}")
+                if sp_t and (not meta.title or is_truncated_title_string(meta.title) or (sp_auths and any(a.lower() in meta.title.lower() for a in sp_auths))):
+                    if len(sp_t) >= 4:
+                        meta.title = sp_t
+                        meta.provenance.append(f"title split from sparse cover p.{p_cov}: '{sp_t}'")
+                if sp_auths:
+                    break
         _enrich_metadata_from_title_and_colophon(meta, title_text, "\n".join(colophon_texts.values()), forensics)
 
         toc_pages_info: list[tuple[int, list[LineBox], float]] = []
@@ -1924,8 +1982,9 @@ def convert_hybrid_illustrated_book(
                 toc_pages_info.append((p, ocr_res[p].lines, ocr_res[p].width))
                 toc_heights[p] = ocr_res[p].height
 
-        offset_votes = []
-        for i in range(16, min(n - 2, 100)):
+        folio_sample_pairs: list[tuple[int, int]] = []
+        scan_step = max(1, (n - 18) // 160) if n > 180 else 1
+        for i in range(16, max(16, n - 2), scan_step):
             page = doc[i]
             try:
                 tp = page.get_textpage()
@@ -1936,13 +1995,13 @@ def convert_hybrid_illustrated_book(
             finally:
                 page.close()
             m = re.search(
-                r"(?:^|\n)(\d{1,3})\s+(?:M[eé]xico|Introducci[oó]n|Presentaci[oó]n|La\s+Revoluci[oó]n)|(?:^|\n)(\d{1,3})\s*$",
+                r"(?:^|\n)(\d{1,4})\s+[A-ZÁÉÍÓÚÜÑ]|(?:^|\n)(\d{1,4})\s*$",
                 txt[:200],
             )
             if m:
                 f = int(m.group(1) or m.group(2))
-                if 1 <= f <= n + 40 and -40 <= (i + 1 - f) <= 200:
-                    offset_votes.append((i + 1) - f)
+                if 1 <= f <= n + 40 and -30 <= (i + 1 - f) <= 30:
+                    folio_sample_pairs.append((i + 1, f))
         is_two_col_book = forensics.archetype == "text_reflowable_2col"
         p1_has_body = bool(
             forensics.pages
@@ -1955,7 +2014,8 @@ def convert_hybrid_illustrated_book(
             or p1_has_body
             or (forensics.archetype in ("text_reflowable_1col", "text_reflowable_2col") and born_dig_frac >= 0.80)
         )
-        offset = max(set(offset_votes), key=offset_votes.count) if offset_votes else (0 if is_text_article else 2)
+        cons_off = compute_consensus_folio_offset(folio_sample_pairs, max_abs_offset=30)
+        offset = cons_off if cons_off is not None else (0 if is_text_article else 2)
         toc_entries = parse_printed_toc(toc_pages_info, normalizer, offset=offset, page_heights_by_page=toc_heights)
         bookmarks_used = 0
         if not toc_entries:
@@ -2201,25 +2261,70 @@ def convert_hybrid_illustrated_book(
             if ev:
                 recovery_events.append(ev)
 
-        # Convert HybridPageResults into PageTextResult map for unified layout/column cleaning
+        # Extract caption lines overlapping `raw_caption_boxes` BEFORE column/prose assembly
+        # so figure captions attach to their figures and NEVER fuse into adjacent column-end hyphens!
         from .ocr import PageTextResult
 
         ocr_map: dict[int, PageTextResult] = {}
         for pno, hres in hybrid_pages.items():
+            prose_lines = list(hres.lines)
+            if hres.raw_caption_boxes and hres.figures and hres.img_w > 0 and hres.img_h > 0:
+                sx_c = hres.width_pt / float(hres.img_w)
+                sy_c = hres.height_pt / float(hres.img_h)
+                scaled_caps = [
+                    [cb[0] * sx_c - 4.0, cb[1] * sy_c - 3.0, cb[2] * sx_c + 4.0, cb[3] * sy_c + 3.0]
+                    for cb in hres.raw_caption_boxes
+                    if len(cb) == 4
+                ]
+                kept_prose: list[LineBox] = []
+                cap_hits_by_idx: dict[int, list[LineBox]] = {}
+                for ln in hres.lines:
+                    lxc = 0.5 * (ln.x0 + ln.x1)
+                    lyc = 0.5 * (ln.y0 + ln.y1)
+                    matched_ci: int | None = None
+                    for ci, (cx0, cy0, cx1, cy1) in enumerate(scaled_caps):
+                        if cx0 <= lxc <= cx1 and cy0 <= lyc <= cy1:
+                            matched_ci = ci
+                            break
+                    if matched_ci is not None:
+                        cap_hits_by_idx.setdefault(matched_ci, []).append(ln)
+                    else:
+                        kept_prose.append(ln)
+                if cap_hits_by_idx:
+                    prose_lines = kept_prose
+                    for ci, c_lns in sorted(cap_hits_by_idx.items()):
+                        c_lns.sort(key=lambda x: (x.y0, x.x0))
+                        c_txt = re.sub(r"\s+", " ", " ".join(x.text.strip() for x in c_lns)).strip()
+                        c_txt = re.sub(r"(\w)-\s+(\w)", r"\1\2", c_txt)
+                        if len(c_txt) < 6:
+                            continue
+                        cb_cx0, cb_cy0, cb_cx1, cb_cy1 = scaled_caps[ci]
+                        cb_xc = 0.5 * (cb_cx0 + cb_cx1)
+                        cb_yc = 0.5 * (cb_cy0 + cb_cy1)
+                        # Attach to nearest figure on the same page
+                        best_fg = min(
+                            hres.figures,
+                            key=lambda fg: abs(0.5 * (fg.bbox_px[0] + fg.bbox_px[2]) * sx_c - cb_xc)
+                            + abs(0.5 * (fg.bbox_px[1] + fg.bbox_px[3]) * sy_c - cb_yc),
+                        )
+                        if not best_fg.caption:
+                            best_fg.caption = c_txt
+                        elif c_txt not in best_fg.caption:
+                            best_fg.caption = f"{best_fg.caption} {c_txt}"
             ocr_map[pno] = PageTextResult(
                 pdf_page=pno,
                 width=hres.width_pt,
                 height=hres.height_pt,
                 source="hybrid_masked_tesseract",
-                score_selected=0.95 if hres.lines else 0.0,
+                score_selected=0.95 if prose_lines else 0.0,
                 score_embedded=0.0,
-                score_tesseract=0.95 if hres.lines else 0.0,
+                score_tesseract=0.95 if prose_lines else 0.0,
                 deskew_angle=0.0,
                 rotated_cw=0,
-                lines=hres.lines,
+                lines=prose_lines,
             )
         cleaned_list, inferred_off = clean_pages_and_infer_offset(ocr_map, normalizer, is_two_col_book=is_two_col_book)
-        if inferred_off is not None and abs(inferred_off - offset) <= 2:
+        if inferred_off is not None and abs(inferred_off) <= 30:
             offset = inferred_off
         cleaned_by_pno = {cp.pdf_page: cp for cp in cleaned_list}
 
@@ -2359,8 +2464,16 @@ def convert_hybrid_illustrated_book(
                     ):
                         split_title = paras_tmp[0].text.strip()
                 if split_title:
-                    sections.append(cur)
-                    cur = {"title": split_title, "pages": []}
+                    h_num_s = _leading_chapter_num(split_title)
+                    cur_num_s = _leading_chapter_num(cur["title"])
+                    s_norm = re.sub(r"[^a-z0-9]+", " ", strip_accents(split_title.lower())).strip()
+                    c_norm = re.sub(r"[^a-z0-9]+", " ", strip_accents(cur["title"].lower())).strip()
+                    if not (
+                        (h_num_s is not None and cur_num_s is not None and h_num_s == cur_num_s)
+                        or (s_norm == c_norm and len(cur["pages"]) <= 2)
+                    ):
+                        sections.append(cur)
+                        cur = {"title": split_title, "pages": []}
                 cur["pages"].append(pno)
             if cur["pages"]:
                 sections.append(cur)
@@ -2542,7 +2655,7 @@ def convert_hybrid_illustrated_book(
                             aid = f"hyb-fig-{fig_counter:03d}"
                             href = f"images/{fg.filename}"
                             assets.append(EpubAsset(id=aid, href=href, media_type="image/jpeg", data=fpath.read_bytes()))
-                            cap = f"Figura {fig_counter} (p. {printed_pg})."
+                            cap = fg.caption.strip() if fg.caption and fg.caption.strip() else f"Figura {fig_counter} (p. {printed_pg})."
                             tag_pb_in = pb if not emitted_pb else ""
                             if tag_pb_in:
                                 emitted_pb = True
@@ -2621,6 +2734,8 @@ def convert_hybrid_illustrated_book(
                         if is_short_caption_only and f_i == 0 and body_text:
                             cap = body_text
                             total_body_words += len(body_text.split())
+                        elif fg.caption and fg.caption.strip():
+                            cap = fg.caption.strip()
                         elif fg.is_panorama:
                             cap = f"Figura {fig_counter}. Lámina panorámica (pp. {fg.pdf_pages[0]}–{fg.pdf_pages[1]})."
                         else:
@@ -2636,6 +2751,32 @@ def convert_hybrid_illustrated_book(
                         )
                 elif pb and not emitted_pb:
                     parts.append(f'    <p class="first">{pb}</p>')
+
+            # Wire isolated numbered & unnumbered bottom footnotes (`cp.footnotes`) into hybrid mode!
+            sec_fns: list[CleanParagraph] = []
+            for pno_fn in sec["pages"]:
+                cp_fn = cleaned_by_pno.get(pno_fn)
+                if cp_fn and cp_fn.footnotes:
+                    sec_fns.extend(cp_fn.footnotes)
+            if sec_fns:
+                parts.append('    <section class="footnotes" epub:type="footnotes">')
+                parts.append(f"      <h2>{_esc(_lbl(meta.language, 'notes'))}</h2>")
+                seen_hyb_fn_ids: set[str] = set()
+                for fn_i, fn in enumerate(sec_fns, start=1):
+                    lbl_fn = fn.footnote_num or str(fn_i)
+                    base_fid = f"fn-{fn.pdf_page}-{lbl_fn}"
+                    fid = base_fid
+                    dup_n = 2
+                    while fid in seen_hyb_fn_ids:
+                        fid = f"{base_fid}-{dup_n}"
+                        dup_n += 1
+                    seen_hyb_fn_ids.add(fid)
+                    prefix = f"<strong>{_esc(fn.footnote_num)}.</strong> " if fn.footnote_num else ""
+                    parts.append(
+                        f'      <aside class="footnote" id="{_esc(fid)}" epub:type="footnote">'
+                        f"<p>{prefix}{_esc(fn.text)}</p></aside>"
+                    )
+                parts.append("    </section>")
 
             body_html = "\n".join(parts)
             chapters.append(EpubChapter(id=f"ch-{s_idx:03d}", filename=fname, title=sec["title"], body_html=body_html))

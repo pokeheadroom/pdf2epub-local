@@ -445,61 +445,191 @@ def _join_segment_boxes(seg: list[RawWordBox], avg_h: float, fragmented_row: boo
     return re.sub(r"\s+", " ", " ".join(parts)).strip()
 
 
-def group_words_into_lines(words: list[RawWordBox]) -> list[RawLineBox]:
-    """Cluster top-left-origin word boxes into reading-order horizontal lines.
+def _detect_word_column_gutter(
+    words: list[RawWordBox],
+    med_h: float,
+) -> float | None:
+    """Detect a persistent vertical whitespace gutter dividing two side-by-side columns."""
+    if len(words) < 20:
+        return None
+    x_min = min(wd.x0 for wd in words)
+    x_max = max(wd.x1 for wd in words)
+    span = x_max - x_min
+    if span < 180.0:
+        return None
+    n_bins = 120
+    occ = [0] * n_bins
+    # Ignore very wide spanning words (titles, headers) when locating the column gutter
+    for wd in words:
+        ww = wd.x1 - wd.x0
+        if ww >= span * 0.46:
+            continue
+        b0 = max(0, min(n_bins - 1, int((wd.x0 - x_min) / span * n_bins)))
+        b1 = max(b0 + 1, min(n_bins, int((wd.x1 - x_min) / span * n_bins) + 1))
+        for bi in range(b0, b1):
+            occ[bi] += 1
+    lo_b = int(n_bins * 0.34)
+    hi_b = int(n_bins * 0.66)
+    left_avg = sum(occ[int(n_bins * 0.10) : int(n_bins * 0.34)]) / max(1, int(n_bins * 0.24))
+    right_avg = sum(occ[int(n_bins * 0.66) : int(n_bins * 0.90)]) / max(1, int(n_bins * 0.24))
+    if left_avg < 1.5 or right_avg < 1.5:
+        return None
+    max_gutter_occ = max(1, int(0.10 * min(left_avg, right_avg)))
+    # Find widest contiguous low-density valley in [34%, 66%]
+    best_len = 0
+    best_start = -1
+    cur_start = -1
+    for bi in range(lo_b, hi_b):
+        if occ[bi] <= max_gutter_occ:
+            if cur_start < 0:
+                cur_start = bi
+        else:
+            if cur_start >= 0 and (bi - cur_start) > best_len:
+                best_len = bi - cur_start
+                best_start = cur_start
+            cur_start = -1
+    if cur_start >= 0 and (hi_b - cur_start) > best_len:
+        best_len = hi_b - cur_start
+        best_start = cur_start
+    valley_w = (best_len / float(n_bins)) * span
+    if best_start < 0 or valley_w < max(16.0, med_h * 1.8):
+        return None
+    # Verify words actually sit on both sides of the gutter
+    gutter_x = x_min + ((best_start + 0.5 * best_len) / float(n_bins)) * span
+    left_cnt = sum(1 for wd in words if wd.x1 <= gutter_x + 2.0)
+    right_cnt = sum(1 for wd in words if wd.x0 >= gutter_x - 2.0)
+    if left_cnt < 8 or right_cnt < 8:
+        return None
+    return gutter_x
 
-    Deduplicates kerning-overlapping duplicate glyph boxes and performs gap-aware joining
-    when a caller supplies per-character `RawWordBox`es.
-    """
+
+def _cluster_column_words_into_lines(
+    words: list[RawWordBox],
+    med_h: float,
+    *,
+    is_col_scoped: bool = False,
+) -> list[list[RawWordBox]]:
+    """Cluster words into visual lines using `~0.35x` median line-height tolerance, sorted left-to-right."""
     if not words:
         return []
     ordered = sorted(words, key=lambda wd: (0.5 * (wd.y0 + wd.y1), wd.x0))
     rows: list[list[RawWordBox]] = []
+    # Vertical tolerance tuned to ~0.38x median line height (handles justified baseline jitter without mixing rows)
+    v_tol = max(2.8, med_h * 0.38)
     for wd in ordered:
         yc = 0.5 * (wd.y0 + wd.y1)
         if not rows:
             rows.append([wd])
             continue
         prev_row = rows[-1]
-        prev_yc = sum(0.5 * (x.y0 + x.y1) for x in prev_row) / len(prev_row)
-        ref_h = max(4.0, sum(max(2.0, x.y1 - x.y0) for x in prev_row) / len(prev_row))
+        ycs = sorted(0.5 * (x.y0 + x.y1) for x in prev_row)
+        prev_yc = ycs[len(ycs) // 2]
         row_y0 = min(x.y0 for x in prev_row)
         row_y1 = max(x.y1 for x in prev_row)
+        wd_h = max(2.0, wd.y1 - wd.y0)
         inside_row_band = (
             (wd.y0 >= row_y0 - 2.0 and wd.y1 <= row_y1 + 2.0)
-            and (len(wd.text.strip()) <= 2 or (wd.y1 - wd.y0) < ref_h * 0.6)
+            and (len(wd.text.strip()) <= 2 or wd_h < med_h * 0.72)
         ) or (
             (row_y0 >= wd.y0 - 2.0 and row_y1 <= wd.y1 + 2.0)
             and all(len(x.text.strip()) <= 2 for x in prev_row)
         )
-        if abs(yc - prev_yc) <= ref_h * 0.55 or inside_row_band:
+        # Allow slightly larger baseline jitter for short ascender-less words (`para`, `sus`, `e`) inside the same line
+        short_word_band = (wd_h < med_h * 0.78) and (abs(yc - prev_yc) <= med_h * 0.52)
+        if abs(yc - prev_yc) <= v_tol or inside_row_band or short_word_band:
             prev_row.append(wd)
         else:
             rows.append([wd])
 
-    lines: list[RawLineBox] = []
-    for row_idx, row in enumerate(rows):
-        row = _dedup_overlapping_word_boxes(row)
+    out_segs: list[list[RawWordBox]] = []
+    for row in rows:
+        # Sort strictly left-to-right by x0 BEFORE evaluating horizontal splits
+        row = _dedup_overlapping_word_boxes(sorted(row, key=lambda wd: (wd.x0, wd.y0)))
         if not row:
             continue
-        # Split clearly separated horizontal columns on the same baseline (gutter >= 16pt or 2.4x line height)
-        avg_h = max(4.0, sum(max(2.0, wd.y1 - wd.y0) for wd in row) / len(row))
-        gap_thr = max(16.0, avg_h * 2.4)
-        single_alpha_frac = sum(1 for wd in row if len(wd.text.strip()) <= 2 and wd.text.strip().isalpha()) / len(row)
-        fragmented_row = len(row) >= 5 and single_alpha_frac >= 0.55
+        # Within a pre-partitioned column, justified word-stretch gaps (16..38pt) must NOT split a line!
+        # Only split on true extreme gaps (multi-column tables / far margin badges).
+        gap_thr = max(48.0, med_h * 5.0) if is_col_scoped else max(18.0, med_h * 2.4)
         segments: list[list[RawWordBox]] = [[row[0]]]
         for wd in row[1:]:
-            if wd.x0 - segments[-1][-1].x1 > gap_thr:
+            prev_wd = segments[-1][-1]
+            gap = wd.x0 - prev_wd.x1
+            is_outer_folio = (
+                is_col_scoped
+                and gap >= max(16.0, med_h * 1.8)
+                and wd.text.strip().isdigit()
+                and len(wd.text.strip()) <= 4
+                and wd is row[-1]
+            )
+            if gap > gap_thr or is_outer_folio:
                 segments.append([wd])
             else:
                 segments[-1].append(wd)
-        # Re-merge full-justified single-column word bursts (e.g. 4 single words stretched ~19pt apart)
+        # Merge single-word justified bursts if they span <= column width with even spacing
         if len(segments) >= 3 and all(len(s) == 1 for s in segments):
             gaps = [segments[k + 1][0].x0 - segments[k][-1].x1 for k in range(len(segments) - 1)]
             span_w = segments[-1][-1].x1 - segments[0][0].x0
-            if max(gaps) <= max(28.0, avg_h * 3.4) and max(gaps) <= min(gaps) * 1.9 + 6.0 and span_w <= 280.0:
+            if max(gaps) <= max(36.0, med_h * 4.2) and max(gaps) <= min(gaps) * 2.1 + 8.0 and span_w <= 300.0:
                 segments = [[wd for s in segments for wd in s]]
-        for seg_idx, seg in enumerate(segments):
+        out_segs.extend(segments)
+    return out_segs
+
+
+def group_words_into_lines(words: list[RawWordBox]) -> list[RawLineBox]:
+    """Cluster top-left-origin word boxes into column-scoped, left-to-right horizontal lines.
+
+    1. Estimates robust median line height (immune to short ascender-less words like `sus`/`e`).
+    2. Detects persistent vertical column gutters and partitions words by column boundary FIRST
+       so justified word-stretch inside column 1 never collides with column 2 or sorts out of order.
+    3. Clusters tokens per column using `~0.38x` median line-height tolerance and sorts strictly
+       left-to-right by `x0` before evaluating horizontal splits or paragraph breaks.
+    """
+    if not words:
+        return []
+    alpha_heights = sorted(max(2.0, wd.y1 - wd.y0) for wd in words if any(c.isalpha() for c in wd.text))
+    all_heights = alpha_heights if alpha_heights else sorted(max(2.0, wd.y1 - wd.y0) for wd in words)
+    # Use 60th percentile so tall lowercase/uppercase words reflect true body line height (not `sus`/`e`)
+    med_h = max(5.0, float(all_heights[min(len(all_heights) - 1, int(len(all_heights) * 0.6))]))
+
+    gutter_x = _detect_word_column_gutter(words, med_h)
+    raw_segments: list[tuple[int, list[RawWordBox]]] = []
+    if gutter_x is not None:
+        # First detect horizontal visual rows that clearly span across the gutter (titles/abstracts/headers)
+        all_rows_tmp = _cluster_column_words_into_lines(words, med_h, is_col_scoped=False)
+        spanning_ids: set[int] = set()
+        for seg in all_rows_tmp:
+            sx0 = min(w.x0 for w in seg)
+            sx1 = max(w.x1 for w in seg)
+            if sx0 < gutter_x - 8.0 and sx1 > gutter_x + 8.0:
+                for w in seg:
+                    spanning_ids.add(id(w))
+        # Also include standalone top-band lines when above the first 2-column row
+        left_pool = [w for w in words if id(w) not in spanning_ids and 0.5 * (w.x0 + w.x1) < gutter_x]
+        right_pool = [w for w in words if id(w) not in spanning_ids and 0.5 * (w.x0 + w.x1) >= gutter_x]
+        span_pool = [w for w in words if id(w) in spanning_ids]
+        for s in _cluster_column_words_into_lines(span_pool, med_h, is_col_scoped=False):
+            raw_segments.append((0, s))
+        for s in _cluster_column_words_into_lines(left_pool, med_h, is_col_scoped=True):
+            raw_segments.append((1, s))
+        for s in _cluster_column_words_into_lines(right_pool, med_h, is_col_scoped=True):
+            raw_segments.append((2, s))
+    else:
+        for s in _cluster_column_words_into_lines(words, med_h, is_col_scoped=False):
+            raw_segments.append((0, s))
+
+    # Order lines by top-to-bottom row band, then column index, then x0
+    raw_segments.sort(key=lambda item: (round(min(w.y0 for w in item[1]) / max(2.5, med_h * 0.35)), item[0], min(w.x0 for w in item[1])))
+
+    lines: list[RawLineBox] = []
+    for row_idx, (seg_col, seg) in enumerate(raw_segments):
+        if not seg:
+            continue
+        seg = sorted(seg, key=lambda wd: (wd.x0, wd.y0))
+        avg_h = max(4.0, sum(max(2.0, wd.y1 - wd.y0) for wd in seg) / len(seg))
+        single_alpha_frac = sum(1 for wd in seg if len(wd.text.strip()) <= 2 and wd.text.strip().isalpha()) / len(seg)
+        fragmented_row = len(seg) >= 5 and single_alpha_frac >= 0.55
+        if True:
+            seg_idx = seg_col
             txt = _join_segment_boxes(seg, avg_h, fragmented_row)
             if not txt:
                 continue

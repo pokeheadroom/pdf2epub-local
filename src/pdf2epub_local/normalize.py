@@ -211,8 +211,8 @@ def tesseract_lang_for_iso(iso_lang: str, tessdata_dir: Path | None = None) -> s
         from .bootstrap import get_default_toolset_dir
 
         cand_dirs.append(get_default_toolset_dir() / "tessdata")
-    except Exception:
-        pass
+    except ImportError:
+        cand_dirs = cand_dirs
     for sys_d in (
         Path(r"C:\Program Files\Tesseract-OCR\tessdata"),
         Path("/usr/share/tesseract-ocr/5/tessdata"),

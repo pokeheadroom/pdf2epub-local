@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 import pytesseract
 
+from .diagnostics import record_pipeline_error
 from .normalize import SpanishNormalizer, is_plausible_caption, strip_accents
 from .vision import (
     dewarp_polynomial_baselines,
@@ -187,8 +188,8 @@ def recover_problem_region(
             txt, conf = _run_tesseract_scored(img, lang=lang, config=cfg)
             sc = scorer(txt, conf) if scorer else score_text_candidate(txt, conf, normalizer)
             cands.append(RecoveryCandidate(recipe=nm, text=txt, mean_conf=round(conf, 1), score=sc))
-        except Exception:
-            continue
+        except Exception as exc:
+            record_pipeline_error("recovery", f"recipe_{nm}_failed", exc, level="warn")
 
     if not cands:
         empty = RecoveryCandidate(recipe="none", text="", mean_conf=0.0, score=0.0)
@@ -233,7 +234,8 @@ def resolve_plate_orientation_dual_angle(
         for st in strips:
             try:
                 txt, conf = _run_tesseract_scored(st, lang=lang, config="--psm 6 --oem 1")
-            except Exception:
+            except Exception as exc:
+                record_pipeline_error("recovery", f"plate_angle_{ang}_failed", exc, level="warn")
                 continue
             txt_clean = re.sub(r"\s+", " ", txt).strip()[:180]
             if not is_plausible_caption(txt_clean, normalizer, min_dict_hit=0.55):
@@ -333,8 +335,8 @@ def recover_toc_page_lines(
             sc, cf = _score_lines(nd_lines)
             if sc > best_sc + 0.015:
                 best_recipe, best_sc, best_conf, best_lines = "dotted_leader_mask+tesseract", sc, cf, nd_lines
-    except Exception:
-        pass
+    except Exception as exc:
+        record_pipeline_error("recovery", "toc_dotted_leader_mask_failed", exc, level="warn", extra={"pdf_page": pdf_page})
 
     # Stage 2: cross-family escalation -> RapidOCR Latin PP-OCRv5
     eng = rapidocr_engine if rapidocr_engine is not None else get_optional_rapidocr()
@@ -795,7 +797,8 @@ def detect_superscript_callouts_in_page(
             if 1 <= len(best_d) <= 3 and best_c >= min_conf:
                 return best_d
             return ""
-        except Exception:
+        except Exception as exc:
+            record_pipeline_error("recovery", "superscript_crop_ocr_failed", exc, level="warn")
             return ""
 
     remaining = set(missing_fn_nums)

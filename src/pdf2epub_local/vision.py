@@ -18,6 +18,7 @@ import numpy as np
 import zxingcpp
 from PIL import Image
 
+from .diagnostics import record_pipeline_error
 from .pdf_backend import render_page_rgb_from_doc
 
 
@@ -199,8 +200,8 @@ def detect_orientation_osd(gray: np.ndarray, tessdata_dir: Path | None = None) -
             m = re.search(r"Rotate:\s*(\d+)", (proc.stdout or "") + "\n" + (proc.stderr or ""))
             if m:
                 return int(m.group(1)) % 360
-    except Exception:
-        pass
+    except Exception as exc:
+        record_pipeline_error("vision", "osd_orientation_failed", exc, level="warn")
     return 0
 
 
@@ -256,8 +257,8 @@ def extract_barcodes(rgb: np.ndarray) -> list[dict[str, Any]]:
                 "text": res.text,
                 "bbox": [int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))],
             })
-    except Exception:
-        pass
+    except Exception as exc:
+        record_pipeline_error("vision", "barcode_decode_failed", exc, level="warn")
     return out
 
 

@@ -25,6 +25,15 @@ from typing import Any
 import cv2
 import pytesseract
 
+from .diagnostics import (
+    build_cache_fingerprint,
+    load_jsonl_cache_records,
+    record_pipeline_error,
+    redact_local_paths,
+    reset_active_error_log_dir,
+    set_active_error_log_dir,
+    validate_or_reset_cache,
+)
 from .epub_builder import (
     EpubAsset,
     EpubChapter,
@@ -967,6 +976,7 @@ def convert_visual_photo_book(
     bleed_strength: str = "soft",
     epubcheck_jar: Path | None = None,
     tessdata_dir: Path | None = None,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     """Fixed-Layout EPUB3 preserving exact book spread parity + parallel rendering."""
     t0 = time.time()
@@ -998,6 +1008,7 @@ def convert_visual_photo_book(
             do_deskew=False,
             bleed_strength=bleed_strength,
             tessdata_dir=tessdata_dir,
+            use_cache=use_cache,
         )
 
         cover_info = save_cover_image(doc, work_dir / "cover.jpg", page_index=0, max_width=1280, jpeg_quality=86)
@@ -1166,6 +1177,7 @@ def convert_reflowable_book(
     workers: int | None = None,
     do_dewarp: bool = False,
     bleed_strength: str = "soft",
+    use_cache: bool = True,
     epubcheck_jar: Path | None = None,
     tessdata_dir: Path | None = None,
     no_covers: bool = False,
@@ -1214,6 +1226,7 @@ def convert_reflowable_book(
             bleed_strength=bleed_strength,
             tessdata_dir=tessdata_dir,
             skip_bg_norm=skip_bg_norm,
+            use_cache=use_cache,
         )
 
         # Stage-2 RapidOCR Latin PP-OCRv5 + token-level consensus on flagged reflow pages
@@ -1367,16 +1380,15 @@ def convert_reflowable_book(
                 margin_hints[pno] = ocr_toc_margin_hints(pdf_path, pno - 1, dpi=300, lang=ocr_lang)
         elif 4 <= len(toc_pages_info) <= 24:
             toc_rec_cache = work_dir / "toc_recovery_cache.jsonl"
-            toc_rec_map: dict[int, dict[str, Any]] = {}
-            if toc_rec_cache.exists():
-                for raw_ln in toc_rec_cache.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    if not raw_ln.strip():
-                        continue
-                    try:
-                        rec = json.loads(raw_ln)
-                        toc_rec_map[int(rec["pdf_page"])] = rec
-                    except Exception:
-                        continue
+            toc_fp = build_cache_fingerprint(
+                engine_name="toc_recovery",
+                model_version="tesseract-5+rapidocr-ppocrv5",
+                dpi=220,
+                pdf_path=pdf_path,
+                preprocessing_flags={"lang": ocr_lang, "n_toc_pages": len(toc_pages_info)},
+            )
+            toc_ok = validate_or_reset_cache(toc_rec_cache, toc_fp, use_cache=use_cache, component="toc_recovery_cache")
+            toc_rec_map = load_jsonl_cache_records(toc_rec_cache, "pdf_page", component="toc_recovery_cache") if toc_ok else {}
             toc_todo = [(pno, lns, pw) for pno, lns, pw in toc_pages_info if pno not in toc_rec_map]
             fresh_toc_res: dict[int, tuple[list[LineBox], dict[str, Any] | None]] = {}
             if len(toc_todo) >= 2:
@@ -1836,6 +1848,7 @@ def convert_hybrid_illustrated_book(
     epubcheck_jar: Path | None = None,
     tessdata_dir: Path | None = None,
     no_covers: bool = False,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     """Reflowable EPUB3 for illustrated/photography books using image-masked layout separation.
 
@@ -1880,6 +1893,7 @@ def convert_hybrid_illustrated_book(
             do_deskew=False,
             bleed_strength=bleed_strength,
             tessdata_dir=tessdata_dir,
+            use_cache=use_cache,
         )
 
         cover_info = save_cover_image(doc, work_dir / "cover.jpg", page_index=0, max_width=1280, jpeg_quality=86)
@@ -1966,7 +1980,20 @@ def convert_hybrid_illustrated_book(
         fig_dir = work_dir / "figures"
         fig_dir.mkdir(parents=True, exist_ok=True)
         hybrid_cache_path = work_dir / "hybrid_cache.jsonl"
-        hybrid_pages = load_hybrid_cache(hybrid_cache_path)
+        hyb_fp = build_cache_fingerprint(
+            engine_name="hybrid_pp_doc_layoutv3+masked_ocr",
+            model_version="pp_doc_layoutv3+tesseract-5+rapidocr-ppocrv5",
+            dpi=240,
+            pdf_path=pdf_path,
+            preprocessing_flags={
+                "lang": ocr_lang,
+                "max_page_width": max_page_width,
+                "jpeg_quality": jpeg_quality,
+                "bleed_strength": bleed_strength,
+            },
+        )
+        hyb_ok = validate_or_reset_cache(hybrid_cache_path, hyb_fp, use_cache=use_cache, component="hybrid_cache")
+        hybrid_pages = load_hybrid_cache(hybrid_cache_path) if hyb_ok else {}
         recovery_events: list[dict[str, Any]] = []
         native_extracted_pages = 0
 
@@ -2675,7 +2702,9 @@ def convert_hybrid_illustrated_book(
 
 
 def _redact_report_paths(obj: Any) -> Any:
-    """Replace absolute local filesystem paths in `report.json` with basenames."""
+    """Replace absolute local filesystem paths (`/` and `\\`) in `report.json` with redacted basenames."""
+    if isinstance(obj, str):
+        return redact_local_paths(obj)
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
@@ -2708,6 +2737,48 @@ def run_pipeline(
     skip_photo_plates: bool = False,
 ) -> dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
+    log_tok = set_active_error_log_dir(work_dir / "logs")
+    try:
+        return _run_pipeline_impl(
+            pdf_path,
+            out_epub,
+            work_dir,
+            mode=mode,
+            ocr_mode=ocr_mode,
+            dpi=dpi,
+            workers=workers,
+            use_cache=use_cache,
+            do_dewarp=do_dewarp,
+            bleed_strength=bleed_strength,
+            epubcheck_jar=epubcheck_jar,
+            tessdata_dir=tessdata_dir,
+            redact_paths=redact_paths,
+            no_covers=no_covers,
+            skip_bg_norm=skip_bg_norm,
+            skip_photo_plates=skip_photo_plates,
+        )
+    finally:
+        reset_active_error_log_dir(log_tok)
+
+
+def _run_pipeline_impl(
+    pdf_path: Path,
+    out_epub: Path,
+    work_dir: Path,
+    mode: str = "auto",
+    ocr_mode: str = "always",
+    dpi: int = 280,
+    workers: int | None = None,
+    use_cache: bool = True,
+    do_dewarp: bool = False,
+    bleed_strength: str = "soft",
+    epubcheck_jar: Path | None = None,
+    tessdata_dir: Path | None = None,
+    redact_paths: bool = True,
+    no_covers: bool = False,
+    skip_bg_norm: bool = False,
+    skip_photo_plates: bool = False,
+) -> dict[str, Any]:
     print(f"\n=== pdf2epub-local: {pdf_path.name} ===", flush=True)
 
     forensics_cache = work_dir / "forensics.json"
@@ -2728,13 +2799,14 @@ def run_pipeline(
             pdf_path, out_epub, work_dir, forensics, normalizer,
             workers=workers, bleed_strength=bleed_strength,
             epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
-            no_covers=no_covers,
+            no_covers=no_covers, use_cache=use_cache,
         )
     elif mode == "fxl":
         res = convert_visual_photo_book(
             pdf_path, out_epub, work_dir, forensics, normalizer,
             workers=workers, bleed_strength=bleed_strength,
             epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
+            use_cache=use_cache,
         )
     elif mode == "auto" and (
         forensics.archetype == "visual_photo_book"
@@ -2747,7 +2819,7 @@ def run_pipeline(
                 pdf_path, out_epub, work_dir, forensics, normalizer,
                 workers=workers, bleed_strength=bleed_strength,
                 epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
-                no_covers=no_covers,
+                no_covers=no_covers, use_cache=use_cache,
             )
         else:
             print("  [Route] visual_photo_book (install pdf2epub-local[layout] for hybrid figure separation) -> fxl", flush=True)
@@ -2755,6 +2827,7 @@ def run_pipeline(
                 pdf_path, out_epub, work_dir, forensics, normalizer,
                 workers=workers, bleed_strength=bleed_strength,
                 epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
+                use_cache=use_cache,
             )
     else:
         res = convert_reflowable_book(
@@ -2765,6 +2838,7 @@ def run_pipeline(
             no_covers=no_covers,
             skip_bg_norm=skip_bg_norm,
             skip_photo_plates=skip_photo_plates,
+            use_cache=use_cache,
         )
     res["forensics_summary"] = {
         "n_pages": forensics.n_pages,
@@ -2780,6 +2854,7 @@ def run_pipeline(
 
         res["text_audit"] = audit_epub_text_quality(out_epub, normalizer, max_items=100)
     except Exception as exc:
+        record_pipeline_error("text_audit", "audit_epub_failed", exc, work_dir=work_dir, level="error")
         res["text_audit"] = {"ok": False, "error": str(exc)}
     if redact_paths:
         res = _redact_report_paths(res)

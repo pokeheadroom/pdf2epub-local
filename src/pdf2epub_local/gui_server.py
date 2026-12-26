@@ -42,6 +42,7 @@ from .bootstrap import (
     inspect_toolset,
     read_tool_events,
 )
+from .diagnostics import load_jsonl_cache_records, record_pipeline_error, redact_local_paths
 from .install_state import (
     get_data_root,
     is_portable_install,
@@ -199,8 +200,8 @@ class GuiAppState:
                 )
                 self.jobs.append(item)
                 self.jobs_by_id[item.job_id] = item
-            except Exception:
-                continue
+            except Exception as exc:
+                record_pipeline_error("gui_server", "restore_queue_item_failed", exc, data_root=self.data_root, level="warn")
 
     def _persist_queue_state(self) -> None:
         try:
@@ -210,8 +211,8 @@ class GuiAppState:
                     "jobs": [asdict(j) for j in self.jobs[-100:]],
                 }
             save_queue_state(payload, self.data_root)
-        except Exception:
-            pass
+        except Exception as exc:
+            record_pipeline_error("gui_server", "persist_queue_state_failed", exc, data_root=self.data_root, level="warn")
 
     def save_options(self, opts: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
@@ -236,8 +237,8 @@ class GuiAppState:
             self.install_state["last_update_check"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             try:
                 save_install_state(self.install_state, self.data_root)
-            except Exception:
-                pass
+            except Exception as exc:
+                record_pipeline_error("gui_server", "save_install_state_failed", exc, data_root=self.data_root, level="warn")
         return info
 
     def start_update_apply(self) -> bool:
@@ -290,8 +291,8 @@ class GuiAppState:
             if callable(cb):
                 try:
                     cb()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    record_pipeline_error("gui_server", "restart_callback_failed", exc, data_root=self.data_root, level="warn")
             # Failsafe hard exit if the GUI event loop does not unwind promptly
             failsafe = threading.Timer(3.0, os._exit, args=(0,))
             failsafe.daemon = True
@@ -489,8 +490,8 @@ class GuiAppState:
                 try:
                     item.report = json.loads(Path(report_path).read_text(encoding="utf-8"))
                     item.archetype = item.report.get("forensics_summary", {}).get("archetype", item.report.get("mode", "done"))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    record_pipeline_error("gui_server", "load_report_failed", exc, data_root=self.data_root, level="warn", extra={"file": Path(report_path).name})
         return item
 
     def remove_job(self, job_id: str) -> bool:
@@ -723,30 +724,16 @@ class GuiAppState:
                                 self._rgb_lru.pop(k, None)
                             self._persist_queue_state()
                     except Exception as exc:
-                        import traceback as _tb
-
                         cap.flush()
-                        tb_raw = _tb.format_exc()
-                        tb_redacted = re.sub(r"[A-Za-z]:\\[^\"\n']*?([^\\\"\n']+)", r"\1", tb_raw)
-                        try:
-                            log_dir = self.data_root / "logs"
-                            log_dir.mkdir(parents=True, exist_ok=True)
-                            err_log = log_dir / "pipeline_errors.jsonl"
-                            if err_log.exists() and err_log.stat().st_size > 1_048_576:
-                                rot_log = log_dir / "pipeline_errors.jsonl.1"
-                                rot_log.unlink(missing_ok=True)
-                                err_log.replace(rot_log)
-                            rec = {
-                                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                "filename": nxt.filename,
-                                "error": str(exc),
-                                "config": eff,
-                                "traceback": tb_redacted[-4000:],
-                            }
-                            with err_log.open("a", encoding="utf-8") as fh_err:
-                                fh_err.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                        except Exception:
-                            pass
+                        record_pipeline_error(
+                            "gui_server",
+                            "job_failed",
+                            exc,
+                            data_root=self.data_root,
+                            level="error",
+                            include_traceback=True,
+                            extra={"filename": nxt.filename, "config": eff},
+                        )
                         with self.lock:
                             nxt.status = "error"
                             nxt.stage = "Error"
@@ -916,15 +903,7 @@ class GuiAppState:
         data: dict[int, dict[str, Any]] = {}
         if job.work_dir:
             p = Path(job.work_dir) / "hybrid_cache.jsonl"
-            if p.is_file():
-                for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if not ln.strip():
-                        continue
-                    try:
-                        obj = json.loads(ln)
-                        data[int(obj["pdf_page"])] = obj
-                    except Exception:
-                        continue
+            data = load_jsonl_cache_records(p, "pdf_page", component="gui_hybrid_cache")
         self._hybrid_cache_mem[job.job_id] = data
         return data
 
@@ -934,15 +913,7 @@ class GuiAppState:
         data: dict[int, dict[str, Any]] = {}
         if job.work_dir:
             p = Path(job.work_dir) / "ocr_cache.jsonl"
-            if p.is_file():
-                for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if not ln.strip():
-                        continue
-                    try:
-                        obj = json.loads(ln)
-                        data[int(obj["pdf_page"])] = obj
-                    except Exception:
-                        continue
+            data = load_jsonl_cache_records(p, "pdf_page", component="gui_ocr_cache")
         self._ocr_cache_mem[job.job_id] = data
         return data
 
@@ -1032,8 +1003,8 @@ class GuiAppState:
                             live_links = extract_page_links(doc_lk, idx_lk)
                         finally:
                             doc_lk.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    record_pipeline_error("gui_server", "overlay_links_failed", exc, data_root=self.data_root, level="warn", extra={"pdf_page": page_1based})
                 lx, ly = w / max(1.0, live_pw), h / max(1.0, live_ph)
                 norm = self._get_normalizer()
                 for ln in draw_lines:
@@ -1196,8 +1167,8 @@ class GuiAppState:
                         self._page_links_cache[cache_key] = live_links_cnt
                     finally:
                         doc_d.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                record_pipeline_error("gui_server", "diff_summary_pdf_failed", exc, data_root=self.data_root, level="warn", extra={"pdf_page": pdf_page})
         avg_conf = round(sum(float(l.get("conf", 0)) for l in lines) / len(lines), 1) if lines else 0.0
         bold_cnt = sum(1 for l in lines if l.get("is_bold"))
         italic_cnt = sum(1 for l in lines if l.get("is_italic"))

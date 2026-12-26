@@ -26,6 +26,7 @@ import numpy as np
 import pytesseract
 from PIL import Image
 
+from .diagnostics import load_jsonl_cache_records, record_pipeline_error
 from .ocr import LineBox
 from .vision import normalize_background_gray
 
@@ -61,6 +62,7 @@ def get_optional_layout_engine() -> Any | None:
                 return _LAYOUT_ENGINE
             except Exception as exc:
                 record_tool_event("pp_doc_layoutv3", "warn", "gpu_fallback", f"{'CUDA' if use_cuda else 'DirectML'} init failed: {exc}")
+                record_pipeline_error("pp_doc_layoutv3", "gpu_fallback", exc, level="warn", extra={"provider": "CUDA" if use_cuda else "DirectML"})
                 warnings.warn(
                     f"RapidLayout GPU provider init ({'CUDA' if use_cuda else 'DirectML'}) failed; falling back to CPU: {exc}",
                     RuntimeWarning,
@@ -70,12 +72,10 @@ def get_optional_layout_engine() -> Any | None:
         _LAYOUT_ENGINE = RapidLayout(cfg=cfg)
         record_tool_event("pp_doc_layoutv3", "info", "runtime_loaded", f"Loaded on CPU ({'toolset' if managed_model else 'package_cache'})")
     except Exception as exc:
-        try:
-            from .bootstrap import record_tool_event
+        from .bootstrap import record_tool_event
 
-            record_tool_event("pp_doc_layoutv3", "error", "runtime_load_failed", str(exc))
-        except Exception:
-            pass
+        record_tool_event("pp_doc_layoutv3", "error", "runtime_load_failed", str(exc))
+        record_pipeline_error("pp_doc_layoutv3", "runtime_load_failed", exc, level="error")
         _LAYOUT_ENGINE = None
     return _LAYOUT_ENGINE
 
@@ -85,7 +85,8 @@ def is_layout_engine_available() -> bool:
         import rapid_layout  # noqa: F401
 
         return True
-    except Exception:
+    except ImportError as exc:
+        record_pipeline_error("pp_doc_layoutv3", "availability_check_failed", exc, level="info")
         return False
 
 
@@ -575,14 +576,10 @@ def save_hybrid_cache_line(cache_path: Path, res: HybridPageResult) -> None:
 
 def load_hybrid_cache(cache_path: Path) -> dict[int, HybridPageResult]:
     out: dict[int, HybridPageResult] = {}
-    if not cache_path.exists():
-        return out
-    for raw in cache_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        if not raw.strip():
-            continue
+    records = load_jsonl_cache_records(cache_path, "pdf_page", component="hybrid_cache")
+    for pno, rec in records.items():
         try:
-            rec = json.loads(raw)
-            out[int(rec["pdf_page"])] = HybridPageResult(
+            out[pno] = HybridPageResult(
                 pdf_page=int(rec["pdf_page"]),
                 width_pt=float(rec["width_pt"]),
                 height_pt=float(rec["height_pt"]),
@@ -595,6 +592,6 @@ def load_hybrid_cache(cache_path: Path) -> dict[int, HybridPageResult]:
                 layer_mode=rec.get("layer_mode", "flattened_raster"),
                 recovery_event=rec.get("recovery_event"),
             )
-        except Exception:
-            continue
+        except (KeyError, TypeError, ValueError) as exc:
+            record_pipeline_error("hybrid_cache", "decode_record_failed", exc, level="warn", extra={"pdf_page": pno})
     return out

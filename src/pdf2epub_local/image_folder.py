@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
+from .diagnostics import record_pipeline_error, reset_active_error_log_dir, set_active_error_log_dir
 from .pipeline import run_pipeline
 
 SUPPORTED_IMAGE_EXTS: frozenset[str] = frozenset(
@@ -350,8 +351,8 @@ def assemble_images_to_pdf(image_paths: list[Path], out_pdf: Path, *, dpi: int =
         for im in opened:
             try:
                 im.close()
-            except Exception:
-                pass
+            except OSError as exc:
+                record_pipeline_error("image_folder", "image_close_failed", exc, level="warn")
 
     return out_pdf
 
@@ -391,6 +392,59 @@ def convert_image_folder_to_epub(
     out_epub = Path(out_epub)
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
+    log_tok = set_active_error_log_dir(work_dir / "logs")
+    try:
+        return _convert_image_folder_impl(
+            folder_path,
+            out_epub,
+            work_dir,
+            mode=mode,
+            ocr_mode=ocr_mode,
+            dpi=dpi,
+            workers=workers,
+            use_cache=use_cache,
+            preprocess_photos=preprocess_photos,
+            skip_blank_pages=skip_blank_pages,
+            force_portrait=force_portrait,
+            photo_bleed_clip=photo_bleed_clip,
+            no_covers=no_covers,
+            do_dewarp=do_dewarp,
+            bleed_strength=bleed_strength,
+            epubcheck_jar=epubcheck_jar,
+            tessdata_dir=tessdata_dir,
+            redact_paths=redact_paths,
+            recursive=recursive,
+            ocr_engine=ocr_engine,
+            toolset_dir=toolset_dir,
+        )
+    finally:
+        reset_active_error_log_dir(log_tok)
+
+
+def _convert_image_folder_impl(
+    folder_path: Path,
+    out_epub: Path,
+    work_dir: Path,
+    *,
+    mode: str = "auto",
+    ocr_mode: str = "always",
+    dpi: int = 240,
+    workers: int | None = None,
+    use_cache: bool = True,
+    preprocess_photos: bool = True,
+    skip_blank_pages: bool = True,
+    force_portrait: bool = True,
+    photo_bleed_clip: bool = False,
+    no_covers: bool = False,
+    do_dewarp: bool = False,
+    bleed_strength: str = "soft",
+    epubcheck_jar: Path | None = None,
+    tessdata_dir: Path | None = None,
+    redact_paths: bool = True,
+    recursive: bool = False,
+    ocr_engine: str = "auto",
+    toolset_dir: Path | None = None,
+) -> dict[str, Any]:
 
     images = discover_images(folder_path, recursive=recursive)
     if not images:
@@ -571,7 +625,7 @@ def convert_image_folder_to_epub(
             rep = json.loads(report_path.read_text(encoding="utf-8"))
             rep["image_folder_summary"] = folder_summary
             report_path.write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            record_pipeline_error("image_folder", "report_update_failed", exc, work_dir=work_dir, level="warn")
 
     return res

@@ -21,6 +21,12 @@ from typing import Any
 
 import pytesseract
 
+from .diagnostics import (
+    build_cache_fingerprint,
+    load_jsonl_cache_records,
+    record_pipeline_error,
+    validate_or_reset_cache,
+)
 from .normalize import SpanishNormalizer
 from .pdf_backend import extract_page_lines_from_doc, open_pdf
 from .vision import (
@@ -49,7 +55,8 @@ def detect_onnx_execution_providers() -> list[str]:
         import onnxruntime as ort  # type: ignore
 
         avail = list(ort.get_available_providers() or [])
-    except Exception:
+    except Exception as exc:
+        record_pipeline_error("onnx", "provider_probe_failed", exc, level="warn")
         return ["CPUExecutionProvider"]
 
     if pref == "cuda" and "CUDAExecutionProvider" in avail:
@@ -96,8 +103,8 @@ def get_optional_rapidocr(intra_op_num_threads: int | None = None) -> Any | None
                 uv = float(unclip_env)
                 if 1.2 <= uv <= 3.0:
                     base_params["Det.unclip_ratio"] = uv
-            except ValueError:
-                pass
+            except ValueError as uv_exc:
+                record_pipeline_error("rapidocr", "invalid_unclip_env", uv_exc, level="warn")
         else:
             base_params["Det.unclip_ratio"] = 2.0
         for param_key, fname in (
@@ -127,28 +134,23 @@ def get_optional_rapidocr(intra_op_num_threads: int | None = None) -> Any | None
                 from .bootstrap import record_tool_event
 
                 record_tool_event("rapidocr", "warn", "gpu_fallback", f"{'CUDA' if use_cuda else 'DirectML'} init failed: {gpu_exc}")
+                record_pipeline_error("rapidocr", "gpu_fallback", gpu_exc, level="warn", extra={"provider": "CUDA" if use_cuda else "DirectML"})
         _RAPIDOCR_ENGINE = RapidOCR(params=base_params)
         from .bootstrap import record_tool_event
 
         record_tool_event("rapidocr", "info", "runtime_loaded", "Loaded Latin PP-OCRv5 on CPU")
     except Exception as exc:
-        try:
-            from .bootstrap import record_tool_event
+        from .bootstrap import record_tool_event
 
-            record_tool_event("rapidocr", "warn", "primary_load_failed", str(exc))
-        except Exception:
-            pass
+        record_tool_event("rapidocr", "warn", "primary_load_failed", str(exc))
+        record_pipeline_error("rapidocr", "primary_load_failed", exc, level="warn")
         try:
             from rapidocr import RapidOCR  # type: ignore
 
             _RAPIDOCR_ENGINE = RapidOCR()
         except Exception as exc2:
-            try:
-                from .bootstrap import record_tool_event
-
-                record_tool_event("rapidocr", "error", "runtime_load_failed", str(exc2))
-            except Exception:
-                pass
+            record_tool_event("rapidocr", "error", "runtime_load_failed", str(exc2))
+            record_pipeline_error("rapidocr", "runtime_load_failed", exc2, level="error")
             _RAPIDOCR_ENGINE = None
     return _RAPIDOCR_ENGINE
 
@@ -170,7 +172,8 @@ def run_rapidocr_lines(
     bgr = cv2.cvtColor(img_gray_or_bgr, cv2.COLOR_GRAY2BGR) if img_gray_or_bgr.ndim == 2 else img_gray_or_bgr
     try:
         res_ro = eng(bgr)
-    except Exception:
+    except Exception as exc:
+        record_pipeline_error("rapidocr", "inference_failed", exc, level="warn")
         return []
     txts = getattr(res_ro, "txts", None)
     boxes = getattr(res_ro, "boxes", None)
@@ -381,8 +384,8 @@ def ocr_toc_margin_hints(
                     prev = right_best.get(band)
                     if prev is None or rank > prev[0]:
                         right_best[band] = (rank, round(yc, 4), txt)
-        except Exception:
-            continue
+        except Exception as exc:
+            record_pipeline_error("ocr_toc_margin", f"right_margin_{label}_failed", exc, level="warn", extra={"pdf_page": page_index + 1})
     right_digits = [(yc, txt) for _rk, yc, txt in sorted(right_best.values(), key=lambda x: x[1])]
 
     left_best: dict[int, tuple[float, float, str]] = {}
@@ -405,8 +408,8 @@ def ocr_toc_margin_hints(
                     prev = left_best.get(band)
                     if prev is None or rank > prev[0]:
                         left_best[band] = (rank, round(yc, 4), f"{norm_r}.")
-        except Exception:
-            continue
+        except Exception as exc:
+            record_pipeline_error("ocr_toc_margin", f"left_margin_{label}_failed", exc, level="warn", extra={"pdf_page": page_index + 1})
     left_roman = [(yc, txt) for _rk, yc, txt in sorted(left_best.values(), key=lambda x: x[1])]
 
     return {"right_digits": right_digits, "left_roman": left_roman}
@@ -469,6 +472,7 @@ def _worker_ocr_page(args: tuple[Any, ...]) -> dict[str, Any]:
 
     # Optional cross-engine local ONNX fallback if RapidOCR is installed & confidence is very low
     used_rapid = False
+    worker_events: list[dict[str, Any]] = []
     if lines and avg_conf < 68.0:
         engine = get_optional_rapidocr()
         if engine is not None:
@@ -496,8 +500,14 @@ def _worker_ocr_page(args: tuple[Any, ...]) -> dict[str, Any]:
                     if sum(l.conf for l in alt_lines) / max(1, len(alt_lines)) > avg_conf + 6.0:
                         lines = alt_lines
                         used_rapid = True
-            except Exception:
-                pass
+            except Exception as exc:
+                worker_events.append({
+                    "component": "rapidocr",
+                    "action": "worker_fallback_failed",
+                    "level": "warn",
+                    "error": str(exc),
+                    "pdf_page": page_idx + 1,
+                })
 
     return {
         "pdf_page": page_idx + 1,
@@ -508,6 +518,7 @@ def _worker_ocr_page(args: tuple[Any, ...]) -> dict[str, Any]:
         "used_rapidocr": used_rapid,
         "tess_lines": [asdict(ln) for ln in lines],
         "emb_lines": [asdict(ln) for ln in emb_lines],
+        "events": worker_events,
     }
 
 
@@ -527,54 +538,34 @@ def load_or_run_ocr(
     psm_overrides: dict[int, int] | None = None,
     tessdata_dir: Path | None = None,
     skip_bg_norm: bool = False,
+    ocr_engine: str = "classic",
+    model_version: str = "tesseract-5+rapidocr-ppocrv5",
+    use_cache: bool = True,
 ) -> dict[int, PageTextResult]:
     """Run (or resume from fingerprinted JSONL cache) geometry-preserving OCR across requested pages."""
     check_osd_pages = check_osd_pages or set()
     psm_overrides = psm_overrides or {}
     if workers is None:
         workers = max(1, min(8, (os.cpu_count() or 4) - 2))
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    meta_path = cache_path.with_suffix(".meta.json")
-    try:
-        st_pdf = pdf_path.stat()
-        cur_fp = {
-            "ocr_ver": "1.0.2",
-            "pdf_size": st_pdf.st_size,
-            "pdf_mtime_ns": st_pdf.st_mtime_ns,
+    psm_sig = sorted((int(k), int(v)) for k, v in psm_overrides.items())
+    cur_fp = build_cache_fingerprint(
+        engine_name=ocr_engine,
+        model_version=model_version,
+        dpi=dpi,
+        pdf_path=pdf_path,
+        preprocessing_flags={
             "mode": mode,
-            "dpi": dpi,
             "lang": lang,
-            "do_deskew": do_deskew,
-            "do_dewarp": do_dewarp,
+            "do_deskew": bool(do_deskew),
+            "do_dewarp": bool(do_dewarp),
             "bleed_strength": bleed_strength,
-            "skip_bg_norm": skip_bg_norm,
-        }
-    except OSError:
-        cur_fp = {"ocr_ver": "1.0.2", "mode": mode, "dpi": dpi, "skip_bg_norm": skip_bg_norm}
-    cache_valid = False
-    if cache_path.exists() and meta_path.exists():
-        try:
-            saved_fp = json.loads(meta_path.read_text(encoding="utf-8"))
-            cache_valid = saved_fp == cur_fp
-        except Exception:
-            cache_valid = False
-    if cache_path.exists() and not cache_valid:
-        try:
-            cache_path.unlink()
-        except OSError:
-            pass
-    meta_path.write_text(json.dumps(cur_fp, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    cached: dict[int, dict[str, Any]] = {}
-    if cache_path.exists():
-        for raw_line in cache_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if not raw_line.strip():
-                continue
-            try:
-                rec = json.loads(raw_line)
-                cached[int(rec["pdf_page"])] = rec
-            except Exception:
-                continue
+            "skip_bg_norm": bool(skip_bg_norm),
+            "psm_overrides": psm_sig,
+        },
+        extra={"ocr_ver": "2.11.0"},
+    )
+    validate_or_reset_cache(cache_path, cur_fp, use_cache=use_cache, component="ocr_cache")
+    cached = load_jsonl_cache_records(cache_path, "pdf_page", component="ocr_cache")
 
     results: dict[int, PageTextResult] = {}
     todo_args: list[tuple[Any, ...]] = []
@@ -663,6 +654,14 @@ def load_or_run_ocr(
                     done += 1
                     try:
                         raw = fut.result()
+                        for w_ev in raw.get("events", []):
+                            record_pipeline_error(
+                                str(w_ev.get("component", "ocr")),
+                                str(w_ev.get("action", "worker_event")),
+                                str(w_ev.get("error", "")),
+                                level=str(w_ev.get("level", "warn")),
+                                extra={"pdf_page": w_ev.get("pdf_page", pno)},
+                            )
                         tess_lines = [LineBox(**x) for x in raw["tess_lines"]]
                         emb_lines = [LineBox(**x) for x in raw["emb_lines"]]
                         tess_text = "\n".join(l.text for l in tess_lines)
@@ -694,6 +693,7 @@ def load_or_run_ocr(
                             notes=notes,
                         )
                     except Exception as exc:
+                        record_pipeline_error("ocr", "worker_page_failed", exc, level="error", extra={"pdf_page": pno})
                         res = PageTextResult(
                             pdf_page=pno,
                             width=0.0,

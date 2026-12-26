@@ -10,6 +10,7 @@ from pathlib import Path
 import click
 
 from . import __version__
+from .diagnostics import record_pipeline_error
 from .forensics import inspect_pdf
 from .image_folder import convert_image_folder_to_epub
 from .metadata_enrich import enrich_epub_metadata
@@ -186,8 +187,8 @@ def cmd_convert(
                 if vrec.get("recommended") and not vrec.get("installed"):
                     click.echo(f"\n[Recommendation] {vrec['reason']}")
                     click.echo(f"  -> {vrec['action_hint']}")
-            except Exception:
-                pass
+            except Exception as exc:
+                record_pipeline_error("cli", "preflight_quick_check_failed", exc, work_dir=wd, level="warn")
         res = run_pipeline(
             input_path,
             output,

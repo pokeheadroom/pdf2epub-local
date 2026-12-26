@@ -36,6 +36,14 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
+from .diagnostics import (
+    build_cache_fingerprint,
+    load_jsonl_cache_records,
+    record_pipeline_error,
+    reset_active_error_log_dir,
+    set_active_error_log_dir,
+    validate_or_reset_cache,
+)
 from .epub_builder import EpubAsset, EpubChapter, write_epub3
 from .normalize import SpanishNormalizer, strip_accents
 from .structure import BookMetadata
@@ -400,17 +408,18 @@ class LocalVlmOcrServer:
             try:
                 self._proc.terminate()
                 self._proc.wait(timeout=8)
-            except Exception:
+            except (OSError, subprocess.TimeoutExpired) as exc_term:
+                record_pipeline_error("vlm_server", "terminate_fallback_kill", exc_term, level="warn")
                 try:
                     self._proc.kill()
-                except Exception:
-                    pass
+                except OSError as exc_kill:
+                    record_pipeline_error("vlm_server", "kill_failed", exc_kill, level="error")
             self._proc = None
         if self._log_fh is not None:
             try:
                 self._log_fh.close()
-            except Exception:
-                pass
+            except OSError as exc_close:
+                record_pipeline_error("vlm_server", "log_close_failed", exc_close, level="warn")
             self._log_fh = None
 
     def ocr_image(
@@ -502,15 +511,16 @@ def _fallback_non_autoregressive_ocr(im_rgb: Image.Image, normalizer: SpanishNor
                 joined = "\n".join(x[2] for x in items if x[2])
                 if joined.strip():
                     return joined, "rapidocr_fallback"
-        except Exception:
-            pass
+        except Exception as exc:
+            record_pipeline_error("vlm_ocr", "rapidocr_fallback_failed", exc, level="warn")
     try:
         import pytesseract
 
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         txt = pytesseract.image_to_string(gray, lang="spa", config="--oem 1 --psm 3")
         return txt.strip(), "tesseract_fallback"
-    except Exception:
+    except Exception as exc:
+        record_pipeline_error("vlm_ocr", "tesseract_fallback_failed", exc, level="error")
         return "", "fallback_empty"
 
 
@@ -783,6 +793,48 @@ def convert_images_with_vlm_to_epub(
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     out_epub.parent.mkdir(parents=True, exist_ok=True)
+    log_tok = set_active_error_log_dir(work_dir / "logs")
+    try:
+        return _convert_images_with_vlm_impl(
+            folder_path,
+            out_epub,
+            work_dir,
+            images=images,
+            use_cache=use_cache,
+            force_portrait=force_portrait,
+            skip_blank_pages=skip_blank_pages,
+            no_covers=no_covers,
+            dpi=dpi,
+            epubcheck_jar=epubcheck_jar,
+            toolset_dir=toolset_dir,
+            redact_paths=redact_paths,
+            recursive=recursive,
+            vlm_engine=vlm_engine,
+            t0=t0,
+        )
+    finally:
+        reset_active_error_log_dir(log_tok)
+
+
+def _convert_images_with_vlm_impl(
+    folder_path: Path,
+    out_epub: Path,
+    work_dir: Path,
+    *,
+    images: list[Path] | None = None,
+    use_cache: bool = True,
+    force_portrait: bool = True,
+    skip_blank_pages: bool = True,
+    no_covers: bool = False,
+    dpi: int = 240,
+    epubcheck_jar: Path | None = None,
+    toolset_dir: Path | None = None,
+    redact_paths: bool = True,
+    recursive: bool = False,
+    vlm_engine: str = "auto",
+    t0: float = 0.0,
+) -> dict[str, Any]:
+    from .image_folder import assemble_images_to_pdf, discover_images
 
     img_list = images if images is not None else discover_images(folder_path, recursive=recursive)
     if not img_list:
@@ -818,8 +870,8 @@ def convert_images_with_vlm_to_epub(
                     if float(np.std(arr)) < 9.0:
                         blank_names.append(p.name)
                         continue
-            except Exception:
-                pass
+            except Exception as exc:
+                record_pipeline_error("vlm_ocr", "blank_check_failed", exc, level="warn", extra={"file": p.name})
         kept_imgs.append(p)
     if not kept_imgs:
         kept_imgs = list(img_list)
@@ -833,31 +885,23 @@ def convert_images_with_vlm_to_epub(
 
     # Fingerprinted JSONL cache
     cache_jsonl = work_dir / "vlm_cache.jsonl"
-    cache_meta = work_dir / "vlm_cache.meta.json"
-    cur_fp = {
-        "engine": eff_eng,
-        "ver": "2.0.0",
-        "count": len(kept_imgs),
-        "names_sha256": hashlib.sha256("\n".join(p.name for p in kept_imgs).encode("utf-8")).hexdigest()[:16],
-    }
-    cached: dict[int, dict[str, Any]] = {}
-    if (
-        use_cache
-        and "offset_pdf_minus_printed" not in ()
-        and cache_jsonl.is_file()
-        and cache_meta.is_file()
-    ):
-        try:
-            if json.loads(cache_meta.read_text(encoding="utf-8")) == cur_fp:
-                for ln in cache_jsonl.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if ln.strip():
-                        r = json.loads(ln)
-                        cached[int(r["page_idx"])] = r
-        except Exception:
-            cached = {}
-    if not cached and cache_jsonl.exists():
-        cache_jsonl.unlink(missing_ok=True)
-    cache_meta.write_text(json.dumps(cur_fp, indent=2), encoding="utf-8")
+    model_file = assets_paths.get("model")
+    cur_fp = build_cache_fingerprint(
+        engine_name=eff_eng,
+        model_version=model_file.name if model_file is not None else eff_eng,
+        dpi=dpi,
+        preprocessing_flags={
+            "force_portrait": bool(force_portrait),
+            "skip_blank_pages": bool(skip_blank_pages),
+            "max_long_edge": 1600,
+        },
+        extra={
+            "count": len(kept_imgs),
+            "names_sha256": hashlib.sha256("\n".join(p.name for p in kept_imgs).encode("utf-8")).hexdigest()[:16],
+        },
+    )
+    cache_ok = validate_or_reset_cache(cache_jsonl, cur_fp, use_cache=use_cache, component="vlm_cache")
+    cached = load_jsonl_cache_records(cache_jsonl, "page_idx", component="vlm_cache") if cache_ok else {}
 
     todo = [i for i in range(1, len(kept_imgs) + 1) if i not in cached]
     recovery_events: list[dict[str, Any]] = []

@@ -43,12 +43,11 @@ def run_pdf_layer_check(pdf_path: Path) -> PdfLayerReport | None:
             pages_needing_ocr=len(needing),
         )
     except Exception as exc:
-        try:
-            from .bootstrap import record_tool_event
+        from .bootstrap import record_tool_event
+        from .diagnostics import record_pipeline_error
 
-            record_tool_event("pdf_inspector", "warn", "runtime_load_failed", str(exc))
-        except Exception:
-            pass
+        record_tool_event("pdf_inspector", "warn", "runtime_load_failed", str(exc))
+        record_pipeline_error("pdf_inspector", "runtime_load_failed", exc, level="warn")
         return None
 
 

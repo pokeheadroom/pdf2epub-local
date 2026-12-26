@@ -180,11 +180,16 @@
     retryTargetJobId = job.job_id;
     const ov = job.config_override || {};
     const glob = collectGlobalOptions();
+    const isRerun = job.status === "done";
+    const titleEl = $("retry-modal-title");
+    if (titleEl) titleEl.textContent = isRerun ? "Rerun Document with Custom Config" : "Retry Document with Custom Config";
     $("retry-modal-file").textContent = `${job.filename} (${job.n_pages || "?"} pp.)`;
     const badge = $("retry-modal-badge");
     if (badge) {
-      badge.textContent = job.retry_count ? `Retry #${job.retry_count + 1}` : (job.status === "error" ? "Failed" : job.status);
-      badge.className = "pill " + (job.status === "error" ? "err" : "warn");
+      badge.textContent = isRerun
+        ? "Completed"
+        : (job.retry_count ? `Retry #${job.retry_count + 1}` : (job.status === "error" ? "Failed" : job.status));
+      badge.className = "pill " + (isRerun ? "ok" : (job.status === "error" ? "err" : "warn"));
     }
     const errEl = $("retry-modal-err");
     if (job.error) {
@@ -202,11 +207,13 @@
     $("retry-bleed").value = ov.bleed_clean || glob.bleed_clean || "soft";
     $("retry-dewarp").checked = ov.dewarp != null ? Boolean(ov.dewarp) : Boolean(glob.dewarp);
     $("retry-no-covers").checked = ov.no_covers != null ? Boolean(ov.no_covers) : Boolean(glob.no_covers);
-    // Default Use Cache to false on failed jobs so stale cache won't repeat the same failure
-    $("retry-cache").checked = ov.use_cache != null ? Boolean(ov.use_cache) : (job.status !== "error");
+    // Default Use Cache to false on failed or completed reruns so updated logic always runs fresh
+    $("retry-cache").checked = ov.use_cache != null ? Boolean(ov.use_cache) : (job.status !== "error" && !isRerun);
     $("retry-move-end").checked = true;
+    const qBtn = $("btn-retry-queue");
+    if (qBtn) qBtn.textContent = isRerun ? "Queue Rerun" : "Queue Retry";
     const nowBtn = $("btn-retry-now");
-    if (nowBtn) nowBtn.textContent = appState.running ? "Queue Behind Active" : "Retry Now";
+    if (nowBtn) nowBtn.textContent = appState.running ? "Queue Behind Active" : (isRerun ? "Rerun Now" : "Retry Now");
     modal.classList.remove("hidden");
   }
 
@@ -628,6 +635,13 @@
           bRetry.title = "Retry this document with custom conversion settings without blocking the queue";
           bRetry.onclick = () => openRetryModal(j);
           tdAct.append(bRetry, " ", bPre, " ", bInsp, " ", bAud, " ", bDel);
+        } else if (j.status === "done") {
+          const bRerun = document.createElement("button");
+          bRerun.className = "btn sm";
+          bRerun.textContent = "Rerun…";
+          bRerun.title = "Rerun this completed document (defaults to fresh run without cache) with optional custom settings";
+          bRerun.onclick = () => openRetryModal(j);
+          tdAct.append(bRerun, " ", bPre, " ", bInsp, " ", bAud, " ", bDel);
         } else {
           tdAct.append(bPre, " ", bInsp, " ", bAud, " ", bDel);
         }

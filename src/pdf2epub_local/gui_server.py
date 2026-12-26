@@ -607,8 +607,9 @@ class GuiAppState:
                 return {"ok": False, "error": f"Unknown job_id: {job_id}"}
             if job.status == "running" or (self.running and self.active_job_id == job_id):
                 return {"ok": False, "error": "Cannot retry a job that is currently running."}
+            is_rerun = job.status == "done"
             job.status = "queued"
-            job.stage = "Queued (Retry)"
+            job.stage = "Queued (Rerun)" if is_rerun else "Queued (Retry)"
             job.error = ""
             job.elapsed_s = 0.0
             job.retry_count += 1
@@ -617,7 +618,8 @@ class GuiAppState:
                 self.jobs.remove(job)
                 self.jobs.append(job)
             cfg_summary = ", ".join(f"{k}={v}" for k, v in clean_override.items()) or "default queue config"
-            self.logs.append(f"[UI] Re-queued {job.filename} (retry #{job.retry_count}; {cfg_summary})")
+            verb = "rerun" if is_rerun else "retry"
+            self.logs.append(f"[UI] Re-queued {job.filename} ({verb} #{job.retry_count}; {cfg_summary})")
             already_running = self.running
             base_start_opts = dict(global_opts) if isinstance(global_opts, dict) and global_opts else dict(self.saved_options)
             retry_n = job.retry_count

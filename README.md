@@ -23,6 +23,7 @@
 - **Real Semantic Lists & Summary Cards:** Emits native `<ul class="bullet-list">`, `<ol class="num-list">`, and `<aside class="callout summary-card">` (`EN RESUMEN` + `<ul><li>`) so copy/paste into Word, Google Docs, or Notion preserves bold, italics, headings, quotes, citations, and real lists.
 - **Reading-Order & Footnote Fixes:** Descender-safe line clustering (`libres que a los partidos opositores`), glued footnote splitting (`4Cfr.` / `5Cfr.` → separate footnotes with backlinks), mid-sentence bold-lead list merging, and titled-mention pull-quote guard.
 - **Verified Adaptable EPUB3 Only:** Full `EPUBCheck 5.4.0` `0F/0E/0W` across designed manuals, born-digital prose, and MRC scans; confirmed working on both desktop (Thorium / built-in `foliate-js` reader) and mobile.
+- **Queue `Rerun…` Button:** Completed (`done`) queue items now include a **`Rerun…`** button (defaulting *Use Cache* off) so updated releases can re-process any finished book with one click or custom per-job settings.
 
 ---
 

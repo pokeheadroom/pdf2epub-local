@@ -345,6 +345,13 @@ class TestBootstrapAndGuiServer(unittest.TestCase):
             self.assertEqual(state.jobs_by_id[jid_a].status, "done")
             self.assertEqual(state.jobs_by_id[jid_b].status, "done")
 
+            # Rerunning a completed (`done`) job transitions it cleanly to `Queued (Rerun)`
+            rr = state.retry_job(jid_b, {"use_cache": False}, move_to_end=True, auto_start=False)
+            self.assertTrue(rr["ok"])
+            self.assertEqual(state.jobs_by_id[jid_b].status, "queued")
+            self.assertEqual(state.jobs_by_id[jid_b].stage, "Queued (Rerun)")
+            self.assertEqual(state.jobs_by_id[jid_b].config_override.get("use_cache"), False)
+
     def test_extracted_llama_runtime_does_not_false_mismatch_zip_sha256(self) -> None:
         """Extracted llama-server / cudart binaries must not be compared against the parent .zip SHA-256."""
         from pdf2epub_local.bootstrap import inspect_toolset

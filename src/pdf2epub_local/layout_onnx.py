@@ -100,6 +100,7 @@ class ExtractedFigure:
     is_full_bleed: bool = False
     caption: str = ""
     pdf_pages: list[int] = field(default_factory=list)
+    content_hash: str = ""
 
 
 @dataclass

@@ -1,4 +1,21 @@
-# Known Issues, v2.1.1 Verification & Remaining Roadmap
+# Known Issues, v2.10 Verification & Remaining Roadmap
+
+## v2.10 Release Summary & Visual QA Audit
+
+- **`v2.10` verified (`112/112` unit tests + 11-document live & regression corpus, `11/11` W3C EPUBCheck `5.4.0` `PASS (0F/0E/0W)` + Chrome/PDFium side-by-side PNG inspection):**
+  - **Journal article (`15` pp., born-digital 2-col):** `15/15` repeating header banners filtered, auto standalone-document mode skipped synthetic cover/title/synopsis/back-cover pages, exact largest-font title recovered, `N°` repeating masthead badge stripped (`0.02 MB`, `EPUBCheck 0/0`, `audit OK`).
+  - **Born-digital book with missing front matter & offset drift (`212` pp.):** Discarded `.qxd` title and generic author junk, parsed both TOC pages (`16/16` linked in order `I.`–`XIII.`, `Glosario`, `Cronología`, `Índice onomástico`), `0.23 MB`, `0/0`, `audit OK`.
+  - **ClearScan English essay collection (`250` pp.):** Detected `en` (`Contents` chrome, `author` inferred), expanded from `1` giant chapter → `11` chapters + `11` figures (`2.23 MB`, `0/0`, `audit OK`).
+  - **Long born-digital book (`755` pp., `native_separated`):** Fixed `is_narrow_sidebar` `TypeError` crash + dotted-initial `"A A."` / name-index false positives; converted cleanly in hybrid mode (`218 MB` FXL fallback → **`1.72 MB`**, `145` chapters, `NAV-011` gone, `0/0`, `audit OK`).
+  - **Long scanned English book with 927 scan-filename bookmarks (`993` pp., `ocr_mode="embedded"`):** Rejected bogus `_003..891` bookmarks (`455` fake chapters → **`24` real chapters**), `21/22` TOC links, `77/132` footnotes, `en` localized chrome (`8.60 MB`, `0/0`).
+  - **Regression checks (`0/0` EPUBCheck across all 6):** Born-digital `1,689`-page book (`50.9s`, `1.86 MB`, `34` bookmarks, `audit OK`), MRC paperback scan (`140` pp., `15/15` TOC, `audit OK`), classic scanned books (`482` pp. `7/7` TOC `audit OK`; `748` pp. `189/189` TOC, `0` flagged body pages), hybrid photobook (`246` pp., `194` images, `p. 47` inset anchored), and `139`-page photographed image folder (`classic` pipeline check: `8` chapters, `5/5` TOC, `49` FN, `0.10 MB`, `0/0`).
+
+### Cataloged Open Visual-QA Items (Follow-Up Roadmap)
+- **Bleed-through smartphone photos under `classic` OCR:** Classic Tesseract still struggles with heavy reverse-side bleed-through on phone-captured pages even when structural `EPUBCheck` and `text_audit` pass; use the default local **`GLM-OCR-Q8_0`** VLM engine for photographed folders.
+- **Per-column justified word-burst merging:** On 2-column born-digital PDFs where column 2 shares the same baseline row as a heavily stretched justified 1-column line, `group_words_into_lines()` can still split that single-column line into per-word fragments.
+- **Hybrid caption masking on adjacent columns:** On dense illustrated pages, a figure caption beside a narrow column can occasionally merge onto the last word of an adjacent column line.
+- **Hybrid footnote isolation & `#pg_N` offset refinement:** `convert_hybrid_illustrated_book()` does not yet render isolated bottom-of-page footnotes separately, and rare PDFs with unnumbered prelims can exhibit minor `#pg_N` anchor drift.
+- **Single-chapter edge cases & source-layer noise:** Minor 1-page folio drift near late chapters can split a duplicate heading, titles on sparse cover pages can absorb an adjacent author line, and pre-existing Acrobat/ClearScan ligature drops (`ff`) or `"as as"`/`"o o"` artifacts persist when `ocr_mode="embedded"` trusts the source text layer.
 
 ## v2.1.1 Hotfix Summary
 

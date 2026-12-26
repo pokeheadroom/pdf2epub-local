@@ -37,7 +37,7 @@ IA_BOILERPLATE_RE = re.compile(
     re.I,
 )
 TOC_HEAD_RE = re.compile(
-    r"^\s*(?:[\{\[\(IÍií1|!]\s*)?(?:[ií]ndice(?:\s+de\s+materias|\s+general|\s+anal[ií]tico)?|sumario|contenido|tabla\s+de\s+materias)\b",
+    r"^\s*(?:[\{\[\(IÍií1|!]\s*)?(?:[ií]ndice(?:\s+de\s+materias|\s+general|\s+anal[ií]tico)?|sumario|contenido|tabla\s+de\s+materias|table\s+of\s+contents|contents|sum[aá]rio|sommaire|table\s+des\s+mati[eè]res)\b",
     re.I | re.M,
 )
 NAME_INDEX_HEAD_RE = re.compile(

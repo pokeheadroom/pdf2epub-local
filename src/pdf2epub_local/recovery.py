@@ -939,7 +939,7 @@ _ALPHA_TOKEN_RE = re.compile(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+")
 _SPACED_RUN_RE = re.compile(
     r"(?<![A-Za-zÁÉÍÓÚÜÑáéíóúüñ.])(?:[A-Za-zÁÉÍÓÚÜÑáéíóúüñ](?!\.)\s+){3,}[A-Za-zÁÉÍÓÚÜÑáéíóúüñ](?![A-Za-zÁÉÍÓÚÜÑáéíóúüñ])"
 )
-_DUP_BIGRAM_RE = re.compile(r"\b([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{1,2})\s+\1\b")
+_DUP_BIGRAM_RE = re.compile(r"\b([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{1,2})\s+\1\b(?!\.)")
 _LEGIT_REPEAT_WORDS = frozenset({
     "la", "de", "en", "no", "si", "sí", "se", "me", "te", "le", "lo",
     "el", "al", "un", "es", "ya", "ha", "ir", "tu", "tú", "su", "mi", "ni", "os",
@@ -970,7 +970,9 @@ def detect_letter_spacing_anomaly(
             "sample": "",
         }
 
-    toks = _ALPHA_TOKEN_RE.findall(clean)
+    # Strip dotted initials (`A.`, `N. I.`) so name indexes & citations never masquerade as spaced-letter OCR bugs
+    clean_no_init = re.sub(r"\b[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]\.", " ", clean)
+    toks = _ALPHA_TOKEN_RE.findall(clean_no_init)
     n_toks = len(toks)
     single_count = sum(1 for t in toks if len(t) == 1)
     single_ratio = (single_count / n_toks) if n_toks else 0.0
@@ -1043,13 +1045,22 @@ def audit_epub_text_quality(
 
     with zipfile.ZipFile(ep, "r") as zf:
         names = sorted(zf.namelist())
+        epub_lang = "es"
+        for nm in names:
+            if nm.lower().endswith("content.opf"):
+                opf_peek = zf.read(nm).decode("utf-8", errors="replace")
+                m_lang = re.search(r"<dc:language\b[^>]*>(.*?)</dc:language>", opf_peek, flags=re.I | re.S)
+                if m_lang:
+                    epub_lang = re.sub(r"\s+", "", m_lang.group(1)).lower().split("-")[0] or "es"
+                break
+        audit_norm = normalizer if (normalizer is not None and getattr(normalizer, "language", "es") == epub_lang) else None
         for nm in names:
             if nm.lower().endswith("content.opf"):
                 opf = zf.read(nm).decode("utf-8", errors="replace")
                 m_desc = re.search(r"<dc:description\b[^>]*>(.*?)</dc:description>", opf, flags=re.I | re.S)
                 if m_desc:
                     desc_txt = re.sub(r"\s+", " ", _html.unescape(m_desc.group(1))).strip()
-                    res = detect_letter_spacing_anomaly(desc_txt, normalizer)
+                    res = detect_letter_spacing_anomaly(desc_txt, audit_norm)
                     if res["flagged"]:
                         opf_issue = {"file": nm, **res}
                 continue
@@ -1069,7 +1080,7 @@ def audit_epub_text_quality(
                         continue
                     pages_scanned += 1
                     txt = _xhtml_to_plain_text(part)
-                    res = detect_letter_spacing_anomaly(txt, normalizer)
+                    res = detect_letter_spacing_anomaly(txt, audit_norm)
                     if res["flagged"]:
                         flagged_pages.append({
                             "file": nm,
@@ -1078,7 +1089,7 @@ def audit_epub_text_quality(
                         })
             else:
                 txt = _xhtml_to_plain_text(raw)
-                res = detect_letter_spacing_anomaly(txt, normalizer)
+                res = detect_letter_spacing_anomaly(txt, audit_norm)
                 if res["flagged"]:
                     flagged_files.append({"file": nm, **res})
 

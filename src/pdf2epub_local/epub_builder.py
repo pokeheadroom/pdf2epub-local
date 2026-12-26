@@ -217,6 +217,14 @@ def _wrap_xhtml(
     return doc.encode("utf-8")
 
 
+_NAV_LABELS: dict[str, tuple[str, str, str]] = {
+    "es": ("Índice", "Puntos de referencia", "Páginas"),
+    "en": ("Contents", "Landmarks", "Pages"),
+    "pt": ("Sumário", "Pontos de referência", "Páginas"),
+    "fr": ("Sommaire", "Repères", "Pages"),
+}
+
+
 def _build_nav_xhtml(
     title: str,
     nav_entries: list[tuple[str, str, int]],
@@ -224,6 +232,7 @@ def _build_nav_xhtml(
     page_list: list[tuple[str, str]],
     lang: str = "es",
 ) -> bytes:
+    nav_title, lm_title, pl_title = _NAV_LABELS.get((lang or "es").lower(), _NAV_LABELS["es"])
     toc_lines = []
     in_sub = False
     for i, (label, href, lvl) in enumerate(nav_entries):
@@ -261,23 +270,23 @@ def _build_nav_xhtml(
         )
         pl_section = (
             '\n    <nav epub:type="page-list" id="page-list" hidden="hidden">\n'
-            '      <h2>Páginas</h2>\n      <ol>\n'
+            f'      <h2>{_esc(pl_title)}</h2>\n      <ol>\n'
             f"{pl_items}\n      </ol>\n    </nav>"
         )
 
     body = f'''    <nav epub:type="toc" id="toc">
-      <h1>Índice</h1>
+      <h1>{_esc(nav_title)}</h1>
       <ol>
 {chr(10).join(toc_lines)}
       </ol>
     </nav>
     <nav epub:type="landmarks" id="landmarks" hidden="hidden">
-      <h2>Puntos de referencia</h2>
+      <h2>{_esc(lm_title)}</h2>
       <ol>
 {lm_html}
       </ol>
     </nav>{pl_section}'''
-    return _wrap_xhtml(f"Índice — {title}", body, css_href="styles/book.css", lang=lang)
+    return _wrap_xhtml(f"{nav_title} — {title}", body, css_href="styles/book.css", lang=lang)
 
 
 def _build_ncx(book_uid: str, title: str, nav_entries: list[tuple[str, str, int]]) -> bytes:
@@ -325,13 +334,14 @@ def write_epub3(
     safe_assets = [(a, _safe_oebps_href(a.href)) for a in assets]
     safe_chapters = [(ch, _safe_oebps_href(ch.filename)) for ch in chapters]
 
+    safe_title = (meta.title or "").strip() or "Untitled"
     css_bytes = (FXL_CSS if fixed_layout else REFLOW_CSS).encode("utf-8")
-    nav_bytes = _build_nav_xhtml(meta.title, nav_entries, landmarks, page_list, lang=meta.language)
-    ncx_bytes = _build_ncx(book_uid, meta.title, nav_entries)
+    nav_bytes = _build_nav_xhtml(safe_title, nav_entries, landmarks, page_list, lang=meta.language)
+    ncx_bytes = _build_ncx(book_uid, safe_title, nav_entries)
 
     meta_lines = [
         f'    <dc:identifier id="uid">{_esc(book_uid)}</dc:identifier>',
-        f'    <dc:title>{_esc(meta.title)}</dc:title>',
+        f'    <dc:title>{_esc(safe_title)}</dc:title>',
         f'    <dc:language>{_esc(meta.language)}</dc:language>',
         f'    <meta property="dcterms:modified">{modified}</meta>',
     ]

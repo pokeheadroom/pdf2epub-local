@@ -150,11 +150,12 @@ def _pick_free_port() -> int:
 
 def _locate_llama_server(toolset_dir: Path) -> Path | None:
     exe_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
-    llama_dir = toolset_dir / "llama"
-    if llama_dir.exists():
-        for cand in sorted(llama_dir.rglob(exe_name)):
-            if cand.is_file():
-                return cand
+    for sub in ("llama-cuda", "llama-vulkan", "llama"):
+        llama_dir = toolset_dir / sub
+        if llama_dir.exists():
+            for cand in sorted(llama_dir.rglob(exe_name)):
+                if cand.is_file():
+                    return cand
     sys_exe = shutil.which("llama-server")
     return Path(sys_exe) if sys_exe else None
 

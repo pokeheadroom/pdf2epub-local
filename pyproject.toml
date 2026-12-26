@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdf2epub-local"
-version = "2.2.1"
+version = "2.10"
 description = "Offline-first local PDF and photographed-book-to-EPUB3 converter combining born-digital extraction, OpenCV preprocessing, Tesseract 5 + RapidOCR consensus, optional local GLM-OCR / PaddleOCR-VL-1.6 via llama.cpp, geometric layout reconstruction, and W3C EPUBCheck validation."
 readme = "README.md"
 license = "MIT"

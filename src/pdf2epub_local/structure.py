@@ -15,9 +15,219 @@ import networkx as nx
 
 from .forensics import BookForensics, NAME_INDEX_HEAD_RE
 from .layout import roman_to_int
-from .normalize import SpanishNormalizer, clean_catalog_title, strip_leader_noise
+from .normalize import SpanishNormalizer, clean_catalog_title, detect_document_language, strip_leader_noise
 from .ocr import LineBox
 from .vision import extract_barcodes, render_page_rgb
+
+TOC_HEAD_MULTILANG_RE = re.compile(
+    r"^\s*(?:\d{1,4}\s+)?(?:[ií]ndice(?:\s+de\s+materias|\s+general|\s+anal[ií]tico)?|"
+    r"sumario|contenido|tabla\s+de\s+materias|table\s+of\s+contents|contents|"
+    r"sum[aá]rio|sommaire|table\s+des\s+mati[eè]res)\b",
+    re.I | re.M,
+)
+
+_TOC_ONLY_HEADER_RE = re.compile(
+    r"^(?:\d{1,4}\s+)?(?:[ií]ndice(?:\s+de\s+materias|\s+general)?|sumario|contenido|"
+    r"table\s+of\s+contents|contents|sum[aá]rio|sommaire|table\s+des\s+mati[eè]res|"
+    r"p[aá]g(?:ina|\.)?|page)(?:\s+\d{1,4})?$",
+    re.I,
+)
+
+_TOC_DATE_OR_BYLINE_RE = re.compile(
+    r"^(?:\d{1,2}\s+de\s+[a-záéíóúüñ]+\s+de\s+\d{4}|"
+    r"[A-Za-z]+\s+\d{1,2},?\s+\d{4}|"
+    r"\d{1,2}\s+[A-Za-z]+\s+\d{4}|"
+    r"(?:por|by)\s+.{3,65})$",
+    re.I,
+)
+
+_JUNK_TITLE_EXT_RE = re.compile(
+    r"\.(?:qxd|indd|pmd|doc|docx|rtf|odt|pdf|ps|eps|tif|tiff|jpg|jpeg|png|bmp|txt|html?)(?:\.(?:qxd|indd|pdf))?$",
+    re.I,
+)
+_JUNK_TITLE_PREFIX_RE = re.compile(
+    r"^(?:untitled|sin\s+t[ií]tulo|microsoft\s+word\s*[-–:]|document\d*|documento\d*|page\s*\d+|scan\s*\d*)\b",
+    re.I,
+)
+_JUNK_AUTHORS = frozenset({
+    "usuario", "user", "admin", "administrador", "administrator", "owner", "default",
+    "guest", "invitado", "author", "autor", "unknown", "desconocido", "pc", "hp",
+    "dell", "lenovo", "windows", "mac", "root", "test", "n/a", "none", "anonymous",
+    "anónimo", "anonimo", "student", "alumno", "contents", "table of contents",
+    "index", "índice", "indice", "sumario", "contenido", "foreword", "preface",
+    "prefacio", "introduction", "introducción", "introduccion", "prólogo", "prologo",
+    "chapter", "capítulo", "capitulo", "copyright", "acknowledgements", "acknowledgments",
+    "agradecimientos", "bibliography", "bibliografía", "bibliografia", "notes", "notas",
+    "appendix", "apéndice", "apendice", "glossary", "glosario", "sommaire", "sumário",
+})
+_JUNK_AUTHOR_WORD_RE = re.compile(
+    r"\b(?:contents|foreword|preface|introduction|introducci[oó]n|appraisal|influence|"
+    r"chapter|cap[ií]tulo|edition|edici[oó]n|copyright|printed|published|press|books?|"
+    r"university|universidad|revista|journal|volume|vol\.|issue|issn|isbn|recibido|"
+    r"aceptado|editorial|biblioteca|library|archive|www\.|http|@)\b",
+    re.I,
+)
+_JUNK_BOOKMARK_RE = re.compile(
+    r"^(?:[_-]?\d{1,6}(?:\.[a-z0-9]{2,4})?|(?:page|p[aá]g\.?|pag\.?|p\.|img|scan|fig|plate|sheet|leaf|folio)[_-]?\s*\d{1,6}(?:\.[a-z0-9]{2,4})?)$",
+    re.I,
+)
+_BIBLIO_LINE_RE = re.compile(
+    r"(?:\bdisponible\s+en\b|https?://|\bwww\.|\broutledge\b|\bdoi\s*:|\bpp?\.\s*\d+\s*[-–]\s*\d+|\bissn\b|\bisbn\b)",
+    re.I,
+)
+
+
+def is_junk_metadata_title(raw: str) -> bool:
+    """Return True if a PDF Title tag looks like a DTP/OS filename or placeholder."""
+    s = unicodedata.normalize("NFC", raw or "").strip()
+    if not s:
+        return True
+    alpha = [c for c in s if c.isalpha()]
+    if len(alpha) < 2:
+        return True
+    if _JUNK_TITLE_EXT_RE.search(s) or _JUNK_TITLE_PREFIX_RE.search(s):
+        return True
+    if re.search(r"[:/\\][^ ]*\.(?:qxd|indd|pmd|doc|docx|pdf)\b", s, re.I):
+        return True
+    if " " not in s and ("_" in s or ":" in s) and re.search(r"\d|\.", s):
+        return True
+    return False
+
+
+def is_junk_metadata_author(raw: str) -> bool:
+    """Return True if a PDF Author tag or candidate looks like an OS account, stub, or heading."""
+    s = unicodedata.normalize("NFC", raw or "").strip()
+    if not s:
+        return True
+    low = re.sub(r"\s+", " ", s).lower().strip(" .,:;-–—")
+    if low in _JUNK_AUTHORS:
+        return True
+    alpha = [c for c in s if c.isalpha()]
+    if len(alpha) <= 2:
+        return True
+    if re.search(r"\d|https?://|www\.|@|\.(?:qxd|indd|doc|docx|pdf|jpg|png)$", s, re.I):
+        return True
+    if _JUNK_AUTHOR_WORD_RE.search(s):
+        return True
+    return False
+
+
+def clean_filename_to_title(filename: str) -> str:
+    """Turn a raw PDF filename into a clean, human-readable fallback title."""
+    stem = re.sub(r"\.(?:pdf|epub)$", "", (filename or "").strip(), flags=re.I)
+    # Strip common library/mirror parentheticals and Anna's Archive hashes
+    stem = re.sub(r"\s*\((?:z-library|1lib|z-lib|libgen|anna)[^)]*\)", "", stem, flags=re.I)
+    stem = re.sub(r"\s*--\s*(?:anna'?s?\s+archive|epublibre|[0-9a-f]{24,40}).*$", "", stem, flags=re.I)
+    stem = re.sub(r"\s*[._]?(?:z-library|1lib|z-lib)(?:[._][a-z]{2,4})*", "", stem, flags=re.I)
+    stem = re.sub(r"\s*,\s*$", "", stem)
+    stem = stem.replace("+", " ").replace("_", " ")
+    stem = re.sub(r"\s*--\s*", " — ", stem)
+    stem = re.sub(r"\s*,\s*,+", ", ", stem)
+    stem = re.sub(r"\s+", " ", stem).strip(" ._-–—,;")
+    if not stem:
+        return "Untitled"
+    return stem[:140]
+
+
+def infer_title_from_pdf_fonts(doc: Any, page_index: int = 0) -> tuple[str, str]:
+    """Extract the largest-font title cluster from page 1 of a born-digital article/book."""
+    from .pdf_backend import extract_page_lines_from_doc
+
+    try:
+        _pw, ph, lines = extract_page_lines_from_doc(doc, page_index)
+    except Exception:
+        return "", ""
+    if not lines or ph <= 0:
+        return "", ""
+
+    hdr_noise_re = re.compile(
+        r"^(?:n[°º]\s*\d+|vol\.?\s*\d+|issn\b|isbn\b|año\s*\d+|recibido\b|aceptado\b|doi\s*:|www\.|http|@|\d+$)",
+        re.I,
+    )
+    cands = []
+    for ln in sorted(lines, key=lambda x: (x.y0, x.x0)):
+        txt = re.sub(r"\s+", " ", (ln.text or "")).strip(" |·•")
+        if len(txt) < 4 or hdr_noise_re.search(txt):
+            continue
+        if ln.y0 < ph * 0.065 and len(txt) <= 24:
+            continue
+        alpha = [c for c in txt if c.isalpha()]
+        if len(alpha) < 3 or (len(alpha) / max(1, len(txt))) < 0.55:
+            continue
+        cands.append((ln.font_size, ln.y0, txt))
+    if not cands:
+        return "", ""
+    all_fs = sorted(c[0] for c in cands)
+    med_fs = all_fs[len(all_fs) // 2]
+    max_fs = max(c[0] for c in cands)
+    if max_fs < max(11.5, med_fs * 1.18):
+        return "", ""
+    # Take the top contiguous block whose font size is within 90% of the dominant title font
+    # (excluding tiny subtitle/journal masthead lines separated far below)
+    top_lines = [c for c in cands if c[0] >= max_fs * 0.90 and c[1] <= ph * 0.55]
+    if not top_lines:
+        return "", ""
+    cluster: list[tuple[float, float, str]] = [top_lines[0]]
+    for item in top_lines[1:6]:
+        if item[1] - cluster[-1][1] <= max(36.0, max_fs * 2.4):
+            cluster.append(item)
+        else:
+            break
+    joined = clean_catalog_title(" ".join(c[2] for c in cluster))
+    if len(joined) >= 4 and not is_junk_metadata_title(joined):
+        return joined[:180], f"pdf_font_heading_p{page_index + 1}"
+    return "", ""
+
+
+def infer_title_from_front_pages(front_texts: dict[int, str], fallback_filename: str = "") -> tuple[str, str]:
+    """Infer a non-empty book/article title from early title pages or cleaned filename."""
+    skip_re = re.compile(
+        r"^(?:contents|table\s+of\s+contents|[ií]ndice|sumario|copyright|©|isbn|issn|"
+        r"all\s+rights\s+reserved|derechos\s+reservados|first\s+edition|primera\s+edici[oó]n|"
+        r"printed\s+in|impreso\s+en|published\s+by|publicado\s+por|edited\s+by|translated\s+by|"
+        r"www\.|http|@|recibido|aceptado|front\s+cover|back\s+cover|previous\s+double\s+page|"
+        r"vol\.\s*\d+|n[°º]\s*\d+|p[aá]g|page\s*\d+|\d+)$",
+        re.I,
+    )
+    for pno in sorted(k for k in front_texts if 1 <= k <= 6):
+        raw = (front_texts.get(pno) or "").strip()
+        if not raw or len(raw) > 650:
+            continue
+        if TOC_HEAD_MULTILANG_RE.search(raw[:160]) or re.search(r"isbn\s*[:\-]?\s*[\dX\-]{10,}|copyright\s*©|dep[oó]sito\s+legal", raw, re.I):
+            continue
+        good_lines: list[str] = []
+        for ln in raw.splitlines():
+            cl = re.sub(r"\s+", " ", ln).strip(" |·•")
+            if len(cl) < 4 or len(cl) > 120:
+                continue
+            if skip_re.search(cl):
+                continue
+            alpha = [c for c in cl if c.isalpha()]
+            if len(alpha) < 3 or (len(alpha) / max(1, len(cl))) < 0.55:
+                continue
+            good_lines.append(cl)
+            if len(good_lines) >= 4:
+                break
+        if good_lines:
+            joined = clean_catalog_title(" ".join(good_lines))
+            if len(joined) >= 4 and not is_junk_metadata_title(joined):
+                return joined[:160], f"front_matter_page_{pno}"
+    fb = clean_filename_to_title(fallback_filename)
+    return fb, "cleaned_filename_fallback"
+
+
+def filter_junk_bookmarks(bms: list[tuple[int, str, int]]) -> list[tuple[int, str, int]]:
+    """Drop numeric/scan-filename PDF bookmarks (`_003`, `868`, `page_012`, `IMG_001`).
+
+    If >= 70% of a bookmark list (>= 8 entries) consists of auto-generated page/scan
+    labels, discard the entire list so it never pollutes chapter splitting or EPUB nav.
+    """
+    if not bms:
+        return []
+    junk_flags = [bool(_JUNK_BOOKMARK_RE.match((t or "").strip())) for _lvl, t, _pg in bms]
+    if len(bms) >= 8 and (sum(junk_flags) / len(bms)) >= 0.70:
+        return []
+    return [bm for bm, is_j in zip(bms, junk_flags) if not is_j]
 
 
 @dataclass
@@ -112,6 +322,9 @@ def textrank_summary(text: str, max_sentences: int = 4) -> str:
         "esa", "estos", "mucho", "quienes", "nada", "muchos", "cual", "poco", "ella", "estar",
         "estas", "algunas", "algo", "nosotros", "mi", "mis", "tú", "te", "ti", "tu", "tus",
         "había", "fue", "era", "son", "ser", "han", "sido", "habían",
+        "the", "and", "of", "to", "in", "that", "is", "was", "for", "with", "as", "his",
+        "on", "be", "at", "by", "this", "had", "not", "are", "but", "from", "or", "have",
+        "an", "they", "which", "one", "were", "their", "been", "would", "there", "will",
     }
 
     tok_lists = []
@@ -249,7 +462,8 @@ def parse_printed_toc(
     page_heights_by_page = page_heights_by_page or {}
     entries: list[TocEntry] = []
     pending_title = ""
-    all_rows_flat: list[tuple[list[LineBox], str, int | None, str, float, str]] = []
+    all_rows_flat: list[tuple[list[LineBox], str, int | None, str, float, str, bool]] = []
+    toc_page_nos = {p for p, _l, _w in toc_lines_by_page}
 
     for pno, lines, pw in toc_lines_by_page:
         page_text = "\n".join(ln.text for ln in lines)
@@ -276,7 +490,7 @@ def parse_printed_toc(
             else:
                 rows.append([ln])
 
-        for row in rows:
+        for row_idx, row in enumerate(rows):
             row.sort(key=lambda l: l.x0)
             row_yc_frac = (0.5 * (row[0].y0 + row[0].y1)) / max(1.0, ph)
             raw_joined = " ".join(l.text.strip() for l in row)
@@ -284,17 +498,25 @@ def parse_printed_toc(
             joined = re.sub(r"\s+", " ", joined).strip()
             if not joined:
                 continue
-            if re.match(r"^(?:\d{1,4}\s+)?(?:[ií]ndice(?:\s+de\s+materias)?|sumario|contenido|p[aá]g\.?)\s*$", joined, re.I):
+            if _TOC_ONLY_HEADER_RE.match(joined):
                 continue
             if re.match(r"^\d{1,4}$", joined):
                 continue
+            # Skip running TOC page headers (e.g. `8BOOK TITLE...`, `10 BOOK TITLE...`)
+            has_dot_leader = bool(re.search(r"(?:\.\s*){3,}|…|·{3,}|ooo|000", raw_joined, re.I))
+            if (row_idx == 0 or row_yc_frac < 0.095) and not has_dot_leader:
+                m_hdr_run = re.match(r"^(?:\d{1,4}\s*)?([A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑ\s:.,'’\"“-]{8,})(?:\s+\d{1,4})?$", joined)
+                if m_hdr_run:
+                    alpha_h = [c for c in m_hdr_run.group(1) if c.isalpha()]
+                    if alpha_h and (sum(1 for c in alpha_h if c.isupper()) / len(alpha_h)) >= 0.85:
+                        continue
 
             page_num: int | None = None
             title_part = joined
             right_tok = row[-1].text.strip()
             if len(row) >= 2 and re.match(r"^\d{1,4}$", right_tok) and row[-1].x0 > pw * 0.62:
                 pv = int(right_tok)
-                if 1 <= pv <= 900:
+                if 1 <= pv <= 2000:
                     page_num = pv
                     title_part = strip_leader_noise(normalizer.normalize_line(" ".join(l.text.strip() for l in row[:-1])))
             else:
@@ -302,8 +524,8 @@ def parse_printed_toc(
                 if m_tail:
                     cand = m_tail.group(1)
                     p_val = int(cand) if cand.isdigit() else roman_to_int(cand)
-                    has_leader = bool(re.search(r"[.…·]{2,}|ooo|000|\s{2,}", joined[: m_tail.start() + 3]))
-                    if p_val is not None and 1 <= p_val <= 900 and (has_leader or row[-1].x1 > pw * 0.72):
+                    has_leader = bool(re.search(r"(?:\.\s*){2,}|…|·{2,}|ooo|000|\s{2,}", raw_joined[: max(0, len(raw_joined) - len(cand))]))
+                    if p_val is not None and 1 <= p_val <= 2000 and (has_leader or row[-1].x1 > pw * 0.72):
                         page_num = p_val
                         title_part = joined[: m_tail.start()].strip()
 
@@ -312,7 +534,7 @@ def parse_printed_toc(
                 for hy, hval in right_hints:
                     if abs(hy - row_yc_frac) <= 0.014:
                         pv = int(hval)
-                        if 1 <= pv <= 900:
+                        if 1 <= pv <= 2000:
                             page_num = pv
                             break
 
@@ -327,17 +549,21 @@ def parse_printed_toc(
             title_part = re.sub(r"[\s.…·_]+$", "", title_part)
             title_part = re.sub(r"\s+(?:[o0c.…·,;:]{4,}|(?:oo|\.\.){2,}[a-z0-9.…]*)$", "", title_part, flags=re.I).strip()
             title_part = strip_leader_noise(title_part)
+            # Never emit a bare TOC header word left after stripping its trailing page number
+            if _TOC_ONLY_HEADER_RE.match(title_part):
+                continue
             title_part = re.sub(r"^(?:C[aá][pr][iíft][rtu][uú][lL][oó]|CAP[IÍf][rRtTuU]?[Ll][O0]|CAP[IÍ]TUL[O0])\s+", "CAPÍTULO ", title_part, flags=re.I)
             title_part = re.sub(r"^CAPÍTULO\s+(?:Il|1I|1l|lI|11)\b", "CAPÍTULO II", title_part, flags=re.I)
             title_part = re.sub(r"^CAPÍTULO\s+(?:IM|IIl|Ill|111|IIIl|TII)\b", "CAPÍTULO III", title_part, flags=re.I)
             title_part = re.sub(r"^CAPÍTULO\s+[l1]\b", "CAPÍTULO I", title_part, flags=re.I)
             title_part = re.sub(r"^CAPÍTULO\s+([IVXLCDM]+)[.,]?\s*", lambda m: f"CAPÍTULO {m.group(1).upper()}. ", title_part, flags=re.I)
-            all_rows_flat.append((row, joined, page_num, title_part, float(row[0].x0), roman_hint))
+            all_rows_flat.append((row, joined, page_num, title_part, float(row[0].x0), roman_hint, has_dot_leader))
 
     if not all_rows_flat:
         return entries
 
     num_rows = [r for r in all_rows_flat if r[2] is not None]
+    dot_leader_rows = sum(1 for r in num_rows if r[6])
     base_x = min(r[4] for r in num_rows) if num_rows else 0.0
     sub_indented = sum(
         1 for i in range(1, len(all_rows_flat))
@@ -349,21 +575,38 @@ def parse_printed_toc(
     )
     first_has_num = bool(all_rows_flat and all_rows_flat[0][2] is not None)
     last_has_num = bool(all_rows_flat and all_rows_flat[-1][2] is not None)
-    sumario_style = (sub_indented >= 2) and (has_wrap_clues == 0) and (first_has_num or not last_has_num)
+    has_date_subtitles = sum(1 for r in all_rows_flat if r[2] is None and _TOC_DATE_OR_BYLINE_RE.match(r[3].strip()))
+    sumario_style = (
+        (sub_indented >= 2)
+        and (has_wrap_clues == 0)
+        and (dot_leader_rows < max(2, len(num_rows) // 3))
+        and (has_date_subtitles < max(2, len(num_rows) // 3))
+        and (first_has_num or not last_has_num)
+    )
+
+    _lvl1_re = re.compile(
+        r"^(?:CAP[IÍ]TULO|CHAPTER|CHAPITRE|PR[OÓ]LOGO|PREFACE|PREFACIO|FOREWORD|"
+        r"INTRODUCCI[OÓ]N|INTRODUCTION|PRESENTACI[OÓ]N|CR[EÉ]DITOS|[IÍ]NDICE|"
+        r"PARTE|PART|(?:PRIMERA|SEGUNDA|TERCERA|CUARTA|QUINTA)\s+PARTE|"
+        r"GLOSARIO|GLOSSARY|CRONOLOG[IÍ]A|APPENDIX|AP[EÉ]NDICE|BIBLIOGRAF[IÍ]A|BIBLIOGRAPHY|"
+        r"INDEX|[IVXLCDM]+\.)",
+        re.I,
+    )
 
     if sumario_style:
         chap_prefix = ""
-        for _row, joined, page_num, title_part, x0, _rh in all_rows_flat:
+        for _row, joined, page_num, title_part, x0, _rh, _dl in all_rows_flat:
             if not title_part:
                 continue
-            if re.match(r"^CAP[IÍ]TULO\s+[IVXLCDM]+\.?$", title_part.strip(), re.I) and page_num is None:
+            if re.match(r"^(?:CAP[IÍ]TULO|CHAPTER)\s+[IVXLCDM\d]+\.?$", title_part.strip(), re.I) and page_num is None:
                 chap_prefix = title_part.strip().rstrip(".")
                 continue
             if page_num is not None:
                 full_t = f"{chap_prefix}. {title_part}" if chap_prefix else title_part
                 chap_prefix = ""
                 pdf_pg = (page_num + offset) if offset is not None else None
-                entries.append(TocEntry(title=full_t, printed_page=page_num, pdf_page=pdf_pg, level=1, raw=joined))
+                lvl = 1 if _lvl1_re.match(full_t) else 2
+                entries.append(TocEntry(title=full_t, printed_page=page_num, pdf_page=pdf_pg, level=lvl, raw=joined))
             elif entries and x0 > base_x + 6.0 and len(title_part) <= 90:
                 prev_t = entries[-1].title
                 unclosed_q = (prev_t.count('"') % 2 == 1) or (prev_t.count("“") > prev_t.count("”"))
@@ -383,8 +626,8 @@ def parse_printed_toc(
         return prev + " " + nxt
 
     pending_roman = ""
-    for _row, joined, page_num, title_part, _x0, roman_hint in all_rows_flat:
-        if roman_hint and not pending_roman and not re.match(r"^(?:[IVXLCDM]+\.|CAP[IÍ]TULO)", title_part, re.I):
+    for _row, joined, page_num, title_part, _x0, roman_hint, _dl in all_rows_flat:
+        if roman_hint and not pending_roman and not re.match(r"^(?:[IVXLCDM]+\.|CAP[IÍ]TULO|CHAPTER)", title_part, re.I):
             pending_roman = roman_hint
         if page_num is not None:
             full_title = _dehyphen_join(pending_title, title_part).strip()
@@ -392,28 +635,26 @@ def parse_printed_toc(
             full_title = re.sub(r"^(?:L|l)\s+(?=[“\"'«*])", "I. ", full_title)
             full_title = re.sub(r"^(?:TL|TI|IL)\.?\s+(?=[“\"'«*])", "II. ", full_title)
             full_title = re.sub(r"^(?:TIT|TII|IIl|III)\.?\s+(?=[“\"'«*])", "III. ", full_title)
-            if pending_roman and not re.match(r"^(?:[IVXLCDM]+\.|CAP[IÍ]TULO|PR[OÓ]LOGO)", full_title, re.I):
+            if pending_roman and not re.match(r"^(?:[IVXLCDM]+\.|CAP[IÍ]TULO|CHAPTER|PR[OÓ]LOGO)", full_title, re.I):
                 full_title = f"{pending_roman} {full_title}"
             full_title = re.sub(r"\*{2,}\s*", "", full_title)
             full_title = re.sub(r"[«“”]\s*\.{1,4}\s*", "“...", full_title)
             full_title = re.sub(r"([“\"«])\s*[\*«“\.]{2,}\s*", r"\1...", full_title)
             full_title = re.sub(r'^"\s+', '"...', full_title)
             full_title = strip_leader_noise(full_title)
-            if len(full_title) >= 3:
+            if len(full_title) >= 3 and not _TOC_ONLY_HEADER_RE.match(full_title):
                 pdf_pg = (page_num + offset) if offset is not None else None
-                level = (
-                    1
-                    if re.match(
-                        r"^(?:CAP[IÍ]TULO|PR[OÓ]LOGO|INTRODUCCI[OÓ]N|PRESENTACI[OÓ]N|CR[EÉ]DITOS|[IÍ]NDICE|PARTE|[IVX]+\.)",
-                        full_title,
-                        re.I,
-                    )
-                    else 2
-                )
+                level = 1 if _lvl1_re.match(full_title) else 2
                 entries.append(TocEntry(title=full_title, printed_page=page_num, pdf_page=pdf_pg, level=level, raw=joined))
             pending_title = ""
             pending_roman = ""
         else:
+            # Attach standalone date/byline lines (e.g. `14 de abril de 2002`) to the previous entry
+            # rather than prepending them onto the NEXT entry's title!
+            if entries and not pending_title and _TOC_DATE_OR_BYLINE_RE.match(title_part.strip()):
+                if len(entries[-1].title) < 160:
+                    entries[-1].title = f"{entries[-1].title} — {title_part.strip()}"
+                continue
             if len(title_part) >= 1 and not (re.search(r"\.\s*$", title_part) and len(title_part.split()) <= 2):
                 pending_title = _dehyphen_join(pending_title, title_part).strip()
     from .recovery import enforce_roman_monotonicity
@@ -432,17 +673,40 @@ def extract_metadata_cascade(
 ) -> BookMetadata:
     """Assemble verified metadata with full source provenance (never blindly trusting filename/PDF tags)."""
     raw_title = forensics.metadata_clean.get("title", "")
+    provenance_notes: list[str] = list(forensics.metadata_issues or [])
+    if raw_title and is_junk_metadata_title(raw_title):
+        provenance_notes.append(f"title from PDF metadata discarded as junk/filename: '{raw_title}'")
+        cleaned_title = ""
+    else:
+        cleaned_title = clean_catalog_title(raw_title)
+
+    if not cleaned_title:
+        inferred_t, t_src = "", ""
+        if pdf_doc is not None and forensics.pages and forensics.pages[0].born_digital_text and forensics.pages[0].chars >= 400:
+            inferred_t, t_src = infer_title_from_pdf_fonts(pdf_doc, page_index=0)
+        if not inferred_t:
+            inferred_t, t_src = infer_title_from_front_pages(front_texts, fallback_filename=getattr(forensics, "filename", ""))
+        cleaned_title = inferred_t
+        provenance_notes.append(f"title inferred via {t_src}: '{cleaned_title}'")
+
+    sample_lang_txt = "\n".join(v for _, v in sorted(front_texts.items()))
+    detected_lang = detect_document_language(sample_lang_txt, default="es")
+
     meta = BookMetadata(
-        title=clean_catalog_title(raw_title),
+        title=cleaned_title,
+        language=detected_lang,
         archive_url=forensics.source_archive_url or "",
+        provenance=provenance_notes,
     )
-    if forensics.metadata_issues:
-        meta.provenance.extend(forensics.metadata_issues)
 
     raw_author = forensics.metadata_clean.get("author", "")
     if raw_author:
-        meta.authors.append(normalize_author_name(raw_author))
-        meta.provenance.append(f"author from PDF metadata normalized: '{raw_author}' -> '{meta.authors[-1]}'")
+        norm_a = normalize_author_name(raw_author)
+        if is_junk_metadata_author(raw_author) or is_junk_metadata_author(norm_a):
+            meta.provenance.append(f"author from PDF metadata discarded as junk/generic: '{raw_author}'")
+        else:
+            meta.authors.append(norm_a)
+            meta.provenance.append(f"author from PDF metadata normalized: '{raw_author}' -> '{meta.authors[-1]}'")
 
     n_pages = len(pdf_doc)
     last_rgb = render_page_rgb(pdf_doc, n_pages - 1, dpi=200)
@@ -473,7 +737,9 @@ def extract_metadata_cascade(
         meta.description_source = f"back_cover_blurb (pdf p.{n_pages})"
         meta.provenance.append(f"Description extracted from back cover ({len(blurb)} chars)")
     else:
-        combined_front = "\n".join(v for _, v in sorted(front_texts.items()))
+        combined_front = "\n".join(
+            ln for _, v in sorted(front_texts.items()) for ln in v.splitlines() if not _BIBLIO_LINE_RE.search(ln)
+        )
         if len(combined_front) >= 250:
             meta.description = textrank_summary(combined_front, max_sentences=4)
             meta.description_source = "extractive_textrank_front_matter"

@@ -723,7 +723,30 @@ class GuiAppState:
                                 self._rgb_lru.pop(k, None)
                             self._persist_queue_state()
                     except Exception as exc:
+                        import traceback as _tb
+
                         cap.flush()
+                        tb_raw = _tb.format_exc()
+                        tb_redacted = re.sub(r"[A-Za-z]:\\[^\"\n']*?([^\\\"\n']+)", r"\1", tb_raw)
+                        try:
+                            log_dir = self.data_root / "logs"
+                            log_dir.mkdir(parents=True, exist_ok=True)
+                            err_log = log_dir / "pipeline_errors.jsonl"
+                            if err_log.exists() and err_log.stat().st_size > 1_048_576:
+                                rot_log = log_dir / "pipeline_errors.jsonl.1"
+                                rot_log.unlink(missing_ok=True)
+                                err_log.replace(rot_log)
+                            rec = {
+                                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                "filename": nxt.filename,
+                                "error": str(exc),
+                                "config": eff,
+                                "traceback": tb_redacted[-4000:],
+                            }
+                            with err_log.open("a", encoding="utf-8") as fh_err:
+                                fh_err.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        except Exception:
+                            pass
                         with self.lock:
                             nxt.status = "error"
                             nxt.stage = "Error"

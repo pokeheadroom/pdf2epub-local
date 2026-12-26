@@ -493,6 +493,12 @@ def group_words_into_lines(words: list[RawWordBox]) -> list[RawLineBox]:
                 segments.append([wd])
             else:
                 segments[-1].append(wd)
+        # Re-merge full-justified single-column word bursts (e.g. 4 single words stretched ~19pt apart)
+        if len(segments) >= 3 and all(len(s) == 1 for s in segments):
+            gaps = [segments[k + 1][0].x0 - segments[k][-1].x1 for k in range(len(segments) - 1)]
+            span_w = segments[-1][-1].x1 - segments[0][0].x0
+            if max(gaps) <= max(28.0, avg_h * 3.4) and max(gaps) <= min(gaps) * 1.9 + 6.0 and span_w <= 280.0:
+                segments = [[wd for s in segments for wd in s]]
         for seg_idx, seg in enumerate(segments):
             txt = _join_segment_boxes(seg, avg_h, fragmented_row)
             if not txt:
@@ -823,6 +829,7 @@ def extract_native_page_images(
     Adobe CMYK `/Decode` inversion, and `/SMask` soft-mask alpha compositing onto white.
     Returns list of `{filename, bbox_pt, width, height}`.
     """
+    from hashlib import sha256 as _sha256
     from pdfminer.converter import PDFPageAggregator
     from pdfminer.layout import LTFigure, LTImage
 
@@ -841,6 +848,7 @@ def extract_native_page_images(
             pil_img = _decode_pdf_image_stream(stream, w, h, fallback_cs=getattr(obj, "colorspace", None))
             if pil_img is None:
                 return
+            c_hash = _sha256(f"{pil_img.width}x{pil_img.height}:".encode("ascii") + pil_img.convert("RGB").tobytes()).hexdigest()[:20]
             idx = len(extracted) + 1
             fname = f"native_{page_index + 1:03d}_{idx}.jpg"
             pil_img.save(str(out_dir / fname), format="JPEG", quality=88, optimize=True, progressive=True)
@@ -850,6 +858,7 @@ def extract_native_page_images(
                 "bbox_pt": [round(x0, 1), round(max(0.0, page_h - y1_b), 1), round(x1, 1), round(max(0.0, page_h - y0_b), 1)],
                 "width": int(pil_img.width),
                 "height": int(pil_img.height),
+                "content_hash": c_hash,
             })
         elif isinstance(obj, LTFigure):
             for child in obj:

@@ -563,7 +563,7 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
         label="llama.cpp Server (Windows CUDA 12.4)",
         category="vlm_runtime",
         filename="llama-b13642-bin-win-cuda-12.4-x64.zip",
-        rel_dest="llama/llama-b13642-bin-win-cuda-12.4-x64.zip",
+        rel_dest="llama-cuda/llama-b13642-bin-win-cuda-12.4-x64.zip",
         sources=(
             ToolsetSource(
                 label="GitHub Releases (ggml-org/llama.cpp b13642)",
@@ -584,7 +584,7 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
         label="llama.cpp CUDA 12.4 Runtime DLLs",
         category="vlm_runtime",
         filename="cudart-llama-bin-win-cuda-12.4-x64.zip",
-        rel_dest="llama/cudart-llama-bin-win-cuda-12.4-x64.zip",
+        rel_dest="llama-cuda/cudart-llama-bin-win-cuda-12.4-x64.zip",
         sources=(
             ToolsetSource(
                 label="GitHub Releases (ggml-org/llama.cpp b13642)",
@@ -605,7 +605,7 @@ ASSET_MANIFEST: tuple[ToolsetAsset, ...] = (
         label="llama.cpp Server (Windows Vulkan x64)",
         category="vlm_runtime",
         filename="llama-b13642-bin-win-vulkan-x64.zip",
-        rel_dest="llama/llama-b13642-bin-win-vulkan-x64.zip",
+        rel_dest="llama-vulkan/llama-b13642-bin-win-vulkan-x64.zip",
         sources=(
             ToolsetSource(
                 label="GitHub Releases (ggml-org/llama.cpp b13642)",
@@ -918,23 +918,36 @@ def resolve_asset_path(asset: ToolsetAsset, toolset_dir: Path) -> tuple[Path | N
         cli = shutil.which("epubcheck")
         return (Path(cli), "system") if cli else (None, "missing")
     if asset.category == "vlm_runtime":
-        ldir = toolset_dir / "llama"
         exe_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
-        if ldir.exists():
-            if asset.asset_id == "llama_cudart_cuda":
-                for p in ldir.rglob("cudart64*.dll"):
-                    if p.is_file():
-                        return p, "toolset"
-            else:
-                has_cuda = any(ldir.rglob("ggml-cuda*.dll")) or any(ldir.rglob("cudart64*.dll"))
-                has_vulkan = any(ldir.rglob("ggml-vulkan*.dll"))
-                if asset.asset_id == "llama_server_vulkan" and has_cuda and not has_vulkan:
-                    return None, "missing"
-                if asset.asset_id == "llama_server_cuda" and has_vulkan and not has_cuda:
-                    return None, "missing"
-                for p in ldir.rglob(exe_name):
-                    if p.is_file():
-                        return p, "toolset"
+        if asset.asset_id == "llama_cudart_cuda":
+            for sub in ("llama-cuda", "llama"):
+                ldir = toolset_dir / sub
+                if ldir.exists():
+                    for p in ldir.rglob("cudart64*.dll"):
+                        if p.is_file():
+                            return p, "toolset"
+        elif asset.asset_id == "llama_server_cuda":
+            for sub in ("llama-cuda", "llama"):
+                ldir = toolset_dir / sub
+                if ldir.exists():
+                    has_cuda = any(ldir.rglob("ggml-cuda*.dll")) or any(ldir.rglob("cudart64*.dll"))
+                    has_vulkan = any(ldir.rglob("ggml-vulkan*.dll"))
+                    if sub == "llama" and has_vulkan and not has_cuda:
+                        continue
+                    for p in ldir.rglob(exe_name):
+                        if p.is_file():
+                            return p, "toolset"
+        elif asset.asset_id == "llama_server_vulkan":
+            for sub in ("llama-vulkan", "llama"):
+                ldir = toolset_dir / sub
+                if ldir.exists():
+                    has_cuda = any(ldir.rglob("ggml-cuda*.dll")) or any(ldir.rglob("cudart64*.dll"))
+                    has_vulkan = any(ldir.rglob("ggml-vulkan*.dll"))
+                    if sub == "llama" and has_cuda and not has_vulkan:
+                        continue
+                    for p in ldir.rglob(exe_name):
+                        if p.is_file():
+                            return p, "toolset"
         cli = shutil.which("llama-server")
         return (Path(cli), "system") if (cli and asset.asset_id != "llama_cudart_cuda") else (None, "missing")
     managed = toolset_dir / asset.rel_dest

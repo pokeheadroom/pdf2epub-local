@@ -117,13 +117,125 @@ def strip_leader_noise(text: str) -> str:
     return re.sub(r"\s{2,}", " ", LEADER_NOISE_RE.sub(" ", text)).strip()
 
 
-class SpanishNormalizer:
-    """Fast, auditable, non-LLM Spanish post-OCR normalizer."""
+_SPANISH_ONLY_RULES = frozenset({
+    "brace_indice",
+    "cap_smallcaps_fix",
+    "de_bang_to_del",
+    "al_bang_to_al",
+    "el_bang_to_el",
+    "roman_il_to_ii",
+    "roman_im_to_iii",
+    "roman_l_to_i",
+    "l_as_i_bang",
+    "semi_as_i_bang",
+    "digit6_to_o_acute",
+    "pound_g_error",
+    "space_after_open_guillemet",
+    "space_before_close_guillemet",
+    "space_after_open_inv",
+})
 
-    def __init__(self, freq_file: Path | None = DEFAULT_FREQ_FILE, enable_symspell: bool = True):
+_LANG_STOPWORDS: dict[str, frozenset[str]] = {
+    "es": frozenset({
+        "de", "la", "que", "el", "en", "los", "del", "se", "las", "por", "un", "para",
+        "con", "una", "su", "al", "lo", "como", "más", "mas", "pero", "sus", "le", "ya",
+        "este", "esta", "entre", "cuando", "muy", "sin", "sobre", "también", "tambien",
+        "hasta", "donde", "desde", "todo", "todos", "esta", "estos", "estas", "había",
+        "fue", "era", "son", "ser", "han", "sido", "habían", "nos", "porque", "contra",
+    }),
+    "en": frozenset({
+        "the", "and", "of", "to", "in", "that", "is", "was", "for", "with", "as", "his",
+        "on", "be", "at", "by", "this", "had", "not", "are", "but", "from", "or", "have",
+        "an", "they", "which", "one", "you", "were", "their", "been", "would", "there",
+        "will", "more", "when", "into", "who", "its", "only", "could", "what", "about",
+    }),
+    "pt": frozenset({
+        "de", "que", "em", "um", "uma", "para", "com", "não", "nao", "os", "as", "do",
+        "da", "dos", "das", "por", "mais", "mas", "como", "foi", "são", "sao", "está",
+        "pelo", "pela", "pelos", "pelas", "muito", "nos", "nas", "se", "ao", "aos",
+        "ou", "ele", "ela", "eles", "elas", "isso", "isto", "esse", "essa", "entre",
+        "também", "tambem", "sobre", "depois", "sem", "mesmo", "quando", "onde", "até",
+    }),
+    "fr": frozenset({
+        "de", "la", "le", "les", "des", "et", "en", "un", "une", "du", "dans", "pour",
+        "que", "qui", "est", "pas", "sur", "plus", "par", "avec", "tout", "mais", "nous",
+        "vous", "ils", "elles", "sont", "cette", "ces", "son", "ses", "leur", "leurs",
+        "comme", "aussi", "entre", "être", "avoir", "aux", "fait", "même", "sans", "chez",
+    }),
+}
+
+_ISO_TO_TESS = {"es": "spa", "en": "eng", "pt": "por", "fr": "fra"}
+
+
+def detect_document_language(text: str, default: str = "es") -> str:
+    """Detect primary document language (`es`, `en`, `pt`, `fr`) via function-word voting.
+
+    Deterministic and dependency-free; returns `default` when text is too short or ambiguous.
+    """
+    toks = re.findall(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñàèìòùâêîôûãõçÀÈÌÒÙÂÊÎÔÛÃÕÇ]+", (text or "").lower())
+    if len(toks) < 25:
+        return default
+    counts = {lang: 0 for lang in _LANG_STOPWORDS}
+    for tok in toks[:6000]:
+        for lang, sw in _LANG_STOPWORDS.items():
+            if tok in sw:
+                counts[lang] += 1
+    # Boost unambiguous diacritic/orthographic markers per language
+    sample = " " + " ".join(toks[:6000]) + " "
+    if "ç" in sample or "ã" in sample or "õ" in sample:
+        counts["pt"] += 6
+    if "ñ" in sample or "¿" in (text or "")[:8000] or "¡" in (text or "")[:8000]:
+        counts["es"] += 6
+    if "ê" in sample and "cette" in sample:
+        counts["fr"] += 6
+    ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+    best_lang, best_hits = ranked[0]
+    runner_hits = ranked[1][1]
+    if best_hits < 8 or best_hits < max(runner_hits + 3, int(runner_hits * 1.15)):
+        return default
+    return best_lang
+
+
+def tesseract_lang_for_iso(iso_lang: str, tessdata_dir: Path | None = None) -> str:
+    """Map ISO-639-1 language to an installed Tesseract `.traineddata` code, with clean fallback."""
+    import os
+
+    target = _ISO_TO_TESS.get((iso_lang or "es").lower(), "spa")
+    cand_dirs: list[Path] = []
+    if tessdata_dir is not None:
+        cand_dirs.append(Path(tessdata_dir))
+    env_td = os.environ.get("TESSDATA_PREFIX", "").strip()
+    if env_td:
+        cand_dirs.append(Path(env_td))
+    try:
+        from .bootstrap import get_default_toolset_dir
+
+        cand_dirs.append(get_default_toolset_dir() / "tessdata")
+    except Exception:
+        pass
+    for sys_d in (
+        Path(r"C:\Program Files\Tesseract-OCR\tessdata"),
+        Path("/usr/share/tesseract-ocr/5/tessdata"),
+        Path("/usr/share/tesseract-ocr/4.00/tessdata"),
+        Path("/usr/share/tessdata"),
+    ):
+        cand_dirs.append(sys_d)
+
+    for code in (target, "eng", "spa"):
+        for d in cand_dirs:
+            if (d / f"{code}.traineddata").is_file():
+                return code
+    return target
+
+
+class SpanishNormalizer:
+    """Fast, auditable, non-LLM post-OCR normalizer (language-aware for es/en/pt/fr)."""
+
+    def __init__(self, freq_file: Path | None = DEFAULT_FREQ_FILE, enable_symspell: bool = True, language: str = "es"):
+        self.language = (language or "es").lower()
         self.words: dict[str, int] = {}
         self.sym: SymSpell | None = None
-        if freq_file and Path(freq_file).exists():
+        if self.language == "es" and freq_file and Path(freq_file).exists():
             sym = SymSpell(max_dictionary_edit_distance=1, prefix_length=7)
             for line in Path(freq_file).read_text(encoding="utf-8", errors="ignore").splitlines():
                 parts = line.split()
@@ -136,6 +248,28 @@ class SpanishNormalizer:
             if enable_symspell:
                 self.sym = sym
         self.stats: Counter[str] = Counter()
+
+    def set_language(self, language: str, freq_file: Path | None = DEFAULT_FREQ_FILE, enable_symspell: bool = True) -> None:
+        """Switch normalizer language cleanly once document language is detected."""
+        new_lang = (language or "es").lower()
+        if new_lang == self.language:
+            return
+        self.language = new_lang
+        if new_lang == "es" and not self.words and freq_file and Path(freq_file).exists():
+            sym = SymSpell(max_dictionary_edit_distance=1, prefix_length=7)
+            for line in Path(freq_file).read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    w = parts[0].lower()
+                    freq = int(parts[1])
+                    self.words[w] = freq
+                    if enable_symspell and len(w) >= 2:
+                        sym.create_dictionary_entry(w, freq)
+            if enable_symspell:
+                self.sym = sym
+        elif new_lang != "es":
+            self.words = {}
+            self.sym = None
 
     def is_known_word(self, token: str) -> bool:
         tl = token.lower()
@@ -157,6 +291,8 @@ class SpanishNormalizer:
         s = s.replace("\u00ad", "")
         s = s.replace("\u00a0", " ")
         for name, pat, repl in SAFE_REGEX_RULES:
+            if self.language != "es" and name in _SPANISH_ONLY_RULES:
+                continue
             if callable(repl):
                 changed = 0
 
@@ -180,7 +316,7 @@ class SpanishNormalizer:
 
     def repair_leading_digit_tokens(self, text: str) -> str:
         """Repair OCR tokens like `0idores`, `1estigo`, `1an` strictly when dictionary-verified."""
-        if not self.words:
+        if self.language != "es" or not self.words:
             return text
 
         def _fix_ld(m: re.Match[str]) -> str:
@@ -201,6 +337,8 @@ class SpanishNormalizer:
 
     def repair_obvious_tokens(self, text: str) -> str:
         """Conservative SymSpell + classic glyph-swap correction (edit-dist 1 only)."""
+        if self.language != "es":
+            return text
         text = self.repair_leading_digit_tokens(text)
         if not self.sym:
             return text

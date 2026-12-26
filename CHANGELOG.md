@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.10 — Document Mode, Crash Fix, Multilingual TOC/Language Detection, Header Deduplication & Visual QA Hardening
+
+### Fixed
+- **Crash on embedded citations matching bigram-stutter heuristics (`pipeline.py`, `recovery.py`):** Fixed `ocr_masked_canvas()` being invoked with the wrong keyword argument (`is_narrow_sidebar` → `is_narrow_side_col`) and forwarded detected `ocr_lang`. Also excluded dotted initials (`[A-Za-z]\.`) from `single_alpha_ratio` and `_DUP_BIGRAM_RE` so citations like `"A A. G."` and alphabetical name indexes (`"A. M.: 212"`) no longer trigger false spacing anomalies or unnecessary re-OCR (resolving a `TypeError` crash on born-digital books in hybrid mode and collapsing a 218 MB fixed-layout fallback down to a 1.72 MB searchable EPUB).
+- **Empty `<dc:title>` (`EPUBCheck RSC-005`) and junk DTP/OS metadata (`structure.py`, `epub_builder.py`, `pipeline.py`):** Added junk filters for QuarkXPress/Word/filename titles (`.qxd`, `.indd`, `.pdf`, `Untitled`, etc.) and generic/non-author strings (`usuario`, `Administrador`, `qw`, `Contents`, subtitle fragments), added largest-font title inference for born-digital page 1 plus front-matter and cleaned-filename fallbacks, restricted `"by/por"` author inference to short proper-name lines, and guarded `write_epub3()` against zero-length `<dc:title>`.
+- **Scan-filename PDF bookmarks flooding chapters (`structure.py`, `pipeline.py`):** Added `filter_junk_bookmarks()` to reject numeric/page-label/filename bookmarks (`_003`, `868`, `page_012`, `IMG_001`) and discard bookmark trees when ≥ 70% of entries (≥ 8 items) are auto-generated labels (fixing an English book over-split from **455 fake chapters → 24 real chapters**).
+- **TOC parsing, continuation pages, negative offsets & unguarded fuzzy matching (`structure.py`, `layout.py`, `pipeline.py`):**
+  - Recognized multilingual TOC headers (`CONTENTS`, `TABLE OF CONTENTS`, `ÍNDICE`, `SUMARIO`, `SUMÁRIO`, `SOMMAIRE`, `TABLE DES MATIÈRES`), trailing page numbers (`ÍNDICE 9`), running uppercase TOC headers, and continuation pages (including wrapped page numbers below dotted leaders).
+  - Attached standalone date/byline lines in dotted-leader TOCs to the preceding entry instead of prepending them onto the next entry, preventing `sumario_style` misclassification.
+  - Widened printed-page offset voting to `[-40, 200]` for PDFs missing front-matter leaves, matched reflow TOC splits by `printed_page` first to prevent duplicate splits, and banned loose cross-book fuzzy matching when `te.pdf_page is None`.
+  - Added body-heading chapter fallback in `convert_hybrid_illustrated_book()` when neither a printed TOC nor valid bookmarks exist.
+- **Repeating header/footer/logo banner deduplication (`pdf_backend.py`, `layout_onnx.py`, `pipeline.py`):** Hashed extracted native XObject images (`SHA-256`) and suppressed repeating small boilerplate banners appearing across `≥ 3` pages (`≥ 40%` of pages, `< 25%` page area).
+- **Repeating top-margin badges & justified 2-col bursts (`layout.py`, `pdf_backend.py`):** Extended top-margin header stripping to `0.102 * ph` with exact repeating badge detection (e.g., bold journal issue badges) and merged equal-gap single-column justified word bursts.
+- **English/multilingual OCR, normalization & EPUB chrome (`normalize.py`, `ocr.py`, `epub_builder.py`, `pipeline.py`, `recovery.py`):** Added stopword-based `detect_document_language()` (`es`/`en`/`pt`/`fr`) driving `<dc:language>`, installed Tesseract `.traineddata` selection, disabling Spanish-only regex/SymSpell rules and clearing Spanish dictionary state on non-Spanish documents, neutralizing `_score_quality()` dict-hit baseline when no dictionary is active, and localizing EPUB nav/landmark/front-matter labels.
+
+### Added
+- **Auto standalone-document mode (`pipeline.py`):** Short/medium born-digital documents whose page 1 is dense text (`n ≤ 60`, `chars ≥ 500`, `photo_score < 0.15`, no front colophon) automatically omit synthetic `cover.xhtml`, `title.xhtml`, `synopsis.xhtml`, `back_cover_info.xhtml`, and bibliography-as-blurb extraction so articles, papers, and briefs convert directly into clean reflowable EPUBs.
+- **Runtime diagnostics & backend isolation (`bootstrap.py`, `vlm_ocr.py`, `gui_server.py`):** Isolated `llama-cuda/` and `llama-vulkan/` extraction directories (preserving legacy `llama/` fallback lookup) to prevent cross-backend DLL overwrites, added rotating path-redacted `logs/pipeline_errors.jsonl` crash logging, and emitted a warning when fixed-layout mode rasterizes ≥ 80% born-digital text PDFs.
+- **10 new generalized regression unit tests (`tests/test_v210_regressions.py`, `112/112` passing).**
+
 ## 2.1.1 — Fix `.gguf`/`.jinja` `.part` Validation Bug, Expanded Official Mirrors & Wizard Retry/Skip/Import Recovery
 
 ### Fixed

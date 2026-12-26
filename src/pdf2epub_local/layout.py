@@ -71,6 +71,11 @@ def _extract_folio_from_line(txt: str) -> int | None:
     m2 = re.match(r"^(\d{1,4})\s+[A-ZÁÉÍÓÚÜÑ“\"'.]", t)
     if m2:
         return int(m2.group(1))
+    m2b = re.match(r"^(\d{1,4})(?=[A-ZÁÉÍÓÚÜÑ]{4,})", t)
+    if m2b:
+        v = int(m2b.group(1))
+        if 1 <= v <= 1899:
+            return v
     m3 = re.search(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ.\"'”…]\s+(\d{1,4})$", t)
     if m3:
         return int(m3.group(1))
@@ -82,7 +87,7 @@ def _is_header_or_folio_line(
 ) -> tuple[bool, int | None]:
     t = ln.text.strip()
     yc = 0.5 * (ln.y0 + ln.y1)
-    if yc < 0.088 * ph:
+    if yc < 0.102 * ph:
         folio = _extract_folio_from_line(t)
         # Never strip a bold display chapter title (e.g., short all-caps "PEN" at 28pt over 20pt body)
         if folio is None and ln.is_bold and page_med_fs > 0 and ln.font_size >= page_med_fs * 1.20:
@@ -404,21 +409,28 @@ def clean_pages_and_infer_offset(
                     bottom_counts[norm_key] += 1
     repeated_footers = {k for k, v in bottom_counts.items() if v >= 3}
 
-    # Pass 0b: detect repeating top-margin running headers (including Title-Case & mixed-case!)
+    # Pass 0b: detect repeating top-margin running headers (including Title-Case, mixed-case & masthead badges!)
     top_counts: Counter[str] = Counter()
+    top_exact_counts: Counter[str] = Counter()
     for pno in sorted(ocr_pages):
         res = ocr_pages[pno]
         seen_top: set[str] = set()
+        seen_exact: set[str] = set()
         for ln in res.lines:
             yc = 0.5 * (ln.y0 + ln.y1)
-            if res.height > 0 and yc < 0.088 * res.height:
+            if res.height > 0 and yc < 0.102 * res.height:
                 raw_t = ln.text.strip()
                 norm_top = re.sub(r"[^a-záéíóúüñ\s]+", " ", raw_t.lower())
                 norm_top = re.sub(r"\s+", " ", norm_top).strip()
                 if 4 <= len(norm_top) <= 75 and norm_top not in seen_top:
                     seen_top.add(norm_top)
                     top_counts[norm_top] += 1
+                ex_key = re.sub(r"\s+", " ", raw_t.lower()).strip()
+                if 2 <= len(ex_key) <= 45 and ex_key not in seen_exact:
+                    seen_exact.add(ex_key)
+                    top_exact_counts[ex_key] += 1
     repeated_headers = {k for k, v in top_counts.items() if v >= 3}
+    repeated_exact_headers = {k for k, v in top_exact_counts.items() if v >= 3}
 
     raw_cleaned: list[tuple[PageTextResult, str, int | None, list[LineBox]]] = []
     offset_votes: Counter[int] = Counter()
@@ -439,12 +451,16 @@ def clean_pages_and_infer_offset(
         for ln in res.lines:
             is_hf, f = _is_header_or_folio_line(ln, res.width, res.height, page_med_fs=page_med_fs)
             yc_ln = 0.5 * (ln.y0 + ln.y1)
-            if not is_hf and repeated_headers and res.height > 0 and yc_ln < 0.088 * res.height:
-                if not (ln.is_bold and page_med_fs > 0 and ln.font_size >= page_med_fs * 1.20):
-                    nk_t = re.sub(r"\s+", " ", re.sub(r"[^a-záéíóúüñ\s]+", " ", ln.text.strip().lower())).strip()
-                    if nk_t in repeated_headers:
-                        is_hf = True
-                        f = _extract_folio_from_line(ln.text)
+            if not is_hf and (repeated_headers or repeated_exact_headers) and res.height > 0 and yc_ln < 0.102 * res.height:
+                ex_k = re.sub(r"\s+", " ", ln.text.strip().lower()).strip()
+                nk_t = re.sub(r"\s+", " ", re.sub(r"[^a-záéíóúüñ\s]+", " ", ln.text.strip().lower())).strip()
+                # Exact repeating top-band tokens (e.g. journal issue badges `N° 7`) strip regardless of bold/size
+                if ex_k in repeated_exact_headers and (yc_ln < 0.065 * res.height or not (ln.is_bold and page_med_fs > 0 and ln.font_size >= page_med_fs * 1.20)):
+                    is_hf = True
+                    f = _extract_folio_from_line(ln.text)
+                elif not (ln.is_bold and page_med_fs > 0 and ln.font_size >= page_med_fs * 1.20) and nk_t in repeated_headers:
+                    is_hf = True
+                    f = _extract_folio_from_line(ln.text)
             if not is_hf and repeated_footers and yc_ln > 0.905 * res.height:
                 nk = re.sub(r"[\d\s]+", " ", ln.text.strip().lower()).strip()
                 if nk in repeated_footers:
@@ -458,7 +474,7 @@ def clean_pages_and_infer_offset(
                 body_lines.append(ln)
         if folio is not None:
             diff = pno - folio
-            if -5 <= diff <= 120:
+            if -40 <= diff <= 200:
                 offset_votes[diff] += 1
         raw_cleaned.append((res, " ".join(hdr_parts), folio, body_lines))
 

@@ -241,7 +241,7 @@ def _score_quality(text: str, normalizer: SpanishNormalizer) -> float:
     toks = re.findall(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,}", text)
     if not toks:
         return 0.0
-    dict_hit = normalizer.dict_hit_rate(text)
+    dict_hit = normalizer.dict_hit_rate(text) if normalizer.words else 0.85
     repl = text.count("\ufffd")
     diw = len(
         re.findall(

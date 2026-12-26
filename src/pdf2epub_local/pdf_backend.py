@@ -32,6 +32,7 @@ class RawWordBox:
     is_italic: bool = False
     font_size: float = 0.0
     runs: list[tuple[str, bool, bool]] | None = None
+    color_hex: str = ""
 
 
 @dataclass
@@ -47,6 +48,7 @@ class RawLineBox:
     is_bold: bool = False
     is_italic: bool = False
     style_runs: list[tuple[str, bool, bool]] | None = None
+    color_hex: str = ""
 
 
 @dataclass
@@ -176,7 +178,12 @@ def render_page_rgb_from_doc(doc: pdfium.PdfDocument, page_index: int, dpi: int 
 
 
 def _char_style_from_pdfium(tp_raw: Any, idx: int, font_buf: Any, flags_c: Any) -> tuple[bool, bool, float]:
-    """Query font bold/italic flags and point size for a single character index in PDFium."""
+    """Query font bold/italic flags and point size for a single character index in PDFium.
+
+    Checks explicit font-name weight descriptors *before* `FPDFText_GetFontWeight()` because
+    some subsetted sans-serif fonts (e.g., `Amiko-Regular`) report bogus weights >= 600
+    (even 1400+) while italic/bold variants report 545.
+    """
     import ctypes
     import pypdfium2.raw as pdf_raw
 
@@ -189,7 +196,12 @@ def _char_style_from_pdfium(tp_raw: Any, idx: int, font_buf: Any, flags_c: Any) 
         fl = int(flags_c.value)
         wt = int(pdf_raw.FPDFText_GetFontWeight(tp_raw, idx)) if hasattr(pdf_raw, "FPDFText_GetFontWeight") else 400
         fsize = float(pdf_raw.FPDFText_GetFontSize(tp_raw, idx) or 0.0)
-        is_bold = (wt >= 600) or any(k in fname for k in ("bold", "black", "heavy", "semibold", "demi"))
+        if any(k in fname for k in ("bold", "black", "heavy", "semibold", "demi", "extrab", "ultrab")):
+            is_bold = True
+        elif any(k in fname for k in ("regular", "normal", "book", "roman", "light", "thin", "extralight", "ultralight", "medium")):
+            is_bold = False
+        else:
+            is_bold = wt >= 600
         is_italic = bool(fl & 0x40) or any(k in fname for k in ("italic", "oblique", "slant"))
     except Exception:
         pass
@@ -214,10 +226,16 @@ def _assemble_words_from_charboxes(
 
     font_buf = ctypes.create_string_buffer(256) if include_styles else None
     flags_c = ctypes.c_int(0) if include_styles else None
+    rc_c = ctypes.c_uint(0) if include_styles else None
+    gc_c = ctypes.c_uint(0) if include_styles else None
+    bc_c = ctypes.c_uint(0) if include_styles else None
+    ac_c = ctypes.c_uint(0) if include_styles else None
+    import pypdfium2.raw as _pdf_raw_col
 
     words: list[RawWordBox] = []
     cur_chars: list[str] = []
     cur_runs: list[list[Any]] = []
+    cur_colors: list[str] = []
     cur_x0 = cur_y0 = cur_x1 = cur_y1 = 0.0
     cur_bold = False
     cur_italic = False
@@ -227,12 +245,13 @@ def _assemble_words_from_charboxes(
     prev_h = 8.0
 
     def _flush() -> None:
-        nonlocal cur_chars, cur_runs, cur_bold, cur_italic, cur_fsize
+        nonlocal cur_chars, cur_runs, cur_colors, cur_bold, cur_italic, cur_fsize
         if not cur_chars:
             return
         w_txt = "".join(cur_chars).strip()
         if w_txt:
             runs_out = None
+            dom_col = ""
             if include_styles and cur_runs:
                 runs_out = [(r[0], bool(r[1]), bool(r[2])) for r in cur_runs if r[0]]
                 # Keep majority bold/italic on the word box itself
@@ -241,6 +260,11 @@ def _assemble_words_from_charboxes(
                     if tot_a > 0:
                         cur_bold = (sum(sum(1 for c in t if c.isalpha()) for t, b, _i in runs_out if b) / tot_a) >= 0.55
                         cur_italic = (sum(sum(1 for c in t if c.isalpha()) for t, _b, it in runs_out if it) / tot_a) >= 0.55
+            if include_styles and cur_colors:
+                sat_cols = [c for c in cur_colors if c]
+                if sat_cols and len(sat_cols) >= len(cur_colors) * 0.5:
+                    from collections import Counter as _Ctr
+                    dom_col = _Ctr(sat_cols).most_common(1)[0][0]
             words.append(
                 RawWordBox(
                     x0=cur_x0,
@@ -252,10 +276,12 @@ def _assemble_words_from_charboxes(
                     is_italic=cur_italic,
                     font_size=round(cur_fsize, 1),
                     runs=runs_out,
+                    color_hex=dom_col,
                 )
             )
         cur_chars = []
         cur_runs = []
+        cur_colors = []
         cur_bold = False
         cur_italic = False
         cur_fsize = 0.0
@@ -304,8 +330,19 @@ def _assemble_words_from_charboxes(
 
         ch_b = ch_i = False
         ch_fs = 0.0
+        ch_col = ""
         if include_styles:
             ch_b, ch_i, ch_fs = _char_style_from_pdfium(tp.raw, i, font_buf, flags_c)
+            if hasattr(_pdf_raw_col, "FPDFText_GetFillColor"):
+                try:
+                    if _pdf_raw_col.FPDFText_GetFillColor(
+                        tp.raw, i, ctypes.byref(rc_c), ctypes.byref(gc_c), ctypes.byref(bc_c), ctypes.byref(ac_c)
+                    ):
+                        rr, gg, bb = int(rc_c.value), int(gc_c.value), int(bc_c.value)
+                        if (max(rr, gg, bb) - min(rr, gg, bb)) >= 45 and min(rr, gg, bb) <= 220:
+                            ch_col = f"#{rr:02x}{gg:02x}{bb:02x}"
+                except Exception:
+                    ch_col = ""
 
         if not cur_chars:
             cur_chars = [ch]
@@ -313,6 +350,8 @@ def _assemble_words_from_charboxes(
             if include_styles:
                 cur_bold, cur_italic, cur_fsize = ch_b, ch_i, ch_fs
                 cur_runs = [[ch, ch_b, ch_i]]
+                if ch.isalnum():
+                    cur_colors = [ch_col]
         else:
             cur_chars.append(ch)
             cur_x0 = min(cur_x0, x0)
@@ -326,6 +365,8 @@ def _assemble_words_from_charboxes(
                     cur_runs[-1][0] += ch
                 else:
                     cur_runs.append([ch, ch_b, ch_i])
+                if ch.isalnum():
+                    cur_colors.append(ch_col)
 
         prev_ch = ch
         prev_x0, prev_y0, prev_x1, prev_yc, prev_h = x0, y0, x1, yc, ch_h
@@ -364,7 +405,7 @@ def _clip_words_to_crop_x(words: list[RawWordBox], crop_win: tuple[float, float]
             RawWordBox(
                 x0=x0, y0=wd.y0, x1=x1, y1=wd.y1, text=wd.text,
                 is_bold=wd.is_bold, is_italic=wd.is_italic,
-                font_size=wd.font_size, runs=wd.runs,
+                font_size=wd.font_size, runs=wd.runs, color_hex=wd.color_hex,
             )
         )
     return kept
@@ -605,7 +646,14 @@ def _cluster_column_words_into_lines(
                 and len(wd.text.strip()) <= 4
                 and wd is row[-1]
             )
-            if gap > gap_thr or is_outer_folio:
+            style_col_split = (
+                gap >= max(14.0, med_h * 1.0)
+                and (
+                    (bool(prev_wd.color_hex or wd.color_hex) and prev_wd.color_hex != wd.color_hex)
+                    or (prev_wd.font_size > 0 and wd.font_size > 0 and abs(wd.font_size - prev_wd.font_size) >= 3.0)
+                )
+            )
+            if gap > gap_thr or is_outer_folio or style_col_split:
                 segments.append([wd])
             else:
                 segments[-1].append(wd)
@@ -717,6 +765,12 @@ def group_words_into_lines(words: list[RawWordBox]) -> list[RawLineBox]:
                 styles_seen = {(bool(r[1]), bool(r[2])) for r in raw_seg_runs if r[0].strip()}
                 if len(styles_seen) > 1:
                     line_runs = [(str(r[0]), bool(r[1]), bool(r[2])) for r in raw_seg_runs]
+            ln_col = ""
+            col_votes = [w.color_hex for w in seg if w.color_hex and any(c.isalnum() for c in w.text)]
+            alpha_cnt_all = sum(1 for w in seg if any(c.isalnum() for c in w.text))
+            if col_votes and alpha_cnt_all > 0 and len(col_votes) >= alpha_cnt_all * 0.55:
+                from collections import Counter as _LCtr
+                ln_col = _LCtr(col_votes).most_common(1)[0][0]
             lines.append(
                 RawLineBox(
                     x0=round(x0, 1),
@@ -730,6 +784,7 @@ def group_words_into_lines(words: list[RawWordBox]) -> list[RawLineBox]:
                     is_bold=ln_bold,
                     is_italic=ln_italic,
                     style_runs=line_runs,
+                    color_hex=ln_col,
                 )
             )
     return lines
@@ -897,14 +952,26 @@ def open_pdf(pdf_path: Path | str) -> pdfium.PdfDocument:
 
 
 def page_has_full_image(doc: pdfium.PdfDocument, page_index: int) -> bool:
-    """Check if a page carries a raster image covering >= 85% of the page area."""
+    """Check if a page carries a visible raster image covering >= 85% of the CropBox area."""
     page = doc[page_index]
     try:
-        pw, ph = page.get_size()
-        parea = max(1.0, pw * ph)
+        cb = page.get_cropbox() or page.get_mediabox()
+        if cb and (float(cb[2]) - float(cb[0])) > 10.0 and (float(cb[3]) - float(cb[1])) > 10.0:
+            vx0, vy0, vx1, vy1 = [float(v) for v in cb]
+        else:
+            pw, ph = page.get_size()
+            vx0, vy0, vx1, vy1 = 0.0, 0.0, float(pw), float(ph)
+        parea = max(1.0, (vx1 - vx0) * (vy1 - vy0))
         for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE]):
             left, bottom, right, top = obj.get_bounds()
-            area = max(0.0, right - left) * max(0.0, top - bottom)
+            # Clamp to visible CropBox so off-page/spread-clipped objects never fake a full-page scan
+            ix0 = max(vx0, float(left))
+            iy0 = max(vy0, float(bottom))
+            ix1 = min(vx1, float(right))
+            iy1 = min(vy1, float(top))
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            area = (ix1 - ix0) * (iy1 - iy0)
             if area / parea >= 0.85:
                 return True
         return False
@@ -1064,6 +1131,18 @@ def extract_native_page_images(
             except Exception:
                 w, h = 0, 0
             if w < min_px or h < min_px:
+                return
+            # Skip images clipped outside the visible vertical bounds, thin decorative sidebars, or full-page wallpapers
+            if y1_b <= 2.0 or y0_b >= page_h - 2.0:
+                return
+            w_pt = max(0.0, x1 - x0)
+            h_pt = max(0.0, min(page_h, y1_b) - max(0.0, y0_b))
+            min_pt = min(w_pt, h_pt)
+            max_pt = max(1.0, max(w_pt, h_pt))
+            if min_pt < 44.0 and (min_pt / max_pt) < 0.22:
+                return
+            page_w_est = (crop_win[1] - crop_win[0]) if crop_win is not None else max(612.0, x1)
+            if (w_pt * h_pt) / max(1.0, page_w_est * page_h) >= 0.88:
                 return
             pil_img = _decode_pdf_image_stream(stream, w, h, fallback_cs=getattr(obj, "colorspace", None))
             if pil_img is None:

@@ -326,6 +326,7 @@ def write_epub3(
     fixed_layout: bool = False,
     viewport: tuple[int, int] | None = None,
     cover_asset_id: str = "cover-img",
+    custom_css: str | None = None,
 ) -> dict[str, Any]:
     page_list = page_list or []
     book_uid = f"urn:isbn:{meta.isbn_primary}" if meta.isbn_primary else f"urn:uuid:{uuid.uuid4()}"
@@ -335,7 +336,7 @@ def write_epub3(
     safe_chapters = [(ch, _safe_oebps_href(ch.filename)) for ch in chapters]
 
     safe_title = (meta.title or "").strip() or "Untitled"
-    css_bytes = (FXL_CSS if fixed_layout else REFLOW_CSS).encode("utf-8")
+    css_bytes = ((FXL_CSS if fixed_layout else (custom_css or REFLOW_CSS))).encode("utf-8")
     nav_bytes = _build_nav_xhtml(safe_title, nav_entries, landmarks, page_list, lang=meta.language)
     ncx_bytes = _build_ncx(book_uid, safe_title, nav_entries)
 

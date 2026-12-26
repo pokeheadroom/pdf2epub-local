@@ -64,7 +64,9 @@ def classify_page_layer_mode(
         return "blank"
     if n_images == 0:
         return "native_text_only"
-    if has_smask or is_ocr_overlay or has_full_page_image:
+    # Discrete transparent PNG illustrations/icons use `/SMask` alongside visible vector text;
+    # full-page MRC scans with `/SMask` are already caught by `is_ocr_overlay` / `has_full_page_image`.
+    if is_ocr_overlay or has_full_page_image:
         return "flattened_raster"
     if visible_chars >= 20:
         return "native_separated"

@@ -34,7 +34,19 @@ from .diagnostics import (
     set_active_error_log_dir,
     validate_or_reset_cache,
 )
+from .design_style import (
+    assemble_pullquote_blocks,
+    build_clean_html_table_from_words,
+    classify_semantic_paragraph,
+    detect_book_design_profile,
+    detect_table_boxes_from_layout,
+    is_sparse_divider_page,
+    render_dynamic_epub_css,
+    save_table_crop_jpeg,
+    wcag_safe_color_hex,
+)
 from .epub_builder import (
+    REFLOW_CSS,
     EpubAsset,
     EpubChapter,
     make_synopsis_html,
@@ -435,7 +447,8 @@ def _is_toc_continuation_text(txt: str) -> bool:
         if re.search(r"(?:\.\s*){3,}\d{1,4}\s*$|\s{2,}\d{1,4}\s*$|…\s*\d{1,4}\s*$", ln)
     )
     dot_only_hits = sum(1 for ln in lines if re.search(r"(?:\.\s*){4,}", ln))
-    return leader_hits >= 2 or dot_only_hits >= 3
+    pag_hits = len(re.findall(r"(?:/\s*)?p[aá]g\.?\s*\d+", txt or "", re.I))
+    return leader_hits >= 2 or dot_only_hits >= 3 or pag_hits >= 3
 
 
 def _enrich_metadata_from_title_and_colophon(
@@ -919,6 +932,7 @@ def _render_paragraphs_html(
     paras: list[CleanParagraph],
     footnotes: list[CleanParagraph],
     inserted_plates: list[tuple[str, str]] | None = None,
+    divider_pnos: set[int] | None = None,
 ) -> tuple[str, int]:
     parts: list[str] = []
     if inserted_plates:
@@ -937,7 +951,29 @@ def _render_paragraphs_html(
 
     first_after_heading = True
     seen_pbreaks: set[int] = set()
-    for cp in paras:
+    div_set = divider_pnos or set()
+    p_idx = 0
+    while p_idx < len(paras):
+        cp = paras[p_idx]
+        if cp.pdf_page in div_set and cp.kind in ("h1", "h2"):
+            div_pb = ""
+            eff_pg = cp.printed_page if cp.printed_page is not None else cp.pdf_page
+            if eff_pg is not None and eff_pg not in seen_pbreaks:
+                seen_pbreaks.add(eff_pg)
+                div_pb = f'<span id="pg_{eff_pg}" epub:type="pagebreak" role="doc-pagebreak" aria-label="Página {eff_pg}"/>'
+            sub_html = ""
+            if p_idx + 1 < len(paras) and paras[p_idx + 1].pdf_page == cp.pdf_page and paras[p_idx + 1].kind in ("h2", "p") and len(paras[p_idx + 1].text) <= 80:
+                sub_html = f'\n      <p class="divider-sub">{_esc(paras[p_idx + 1].text)}</p>'
+                p_idx += 1
+            parts.append(
+                f'    <div class="part-divider">{div_pb}\n'
+                f'      <h1 class="divider-title">{_esc(cp.text)}</h1>{sub_html}\n'
+                f'    </div>'
+            )
+            first_after_heading = True
+            p_idx += 1
+            continue
+
         pb = ""
         eff_pg = cp.printed_page if cp.printed_page is not None else cp.pdf_page
         if eff_pg is not None and eff_pg not in seen_pbreaks:
@@ -950,10 +986,17 @@ def _render_paragraphs_html(
             parts.append(f"    <h2>{pb}{_esc(cp.text)}</h2>")
             first_after_heading = True
         else:
-            cls = ' class="first"' if first_after_heading else ""
+            sem = classify_semantic_paragraph(cp.text, is_italic=bool(cp.is_italic))
             rendered_txt = _link_inline_footnotes(cp.text, cp.pdf_page, fn_labels_by_page.get(cp.pdf_page, set()), linked_keys)
-            parts.append(f"    <p{cls}>{pb}{rendered_txt}</p>")
+            if sem == "callout":
+                parts.append(f'    <aside class="callout"><p>{pb}{rendered_txt}</p></aside>')
+            elif sem == "pullquote":
+                parts.append(f'    <blockquote class="pullquote"><p>{pb}{rendered_txt}</p></blockquote>')
+            else:
+                cls = ' class="first"' if first_after_heading else ""
+                parts.append(f"    <p{cls}>{pb}{rendered_txt}</p>")
             first_after_heading = False
+        p_idx += 1
 
     if footnotes:
         parts.append('    <section class="footnotes" epub:type="footnotes">')
@@ -1795,10 +1838,27 @@ def convert_reflowable_book(
         seen_pl: set[int] = set()
         footnote_links_created = 0
         emitted_chapters_meta: list[tuple[str, str, list[int]]] = []
+        design_profile_r = detect_book_design_profile(pdf_path)
+        print(
+            f"  [Design] font={design_profile_r.font_class} ({design_profile_r.dominant_font_name or 'scanned'}) "
+            f"para={design_profile_r.paragraph_style} accent={design_profile_r.accent_hex}",
+            flush=True,
+        )
+        divider_pnos_r: set[int] = {
+            pno_d
+            for pno_d, res_d in ocr_pages.items()
+            if pno_d not in toc_pnos
+            and pno_d not in name_index_pnos
+            and pno_d not in front_colophon_pnos
+            and is_sparse_divider_page(res_d.lines, res_d.width, res_d.height)
+        }
+        custom_css_r = render_dynamic_epub_css(REFLOW_CSS, design_profile_r)
         for idx, s in enumerate(merged_secs, start=1):
             fname = f"ch_{idx:03d}.xhtml"
             cid = f"ch-{idx:03d}"
-            body_html, n_fn_links = _render_paragraphs_html(s["paras"], s["footnotes"], s.get("plates"))
+            body_html, n_fn_links = _render_paragraphs_html(
+                s["paras"], s["footnotes"], s.get("plates"), divider_pnos=divider_pnos_r
+            )
             footnote_links_created += n_fn_links
             chapters.append(EpubChapter(id=cid, filename=fname, title=s["title"], body_html=body_html))
             emitted_chapters_meta.append((fname, s["title"], list(s["printed_pages"])))
@@ -1853,6 +1913,7 @@ def convert_reflowable_book(
             page_list=page_list,
             fixed_layout=False,
             cover_asset_id="" if standalone_doc_r else "cover-img",
+            custom_css=custom_css_r,
         )
     finally:
         doc.close()
@@ -1886,6 +1947,7 @@ def convert_reflowable_book(
         "cover": cover_info,
         "metadata": asdict(meta),
         "toc_parsed_count": len(toc_entries),
+        "design_profile": asdict(design_profile_r),
         "epub": epub_info,
         "epubcheck": qa,
         "normalizer_stats": dict(normalizer.stats),
@@ -2098,6 +2160,16 @@ def convert_hybrid_illustrated_book(
                 and p.pdf_page >= 4
             ]
         todo_pnos = [pno for pno in target_pnos if pno not in hybrid_pages]
+        design_profile_h = detect_book_design_profile(pdf_path)
+        print(
+            f"  [Design] font={design_profile_h.font_class} ({design_profile_h.dominant_font_name or 'scanned'}) "
+            f"para={design_profile_h.paragraph_style} accent={design_profile_h.accent_hex}",
+            flush=True,
+        )
+        custom_css_h = render_dynamic_epub_css(REFLOW_CSS, design_profile_h)
+        table_meta_by_pno: dict[int, list[dict[str, Any]]] = {}
+        tables_extracted_count = 0
+
         if todo_pnos:
             print(
                 f"  [Hybrid] Phase A: layout/figure extraction on {len(todo_pnos)} pages (PP_DOC_LAYOUTV3 + native XObjects)...",
@@ -2149,13 +2221,82 @@ def convert_hybrid_illustrated_book(
 
                 if page_prof.layer_mode == "native_text_only" and page_prof.chars >= 20:
                     from .ocr import extract_embedded_lines
+                    from .pdf_backend import extract_page_words_and_text as _epw_tbl
 
                     _pw2, _ph2, emb_lines = extract_embedded_lines(doc, pno - 1)
                     emb_lines, rec_ev = _recover_embedded_lines_if_spaced(
                         pdf_path, doc, pno, emb_lines, [], float(pw_pt), float(ph_pt),
                         normalizer, is_two_col=(page_prof.cols_est >= 2), ocr_lang=ocr_lang,
                     )
-                    if emb_lines:
+                    if layout_engine is not None and emb_lines:
+                        try:
+                            rgb_tbl = render_page_rgb(doc, pno - 1, dpi=110)
+                            th_px, tw_px = rgb_tbl.shape[:2]
+                            out_tbl = layout_engine(cv2.cvtColor(rgb_tbl, cv2.COLOR_RGB2BGR))
+                            _pw_t, _ph_t, _r_t, _txt_t, page_words = _epw_tbl(doc, pno - 1)
+                            t_boxes_pt: list[list[float]] = []
+                            for tb_raw, t_cls, t_sc in zip(out_tbl.boxes, out_tbl.class_names, out_tbl.scores):
+                                cn = str(t_cls).lower()
+                                if cn not in ("table", "image") or float(t_sc) < 0.55:
+                                    continue
+                                bx0, by0, bx1, by1 = [float(v) for v in tb_raw]
+                                area_f = ((bx1 - bx0) * (by1 - by0)) / max(1.0, float(tw_px * th_px))
+                                if area_f < 0.04 or (bx1 - bx0) < tw_px * 0.30 or (by1 - by0) < th_px * 0.08:
+                                    continue
+                                bp = [
+                                    round(bx0 * float(pw_pt) / tw_px, 1),
+                                    round(by0 * float(ph_pt) / th_px, 1),
+                                    round(bx1 * float(pw_pt) / tw_px, 1),
+                                    round(by1 * float(ph_pt) / th_px, 1),
+                                ]
+                                in_words = [
+                                    wd for wd in page_words
+                                    if (wd.text or "").strip()
+                                    and bp[0] - 2 <= 0.5 * (wd.x0 + wd.x1) <= bp[2] + 2
+                                    and bp[1] - 2 <= 0.5 * (wd.y0 + wd.y1) <= bp[3] + 2
+                                ]
+                                if cn == "image" and len(in_words) < 8:
+                                    continue
+                                if len(in_words) >= 6:
+                                    t_boxes_pt.append(bp)
+                            if t_boxes_pt:
+                                t_boxes_pt.sort(key=lambda b: b[1])
+                                p_tables: list[dict[str, Any]] = []
+                                kept_lines: list[LineBox] = []
+                                for ln in emb_lines:
+                                    xc_l = 0.5 * (ln.x0 + ln.x1)
+                                    yc_l = 0.5 * (ln.y0 + ln.y1)
+                                    if any(bp[0] - 2 <= xc_l <= bp[2] + 2 and bp[1] - 2 <= yc_l <= bp[3] + 2 for bp in t_boxes_pt):
+                                        continue
+                                    kept_lines.append(ln)
+                                for ti, bp in enumerate(t_boxes_pt, start=1):
+                                    html_tbl = build_clean_html_table_from_words(page_words, bp)
+                                    alt_lines = [
+                                        ln.text.strip()
+                                        for ln in emb_lines
+                                        if bp[0] - 2 <= 0.5 * (ln.x0 + ln.x1) <= bp[2] + 2
+                                        and bp[1] - 2 <= 0.5 * (ln.y0 + ln.y1) <= bp[3] + 2
+                                        and ln.text.strip()
+                                    ]
+                                    if html_tbl:
+                                        p_tables.append({"bbox_pt": bp, "html": html_tbl, "img_file": "", "alt_text": ""})
+                                    else:
+                                        tfname = f"table_{pno:03d}_{ti}.jpg"
+                                        tw_o, th_o = save_table_crop_jpeg(doc, pno - 1, bp, fig_dir / tfname, dpi=200)
+                                        p_tables.append({
+                                            "bbox_pt": bp,
+                                            "html": "",
+                                            "img_file": tfname,
+                                            "width": tw_o,
+                                            "height": th_o,
+                                            "alt_text": " ".join(alt_lines),
+                                        })
+                                    tables_extracted_count += 1
+                                table_meta_by_pno[pno] = p_tables
+                                emb_lines = kept_lines
+                        except Exception as exc_t:
+                            record_pipeline_error("design_style", "hybrid_table_extract_failed", exc_t, work_dir=work_dir, level="warn", extra={"pdf_page": pno})
+                    if emb_lines or pno in table_meta_by_pno:
                         hres = HybridPageResult(
                             pdf_page=pno, width_pt=round(float(pw_pt), 1), height_pt=round(float(ph_pt), 1),
                             img_w=int(round(float(pw_pt))), img_h=int(round(float(ph_pt))),
@@ -2682,16 +2823,102 @@ def convert_hybrid_illustrated_book(
                                 f'<figcaption class="caption">{_esc(cap)}</figcaption></figure>'
                             )
 
-                if paras and not is_short_caption_only:
+                def _emit_table_items(items: list[dict[str, Any]]) -> None:
+                    nonlocal fig_counter, emitted_pb
+                    for tb in items:
+                        tag_pb_t = pb if not emitted_pb else ""
+                        if tag_pb_t:
+                            emitted_pb = True
+                        if tb.get("html"):
+                            parts.append(f"    {tag_pb_t}\n    {tb['html']}" if tag_pb_t else f"    {tb['html']}")
+                        elif tb.get("img_file"):
+                            tpath = fig_dir / tb["img_file"]
+                            if tpath.exists():
+                                fig_counter += 1
+                                aid_t = f"hyb-tbl-{fig_counter:03d}"
+                                href_t = f"images/{tb['img_file']}"
+                                assets.append(EpubAsset(id=aid_t, href=href_t, media_type="image/jpeg", data=tpath.read_bytes()))
+                                alt_t = (tb.get("alt_text") or f"Tabla (p. {printed_pg})").strip()
+                                short_alt = alt_t[:140]
+                                parts.append(
+                                    f'    <figure class="table-figure">{tag_pb_t}'
+                                    f'<img src="{_esc(href_t)}" alt="{_esc(short_alt)}"/>'
+                                    f'<figcaption class="caption">Tabla · p. {printed_pg}</figcaption></figure>'
+                                )
+                                if len(alt_t) >= 20:
+                                    parts.append(
+                                        f'    <details class="table-alt"><summary>Texto de la tabla (p. {printed_pg})</summary>'
+                                        f"<p>{_esc(alt_t)}</p></details>"
+                                    )
+
+                p_tables_cur = list(table_meta_by_pno.get(pno, []))
+                tbl_slots: dict[int, list[dict[str, Any]]] = {}
+                if p_tables_cur and paras:
+                    for tb in p_tables_cur:
+                        ty0 = float(tb["bbox_pt"][1])
+                        slot_t = len(paras)
+                        for p_i_t, pa_t in enumerate(paras):
+                            py0 = float(pa_t.y0) if pa_t.y0 is not None else 0.0
+                            if py0 >= ty0:
+                                slot_t = p_i_t
+                                break
+                        tbl_slots.setdefault(slot_t, []).append(tb)
+                elif p_tables_cur:
+                    tbl_slots[0] = p_tables_cur
+
+                is_div_p = (not page_figs) and (not p_tables_cur) and is_sparse_divider_page(hres.lines, hres.width_pt, hres.height_pt)
+                if is_div_p and paras:
+                    tag_pb_d = pb if not emitted_pb else ""
+                    emitted_pb = True
+                    div_main = _esc(paras[0].text)
+                    div_sub = f'\n      <p class="divider-sub">{_esc(" ".join(x.text for x in paras[1:]))}</p>' if len(paras) > 1 else ""
+                    parts.append(
+                        f'    <div class="part-divider">{tag_pb_d}\n'
+                        f'      <h1 class="divider-title">{div_main}</h1>{div_sub}\n'
+                        f'    </div>'
+                    )
+                    total_body_words += sum(len(x.text.split()) for x in paras)
+                elif paras and not is_short_caption_only:
                     _emit_inset_figs(0)
-                    for p_i, para in enumerate(paras):
+                    _emit_table_items(tbl_slots.get(0, []))
+                    blocks_p = assemble_pullquote_blocks(paras, page_w=float(hres.width_pt))
+                    for b_i, blk in enumerate(blocks_p):
+                        para = blk.para
                         tag_pb = pb if not emitted_pb else ""
                         emitted_pb = True
                         p_norm = strip_accents(para.text).strip().lower()
+                        slot_list = blk.slot_indices or [b_i + 1]
                         if para.kind == "h2" and p_norm == sec_title_norm:
                             if tag_pb:
                                 parts.append(f'    <p class="first">{tag_pb}</p>')
-                            _emit_inset_figs(p_i + 1)
+                            for sl in slot_list:
+                                _emit_inset_figs(sl)
+                                _emit_table_items(tbl_slots.get(sl, []))
+                            continue
+                        eff_col = wcag_safe_color_hex(blk.color_hex or getattr(para, "color_hex", "") or "")
+                        col_style = f' style="color:{eff_col};"' if eff_col else ""
+                        if blk.sem_kind == "pullquote":
+                            if blk.merged_runs:
+                                r_parts = []
+                                for r_txt, r_b, r_i in blk.merged_runs:
+                                    chunk = _render_text_with_pdf_links(r_txt, pno, fname)
+                                    if r_b and r_i:
+                                        chunk = f"<strong><em>{chunk}</em></strong>"
+                                    elif r_b:
+                                        chunk = f"<strong>{chunk}</strong>"
+                                    elif r_i:
+                                        chunk = f"<em>{chunk}</em>"
+                                    r_parts.append(chunk)
+                                q_inner = "".join(r_parts)
+                            else:
+                                q_inner = _render_text_with_pdf_links(blk.merged_text or para.text, pno, fname)
+                            bq_style = f' style="border-left-color:{eff_col};color:{eff_col};"' if eff_col else ""
+                            cite_html = f'<cite class="pullquote-cite">— {_esc(blk.cite_text)}</cite>' if blk.cite_text else ""
+                            parts.append(f'    <blockquote class="pullquote"{bq_style}><p>{tag_pb}{q_inner}</p>{cite_html}</blockquote>')
+                            total_body_words += len((blk.merged_text or para.text).split()) + len((blk.cite_text or "").split())
+                            for sl in slot_list:
+                                _emit_inset_figs(sl)
+                                _emit_table_items(tbl_slots.get(sl, []))
                             continue
                         if para.style_runs and para.kind == "p":
                             rendered_parts = []
@@ -2708,21 +2935,33 @@ def convert_hybrid_illustrated_book(
                         else:
                             linked_inner = _render_text_with_pdf_links(para.text, pno, fname)
                         if para.kind == "h2":
-                            parts.append(f"    <h2>{tag_pb}{linked_inner}</h2>")
+                            parts.append(f"    <h2{col_style}>{tag_pb}{linked_inner}</h2>")
                             headings_emitted += 1
                         elif para.kind == "h3":
-                            parts.append(f"    <h3>{tag_pb}{linked_inner}</h3>")
+                            parts.append(f"    <h3{col_style}>{tag_pb}{linked_inner}</h3>")
                             headings_emitted += 1
                         else:
-                            cls = ' class="first"' if p_i == 0 else ""
                             if not para.style_runs:
                                 if para.is_bold:
                                     linked_inner = f"<strong>{linked_inner}</strong>"
                                 elif para.is_italic:
                                     linked_inner = f"<em>{linked_inner}</em>"
-                            parts.append(f"    <p{cls}>{tag_pb}{linked_inner}</p>")
+                            sem_h = classify_semantic_paragraph(para.text, is_italic=bool(para.is_italic))
+                            if sem_h == "callout":
+                                co_style = f' style="border-left-color:{eff_col};"' if eff_col else ""
+                                parts.append(f'    <aside class="callout"{co_style}><p{col_style}>{tag_pb}{linked_inner}</p></aside>')
+                            elif sem_h == "pullquote":
+                                bq_style = f' style="border-left-color:{eff_col};color:{eff_col};"' if eff_col else ""
+                                parts.append(f'    <blockquote class="pullquote"{bq_style}><p>{tag_pb}{linked_inner}</p></blockquote>')
+                            else:
+                                cls = ' class="first"' if b_i == 0 else ""
+                                parts.append(f"    <p{cls}{col_style}>{tag_pb}{linked_inner}</p>")
                         total_body_words += len(para.text.split())
-                        _emit_inset_figs(p_i + 1)
+                        for sl in slot_list:
+                            _emit_inset_figs(sl)
+                            _emit_table_items(tbl_slots.get(sl, []))
+                elif p_tables_cur:
+                    _emit_table_items(p_tables_cur)
 
                 page_figs = remaining_figs
                 if page_figs:
@@ -2824,6 +3063,7 @@ def convert_hybrid_illustrated_book(
             page_list=page_list,
             fixed_layout=False,
             cover_asset_id="" if standalone_doc else "cover-img",
+            custom_css=custom_css_h,
         )
     finally:
         doc.close()
@@ -2849,6 +3089,8 @@ def convert_hybrid_illustrated_book(
         "cover": cover_info,
         "metadata": asdict(meta),
         "toc_parsed_count": len(toc_entries),
+        "tables_extracted": tables_extracted_count,
+        "design_profile": asdict(design_profile_h),
         "epub": epub_info,
         "epubcheck": qa,
         "normalizer_stats": dict(normalizer.stats),

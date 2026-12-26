@@ -934,9 +934,15 @@ def extract_metadata_cascade(
         meta.description_source = f"back_cover_blurb (pdf p.{n_pages})"
         meta.provenance.append(f"Description extracted from back cover ({len(blurb)} chars)")
     else:
-        combined_front = "\n".join(
-            ln for _, v in sorted(front_texts.items()) for ln in v.splitlines() if not _BIBLIO_LINE_RE.search(ln)
-        )
+        # Exclude TOC / index / `Pág. N`-dense pages from TextRank front-matter synopsis
+        clean_front_chunks: list[str] = []
+        for _fpno, fv in sorted(front_texts.items()):
+            if not fv or TOC_HEAD_MULTILANG_RE.search(fv[:300]) or is_alphabetical_name_index_page(fv):
+                continue
+            if len(re.findall(r"(?:/\s*)?p[aá]g\.?\s*\d+", fv, re.I)) >= 3:
+                continue
+            clean_front_chunks.extend(ln for ln in fv.splitlines() if not _BIBLIO_LINE_RE.search(ln))
+        combined_front = "\n".join(clean_front_chunks)
         if len(combined_front) >= 250:
             meta.description = textrank_summary(combined_front, max_sentences=4)
             meta.description_source = "extractive_textrank_front_matter"

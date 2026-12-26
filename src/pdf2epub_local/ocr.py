@@ -220,6 +220,7 @@ class LineBox:
     is_bold: bool = False
     font_size: float = 10.0
     style_runs: list[list[Any]] | None = None
+    color_hex: str = ""
 
 
 @dataclass
@@ -289,6 +290,7 @@ def extract_embedded_lines(doc: Any, page_index: int) -> tuple[float, float, lis
             is_bold=rl.is_bold,
             font_size=rl.font_size,
             style_runs=[[t, b, it] for t, b, it in rl.style_runs] if rl.style_runs else None,
+            color_hex=getattr(rl, "color_hex", "") or "",
         )
         for rl in raw_lines
     ]

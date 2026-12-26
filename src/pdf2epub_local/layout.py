@@ -51,6 +51,7 @@ class CleanParagraph:
     is_italic: bool = False
     font_size: float | None = None
     style_runs: list[tuple[str, bool, bool]] | None = None
+    color_hex: str = ""
 
 
 @dataclass
@@ -166,6 +167,7 @@ def split_horizontal_spread_lines(lines: list[LineBox], pw: float) -> tuple[list
                     is_bold=ln.is_bold,
                     font_size=ln.font_size,
                     style_runs=ln.style_runs,
+                    color_hex=getattr(ln, "color_hex", "") or "",
                 )
             )
     return left, right
@@ -280,6 +282,10 @@ def _join_lines_into_paragraphs(
                     p_italic = False
                 fs_list = [b.font_size for b in cur_boxes if b.font_size > 0]
                 p_fs = round(float(np.median(fs_list)), 1) if fs_list else None
+                p_col = ""
+                _cv = [getattr(b, "color_hex", "") for b in cur_boxes if getattr(b, "color_hex", "")]
+                if _cv and len(_cv) >= len(cur_boxes) * 0.55:
+                    p_col = Counter(_cv).most_common(1)[0][0]
                 p_runs: list[tuple[str, bool, bool]] | None = None
                 if any(getattr(b, "style_runs", None) for b in cur_boxes):
                     acc_runs: list[list] = []
@@ -338,6 +344,7 @@ def _join_lines_into_paragraphs(
                         x0=px0, y0=py0, x1=px1, y1=py1,
                         is_bold=p_bold, is_italic=p_italic, font_size=p_fs,
                         style_runs=p_runs,
+                        color_hex=p_col,
                     )
                 )
         cur_text = ""
@@ -368,9 +375,13 @@ def _join_lines_into_paragraphs(
         prev_term = bool(re.search(r"[.!?…»\"”:]\s*$", prev.text.strip()))
         big_gap = dy > med_pitch * 1.55
         para_gap = (dy > med_pitch * 1.28) and prev_term and not re.match(r"^[a-záéíóúüñ]", txt)
+        prev_col = getattr(prev, "color_hex", "") or ""
+        ln_col = getattr(ln, "color_hex", "") or ""
+        color_break = bool(prev_col and ln_col and prev_col != ln_col)
         style_break = (
             (prev.is_bold != ln.is_bold and (prev.is_bold or len(ln.text.strip()) <= 110))
             or (abs(float(ln.font_size or 0) - float(prev.font_size or 0)) >= 3.0 and (prev.font_size or 0) > 0 and (ln.font_size or 0) > 0)
+            or color_break
         )
 
         # Never break mid-word across a soft hyphen (e.g. `me-` + `canismos`) in the same prose column
@@ -622,6 +633,7 @@ def clean_pages_and_infer_offset(
                                 text=ln.text, conf=ln.conf, block_id=ln.block_id, par_id=ln.par_id,
                                 is_italic=ln.is_italic, is_bold=ln.is_bold, font_size=ln.font_size,
                                 style_runs=ln.style_runs,
+                                color_hex=getattr(ln, "color_hex", "") or "",
                             ))
                         else:
                             bucket.append(ln)
@@ -790,6 +802,12 @@ def clean_pages_and_infer_offset(
         )
 
     # Promote genuine bold/larger headings to `h2` / `h3` using book-wide body font median
+    _dangling_end = {
+        "y", "e", "o", "u", "a", "de", "del", "al", "la", "las", "el", "los",
+        "un", "una", "en", "con", "sin", "por", "para", "que", "su", "sus",
+        "and", "or", "of", "the", "to", "in", "on", "at", "by", "for", "with",
+        "et", "ou", "du", "des", "les", "le",
+    }
     body_fs_samples = [
         p.font_size
         for cp in cleaned_pages
@@ -803,7 +821,22 @@ def clean_pages_and_infer_offset(
                 if p.kind != "p" or not p.is_bold or not p.font_size:
                     continue
                 t_st = p.text.strip()
-                if not t_st or len(t_st) > 140 or t_st.endswith((",", ";")):
+                words_h = t_st.split()
+                if not t_st or len(t_st) > 100 or len(words_h) > 12:
+                    continue
+                # Reject mid-sentence continuations, URLs, fragments, and lead-ins
+                if t_st[0].islower() or t_st.lower().startswith(("http://", "https://", "www.")):
+                    continue
+                if t_st.endswith((",", ";", ":", "-", "–", "…", "...", "(")):
+                    continue
+                if re.search(r"[?!]\s+\S", t_st):
+                    continue
+                if re.search(r'["”».)]\s*\d{1,3}$', t_st):
+                    continue
+                if t_st.endswith(".") and len(words_h) >= 7:
+                    continue
+                last_tok = re.sub(r"^[^A-Za-zÀ-ÿ0-9]+|[^A-Za-zÀ-ÿ0-9]+$", "", words_h[-1]).lower()
+                if last_tok in _dangling_end:
                     continue
                 if p.font_size >= med_body_fs * 1.15:
                     p.kind = "h2"

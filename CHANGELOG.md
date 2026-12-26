@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.14 — Design-Aware Dynamic EPUB3, Hybrid Table Figures, Pull-Quote Citations & Native `/SMask` Routing
+
+### Added
+- **Deterministic book design profile & dynamic EPUB3 CSS (`design_style.py`, `epub_builder.py`, `pipeline.py`):** Samples font family class (`sans`/`serif`/`mono`), paragraph style (`spaced` vs `indented`), and WCAG-AA-darkened accent color (`>= 4.5:1` on light paper) per book without LLMs or book-specific rules. Generates tailored EPUB3 CSS for `.part-divider`, `<aside class="callout">`, `<blockquote class="pullquote">`, `<cite class="pullquote-cite">`, `table.data-table`, and `figure.table-figure` + collapsible `<details class="table-alt">` accessible text.
+- **Hybrid table & schema extraction (`design_style.py`, `pipeline.py`):** Runs `PP-DocLayoutV3` table/diagram detection on `native_text_only` pages (including `image` regions holding `>= 8` vector words). Emits clean responsive HTML `<table>` for unambiguous grids, and falls back to crisp `200 DPI` cropped `<figure class="table-figure">` + `<details>` text when headers are merged (`>= 50%` blank), data cells are `>= 25%` blank, rows `< 3`, or rotated schema labels split into single-letter tokens (`>= 14%`).
+- **Pull-quote & citation block assembly (`design_style.py`, `pipeline.py`):** Merges multi-paragraph colored/large pull-quotes (preserving bold/italic runs) and extracts interleaved side-column or trailing `- Author / ROLE` attributions into `<cite class="pullquote-cite">` while leaving callout badges (`CONSEJO DE ORO`, etc.) separated.
+- **Per-word/line saturated color propagation (`pdf_backend.py`, `ocr.py`, `layout.py`, `pipeline.py`):** Captures saturated PDFium fill colors via `FPDFText_GetFillColor`, splits lines across horizontal gaps when text color or font size changes, and renders WCAG-AA-darkened inline accent colors on headings, callouts, and pull-quotes.
+- **Regression tests (`tests/test_v214_design_style.py`, `143/143` passing).**
+
+### Fixed
+- **Born-digital `/SMask` routing & off-page `CropBox` bounds (`layer_check.py`, `pdf_backend.py`):** Removed the blanket `has_smask` trigger in `classify_page_layer_mode()` (MRC scans with `/SMask` are already caught by `is_ocr_overlay` / `has_full_page_image`), clamped `page_has_full_image()` bounds to the visible `CropBox` so off-page/spread-clipped objects never fake a full-page scan, and filtered thin decorative margin strips and full-page wallpapers in `extract_native_page_images()`. Recovers lost display text, bold/color emphasis, and transparent PNG icons while cutting unnecessary OCR on designed manuals.
+- **PDFium font-weight precedence (`pdf_backend.py`):** Checked explicit font-name weight descriptors (`regular`/`normal`/`book`/`light`/`medium`) before `FPDFText_GetFontWeight()` so subsetted sans fonts reporting bogus numeric weights (`>= 600`) no longer bold entire body pages.
+- **Heading promotion & TOC/synopsis hygiene (`layout.py`, `structure.py`, `pipeline.py`):** Tightened `h2`/`h3` promotion to reject lowercase continuations, URLs, trailing lead-in punctuation, dangling connectors, mid-sentence `"? "`/`"! "` prose, footnote-number tails, and long prose/quiz sentences; added `/ Pág. N` TOC continuation detection and excluded TOC/name-index pages from TextRank descriptions.
+
 ## 2.13 — Upstream Horizontal Spread Splitting, `foliate-js` EPUB3 Reader & Silent Windows Subprocesses
 
 ### Added

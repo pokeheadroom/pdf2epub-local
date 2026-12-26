@@ -134,8 +134,12 @@ def _looks_like_person_name_line(cand: str) -> bool:
     if not (2 <= len(toks) <= 5):
         return False
     connectors = {"de", "la", "del", "las", "los", "van", "von", "da", "do", "dos", "das", "y", "e", "and"}
+    edge_stop = connectors | {"a", "el", "en", "por", "para", "con", "un", "una", "al", "the", "of", "to", "for", "in", "on", "manual", "guía", "libro", "historia", "combate", "periodismo"}
     alpha_toks = [t for t in toks if any(c.isalpha() for c in t)]
     if len(alpha_toks) < 2:
+        return False
+    # Reject title fragments that start/end with prepositions/articles/conjunctions (`"Manual De"`, `"Y Combate A Las"`)
+    if alpha_toks[0].lower().strip(".,;:") in edge_stop or alpha_toks[-1].lower().strip(".,;:") in edge_stop:
         return False
     # Reject garbled vowel-starved OCR words (counting `y` as a vowel for names like Trotsky/Lynch)
     for t in alpha_toks:
@@ -168,6 +172,9 @@ def split_cover_title_and_author(lines: list[LineBox], ph: float) -> tuple[str, 
         t = sanitize_metadata_title(ln.text)
         if not t or len(t) < 3:
             continue
+        # Skip 1-2 letter publisher logos / stray monograms (e.g. `CM` misread as `E`) so they never skew `max_sz`
+        if sum(1 for c in t if c.isalpha()) < 3:
+            continue
         if re.search(r"^(?:front\s+cover|back\s+cover|previous\s+double\s+page|page\s*\d+|isbn|copyright|\d+$)", t, re.I):
             continue
         if ph > 0 and (ln.y0 < ph * 0.04 or ln.y1 > ph * 0.96) and len(t) <= 24:
@@ -179,13 +186,22 @@ def split_cover_title_and_author(lines: list[LineBox], ph: float) -> tuple[str, 
     if not usable or len(usable) > 12:
         return "", []
 
-    # Check if there is a clear font/height drop >= 18% from the title block to a byline/author block
+    # Check if smaller person-name lines (authors) sit *above* a clearly larger title block
     max_sz = max(x[0] for x in usable)
+    first_tall_idx = next((i for i, x in enumerate(usable) if x[0] >= max_sz * 0.85), 0)
+    pre_authors: list[str] = []
+    start_idx = 0
+    if first_tall_idx > 0:
+        above = usable[:first_tall_idx]
+        if all(x[0] <= max_sz * 0.78 for x in above) and all(_looks_like_person_name_line(x[2]) for x in above):
+            pre_authors = [x[2].title() if x[2].isupper() else x[2] for x in above]
+            start_idx = first_tall_idx
+
     title_parts: list[str] = []
-    authors: list[str] = []
+    authors: list[str] = list(pre_authors)
     prev_sz = max_sz
     in_author_zone = False
-    for sz, _y0, txt in usable:
+    for sz, _y0, txt in usable[start_idx:]:
         # Check explicit "by/edited by/por"
         m_by = re.match(r"^(?:edited\s+(?:with\s+an\s+introduction\s+)?by|by|por)\s+(.+)$", txt, re.I)
         if m_by:
@@ -536,11 +552,22 @@ def extract_back_cover_blurb(lines: list[LineBox], pw: float, ph: float, normali
         if (ln.x1 - ln.x0) > max(35.0, (ln.y1 - ln.y0) * 1.4)
         and ln.conf >= 45.0
     ]
+    # Reject printer's colophons so they never masquerade as a publisher synopsis blurb
+    full_low = " ".join(normalizer.normalize_line(ln.text) for ln in horiz).lower()
+    colophon_hits = len(re.findall(
+        r"se\s+termin[oó]\s+de\s+imprimir|en\s+los\s+talleres\s+de|\bejemplares\b|"
+        r"cuidaron\s+de\s+la\s+edici[oó]n|impreso\s+y\s+hecho\s+en|ach[eè]ve\s+d['’]imprimer|"
+        r"impresso\s+em|typeset\s+in|printed\s+and\s+bound\s+in",
+        full_low,
+    ))
+    if colophon_hits >= 2 and len(full_low) < 700:
+        return ""
     skip_re = re.compile(
         r"(^9\s*78|^isbn|librer[ií]a\s+porr[uú]a|justo\s+sierra|ciudad\s+de\s+m[eé]xico|"
         r"editores\s+mexicanos\s+unidos|gobierno\s+federal|conaculta|direcci[oó]n\s+general\s+de\s+publicaciones|"
         r"fundaci[oó]n\s+televisa|lunwerg|cultura\s+al\s+alcance|desde\s+1900|d\.?\s*c\.?\s*public\s+library|"
-        r"petworth\s+library|dclibrary|dise[nñ]o\s*:|fotograf[ií]a\s*:|la\s+edici[oó]n\s+de\s+esta\s+obra\s+ha\s+sido\s+posible)",
+        r"petworth\s+library|dclibrary|dise[nñ]o\s*:|fotograf[ií]a\s*:|la\s+edici[oó]n\s+de\s+esta\s+obra\s+ha\s+sido\s+posible|"
+        r"se\s+termin[oó]\s+de\s+imprimir|en\s+los\s+talleres\s+de|\bejemplares\b|cuidaron\s+de\s+la\s+edici[oó]n)",
         re.I,
     )
     body_lines = []

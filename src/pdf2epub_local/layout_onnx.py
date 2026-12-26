@@ -26,7 +26,9 @@ import numpy as np
 import pytesseract
 from PIL import Image
 
-from .diagnostics import load_jsonl_cache_records, record_pipeline_error
+from .diagnostics import install_silent_pytesseract, load_jsonl_cache_records, record_pipeline_error
+
+install_silent_pytesseract()
 from .ocr import LineBox
 from .vision import normalize_background_gray
 

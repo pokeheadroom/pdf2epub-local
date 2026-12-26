@@ -34,6 +34,7 @@ hiddenimports = [
     "pdf2epub_local.metadata_enrich",
     "pdf2epub_local.preflight",
     "pdf2epub_local.layout_onnx",
+    "pdf2epub_local.spread_split",
     "pdf2epub_local.recovery",
     "pdf2epub_local.layer_check",
     "webview",

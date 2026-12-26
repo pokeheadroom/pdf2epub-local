@@ -15,6 +15,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .diagnostics import hidden_subprocess_kwargs
+
 
 def discover_epubcheck(explicit_jar: Path | None = None) -> tuple[str, Path | str] | None:
     """Return `("jar", Path)` or `("cli", exe_path)` when EPUBCheck is available."""
@@ -65,7 +67,14 @@ def validate_epub(
     else:
         cmd = [str(target), str(epub_path), "--json", str(tmp_json)]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **hidden_subprocess_kwargs(),
+    )
     report: dict[str, Any] = {}
     if tmp_json.exists():
         try:

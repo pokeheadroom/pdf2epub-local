@@ -177,7 +177,7 @@
               <option value="overlay" selected>Layout BBox Overlay</option>
               <option value="bgnorm">BG-Normalized Gray</option>
               <option value="masked">Masked OCR Input</option>
-              <option value="epub">Reflowed EPUB Page</option>
+              <option value="epub">Reflowed EPUB3 (Reader)</option>
               <option value="raw">Original PDF</option>
             </select>
           </label>
@@ -241,7 +241,21 @@
             <div class="pane-tag" id="tag-b">Layer B</div>
             <div class="pane-scroll" id="scroll-b">
               <img id="img-b-side" class="side-media" alt="Layer B" draggable="false" />
-              <iframe id="iframe-b-side" class="side-media hidden" sandbox="" title="EPUB Preview"></iframe>
+            </div>
+            <div id="epub-reader-shell" class="epub-reader-shell hidden">
+              <div class="epub-toolbar">
+                <button id="epub-btn-prev" class="btn sm" title="Previous EPUB page">◀</button>
+                <button id="epub-btn-next" class="btn sm" title="Next EPUB page">▶</button>
+                <select id="epub-toc-sel" class="epub-toc-sel" title="Jump to chapter / front matter"></select>
+                <button id="epub-btn-flow" class="btn sm ghost" title="Toggle Scrolled vs Paginated reading">Scrolled</button>
+                <button id="epub-btn-font-dec" class="btn sm ghost" title="Decrease font size">A−</button>
+                <button id="epub-btn-font-inc" class="btn sm ghost" title="Increase font size">A+</button>
+                <label class="chk epub-sync-chk" title="Jump EPUB using real nav.xhtml page-list when PDF page changes">
+                  <input type="checkbox" id="epub-sync-toggle" checked /> Sync
+                </label>
+              </div>
+              <div id="epub-status-bar" class="epub-status-bar">Ready</div>
+              <div id="foliate-host" class="foliate-host"></div>
             </div>
           </div>
         </div>
@@ -435,6 +449,7 @@
     </div>
   </div>
 
+  <script type="module" src="/static/epub_reader.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

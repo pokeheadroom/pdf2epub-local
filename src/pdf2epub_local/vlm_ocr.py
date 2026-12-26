@@ -38,6 +38,8 @@ from PIL import Image, ImageOps
 
 from .diagnostics import (
     build_cache_fingerprint,
+    hidden_subprocess_kwargs,
+    install_silent_pytesseract,
     load_jsonl_cache_records,
     record_pipeline_error,
     reset_active_error_log_dir,
@@ -375,7 +377,7 @@ class LocalVlmOcrServer:
         ]
         if self.engine == "paddle-vl" and jinja:
             cmd.extend(["--jinja", "--chat-template-file", str(jinja)])
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        win_kw = hidden_subprocess_kwargs()
         if self.log_path is not None:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             self._log_fh = self.log_path.open("w", encoding="utf-8")
@@ -387,7 +389,7 @@ class LocalVlmOcrServer:
             stdout=out_target,
             stderr=subprocess.STDOUT,
             cwd=str(llama_exe.parent),
-            creationflags=creationflags,
+            **win_kw,
         )
         t0 = time.time()
         while time.time() - t0 < 90.0:
@@ -556,6 +558,7 @@ def _fallback_non_autoregressive_ocr(im_rgb: Image.Image, normalizer: SpanishNor
         import pytesseract
 
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        install_silent_pytesseract()
         txt = pytesseract.image_to_string(gray, lang="spa", config="--oem 1 --psm 3")
         return txt.strip(), "tesseract_fallback"
     except Exception as exc:

@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.13 — Upstream Horizontal Spread Splitting, `foliate-js` EPUB3 Reader & Silent Windows Subprocesses
+
+### Added
+- **Upstream horizontal 2-page-spread detector & splitter (`spread_split.py`, `pdf_backend.py`, `pipeline.py`):** Detects landscape books containing two facing vertical pages (both scanned image-only spreads down to `1.18:1` aspect via dark spine-crease/margin cues + ink-avoidance nudge, and born-digital vector spreads via lossless `CropBox` clipping) and materializes a cached single-page `despread.pdf` *before* forensics, OCR, layout, folio voting, and TOC parsing. Rejects wide bar charts, photo noise, and single-page landscape slides; drops blank outer halves and clears Pillow's temp `/Title`.
+- **Real offline EPUB3 reader in Desktop GUI (`gui_static/epub_reader.js`, `gui_static/vendor/foliate-js/`):** Replaced the substring-slicing `iframe` preview with vendored MIT `johnfactotum/foliate-js` (`191.4 KB`, zero build step, zero CDN; `@zip.js/zip.js` BSD-3-Clause, attributed in `NOTICE.md`). Renders actual OPF spine, `book.css`, fonts, images, live internal/footnote links, TOC dropdown, Scrolled/Paginated toggle, `A−`/`A+`, independent paging, and honest `nav.xhtml` `page-list` syncing. Added `/api/inspect/epub-file`, `/api/inspect/epub-meta`, safe nested `/static/` ES-module MIME serving, and offline `blob:` CSP in `gui_server.py`.
+- **Regression tests (`tests/test_spread_split_and_silent.py`, `136/136` passing).**
+
+### Fixed
+- **Windows console / `cmd` popup flashes (`diagnostics.py`, `vision.py`, `validator.py`, `vlm_ocr.py`, `ocr.py`, `layout_onnx.py`, `recovery.py`, `install_state.py`):** Added `hidden_subprocess_kwargs()` and `install_silent_pytesseract()` injecting `CREATE_NO_WINDOW` (`0x08000000`) alongside `SW_HIDE` across `pytesseract`, `tesseract --psm 0` OSD, `java` EPUBCheck, `llama-server`, `nvidia-smi`, and shortcut helper calls (including spawned multiprocessing workers).
+- **Horizontal-book QA polish (`structure.py`, `normalize.py`, `pipeline.py`):** Excluded scanned front copyright pages from `ch_001.xhtml` when `colophon.xhtml` exists; rejected printer's colophons from `back_cover_blurb` description extraction; added dictionary-verified OCR-speck hyphen joining (`solu- '' ciones` → `soluciones`); added authors-above-larger-title cover splitting with 1–2-char logo monogram filtering and title-stopword rejection.
+- **PyInstaller spec (`packaging/pdf2epub_local.spec`):** Added `pdf2epub_local.spread_split` to `hiddenimports`.
+
 ## 2.12.1 — Fix Windows Auto-Update Relaunch
 
 ### Fixed

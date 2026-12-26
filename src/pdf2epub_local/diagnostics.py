@@ -50,6 +50,7 @@ def redact_local_paths(text: str) -> str:
     return out
 
 
+
 def redact_obj_paths(obj: Any) -> Any:
     """Recursively redact local paths in JSON-serializable structures."""
     if isinstance(obj, str):
@@ -239,11 +240,13 @@ def load_jsonl_cache_records(
     out: dict[int, dict[str, Any]] = {}
     if not cache_path.exists():
         return out
+
     try:
         raw_lines = cache_path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError as exc:
         record_pipeline_error(component, "cache_read_failed", exc, level="warn", extra={"cache": cache_path.name})
         return out
+
     bad_lines = 0
     for raw in raw_lines:
         if not raw.strip():
@@ -262,3 +265,61 @@ def load_jsonl_cache_records(
                     extra={"cache": cache_path.name},
                 )
     return out
+
+
+_PYTESS_SILENT_PATCHED = False
+
+
+def hidden_subprocess_kwargs() -> dict[str, Any]:
+    """Return Windows subprocess kwargs that suppress console/terminal window flashes.
+
+    On Windows 11 / Windows Terminal, `STARTUPINFO(SW_HIDE)` alone can still spawn
+    a transient console host unless `CREATE_NO_WINDOW` (`0x08000000`) is also set.
+    """
+    if sys.platform != "win32":
+        return {}
+    import subprocess as _sp
+
+    kwargs: dict[str, Any] = {
+        "creationflags": int(getattr(_sp, "CREATE_NO_WINDOW", 0x08000000)),
+    }
+    if hasattr(_sp, "STARTUPINFO"):
+        si = _sp.STARTUPINFO()
+        si.dwFlags |= _sp.STARTF_USESHOWWINDOW
+        si.wShowWindow = _sp.SW_HIDE
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
+def install_silent_pytesseract() -> None:
+    """Ensure `pytesseract` passes `CREATE_NO_WINDOW` on Windows in every process/worker."""
+    global _PYTESS_SILENT_PATCHED
+    if _PYTESS_SILENT_PATCHED or sys.platform != "win32":
+        return
+    try:
+        import subprocess as _sp
+        import pytesseract as _pt
+
+        orig_fn = getattr(_pt.pytesseract, "subprocess_args", None)
+        if not callable(orig_fn) or getattr(orig_fn, "_pdf2epub_silent", False):
+            _PYTESS_SILENT_PATCHED = True
+            return
+
+        no_win = int(getattr(_sp, "CREATE_NO_WINDOW", 0x08000000))
+
+        def _silent_subprocess_args(include_stdout: bool = True) -> dict[str, Any]:
+            kw = orig_fn(include_stdout=include_stdout)
+            kw["creationflags"] = int(kw.get("creationflags", 0) or 0) | no_win
+            if hasattr(_sp, "STARTUPINFO"):
+                si = kw.get("startupinfo") or _sp.STARTUPINFO()
+                si.dwFlags |= _sp.STARTF_USESHOWWINDOW
+                si.wShowWindow = _sp.SW_HIDE
+                kw["startupinfo"] = si
+            return kw
+
+        _silent_subprocess_args._pdf2epub_silent = True  # type: ignore[attr-defined]
+        _pt.pytesseract.subprocess_args = _silent_subprocess_args
+        _PYTESS_SILENT_PATCHED = True
+    except Exception:
+        # Never fail module import if pytesseract is absent in minimal installs.
+        return

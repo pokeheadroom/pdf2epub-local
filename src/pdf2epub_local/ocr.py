@@ -23,10 +23,13 @@ import pytesseract
 
 from .diagnostics import (
     build_cache_fingerprint,
+    install_silent_pytesseract,
     load_jsonl_cache_records,
     record_pipeline_error,
     validate_or_reset_cache,
 )
+
+install_silent_pytesseract()
 from .normalize import SpanishNormalizer
 from .pdf_backend import extract_page_lines_from_doc, open_pdf
 from .vision import (

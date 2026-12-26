@@ -353,6 +353,22 @@ class SpanishNormalizer:
                 if count:
                     self.stats[f"rule:{name}"] += count
                     s = s_new
+        # Dictionary-verified repair for OCR punctuation specks across broken hyphens
+        # (e.g. `solu- '' ciones` -> `soluciones`, `ge-. nerales` -> `generales`, `cul-: tivos` -> `cultivos`).
+        if self.language == "es" and self.words and "-" in s:
+            def _fix_speck_hyphen(m: re.Match[str]) -> str:
+                left, right = m.group(1), m.group(2)
+                joined = left + right
+                if self.is_known_word(joined):
+                    self.stats["rule:hyphen_ocr_speck"] += 1
+                    return joined
+                return m.group(0)
+
+            s = re.sub(
+                r"\b([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,})-\s*[.,:;'’‘\"`*•·\-–—]{1,3}\s+([a-záéíóúüñ]{2,})\b",
+                _fix_speck_hyphen,
+                s,
+            )
         s = re.sub(r"[ \t]{2,}", " ", s).strip()
         return s
 

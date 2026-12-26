@@ -18,7 +18,7 @@ import numpy as np
 import zxingcpp
 from PIL import Image
 
-from .diagnostics import record_pipeline_error
+from .diagnostics import hidden_subprocess_kwargs, record_pipeline_error
 from .pdf_backend import render_page_rgb_from_doc
 
 
@@ -196,6 +196,7 @@ def detect_orientation_osd(gray: np.ndarray, tessdata_dir: Path | None = None) -
                 text=True,
                 env=env,
                 timeout=15,
+                **hidden_subprocess_kwargs(),
             )
             m = re.search(r"Rotate:\s*(\d+)", (proc.stdout or "") + "\n" + (proc.stderr or ""))
             if m:

@@ -1559,11 +1559,19 @@ def convert_reflowable_book(
                 continue
             break
 
+        # Identify scanned copyright/imprint pages already routed to colophon.xhtml so they stay out of ch_001
+        front_colophon_pnos: set[int] = set()
+        for pno_c, ctxt in col_pages.items():
+            if 2 <= pno_c <= 8 and pno_c not in toc_pnos and len(ctxt) <= 1200:
+                if re.search(r"derechos\s+reservados|copyright\s*©|all\s+rights\s+reserved|impreso\s+y\s+hecho\s+en|printed\s+and\s+made\s+in|\bisbn\b|primera\s+edici[oó]n", ctxt, re.I):
+                    front_colophon_pnos.add(pno_c)
+
         body_pages = [
             cp for cp in cleaned_pages
             if first_body_pno <= cp.pdf_page <= last_body_pno
             and cp.pdf_page not in toc_pnos
             and cp.pdf_page not in name_index_pnos
+            and cp.pdf_page not in front_colophon_pnos
             and (
                 forensics.pages[cp.pdf_page - 1].role not in skip_roles
                 or (cp.pdf_page == 1 and (no_covers or p1_has_body_reflow))
@@ -1819,7 +1827,7 @@ def convert_reflowable_book(
             toc_landmark_href = "original_index.xhtml"
 
         if meta.description and not standalone_doc_r:
-            bc_html = make_synopsis_html(meta) + f'\n    <p class="back-note">pdf2epub-local · {_esc(meta.archive_url or pdf_path.name)}.</p>'
+            bc_html = make_synopsis_html(meta) + f'\n    <p class="back-note">pdf2epub-local · {_esc(meta.archive_url or forensics.filename or pdf_path.name)}.</p>'
             chapters.append(EpubChapter(id="backnote", filename="back_cover_info.xhtml", title=_lbl(meta.language, "backnote"), body_html=bc_html))
             nav_entries.append((_lbl(meta.language, "backnote"), "back_cover_info.xhtml", 1))
 
@@ -2791,7 +2799,7 @@ def convert_hybrid_illustrated_book(
                     page_list.append((str(pg), f"{fname}#pg_{pg}"))
 
         if meta.description and not standalone_doc:
-            bc_html = make_synopsis_html(meta) + f'\n    <p class="back-note">pdf2epub-local hybrid · {_esc(meta.archive_url or pdf_path.name)}.</p>'
+            bc_html = make_synopsis_html(meta) + f'\n    <p class="back-note">pdf2epub-local hybrid · {_esc(meta.archive_url or forensics.filename or pdf_path.name)}.</p>'
             chapters.append(EpubChapter(id="backnote", filename="back_cover_info.xhtml", title=_lbl(meta.language, "backnote"), body_html=bc_html))
             nav_entries.append((_lbl(meta.language, "backnote"), "back_cover_info.xhtml", 1))
 
@@ -2927,13 +2935,30 @@ def _run_pipeline_impl(
 ) -> dict[str, Any]:
     print(f"\n=== pdf2epub-local: {pdf_path.name} ===", flush=True)
 
+    # Upstream horizontal 2-page spread detection & splitting (runs BEFORE forensics/OCR/layout/TOC)
+    from .spread_split import maybe_split_horizontal_spreads
+
+    source_pdf = pdf_path
+    spread_info = maybe_split_horizontal_spreads(pdf_path, work_dir, use_cache=use_cache)
+    active_pdf = Path(spread_info.active_pdf)
+    if spread_info.applied:
+        print(
+            f"  [SpreadSplit] {spread_info.input_pages} sheets -> {spread_info.output_pages} single pages "
+            f"(mode={spread_info.mode}, split={spread_info.spreads_split}, portrait_kept={spread_info.portrait_kept}, "
+            f"dropped_blanks={spread_info.dropped_blanks}, med_x={spread_info.median_split_x:.3f}, "
+            f"cache={spread_info.cache_hit})",
+            flush=True,
+        )
+
     forensics_cache = work_dir / "forensics.json"
-    forensics = load_forensics_cache(pdf_path, forensics_cache) if use_cache else None
+    forensics = load_forensics_cache(active_pdf, forensics_cache) if use_cache else None
     if forensics is not None:
+        forensics.filename = source_pdf.name
         print(f"  [Forensics] Loaded from cache (pages={forensics.n_pages}, archetype={forensics.archetype})", flush=True)
     else:
-        forensics = inspect_pdf(pdf_path, sample_metrics_all=True, no_covers=no_covers)
+        forensics = inspect_pdf(active_pdf, sample_metrics_all=True, no_covers=no_covers)
         save_forensics_cache(forensics, forensics_cache)
+        forensics.filename = source_pdf.name
         print(
             f"  [Forensics] pages={forensics.n_pages}, MRC={forensics.is_mrc_pdf}, archetype={forensics.archetype}, stats={forensics.stats}",
             flush=True,
@@ -2942,14 +2967,14 @@ def _run_pipeline_impl(
     normalizer = SpanishNormalizer(enable_symspell=True)
     if mode == "hybrid":
         res = convert_hybrid_illustrated_book(
-            pdf_path, out_epub, work_dir, forensics, normalizer,
+            active_pdf, out_epub, work_dir, forensics, normalizer,
             workers=workers, bleed_strength=bleed_strength,
             epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
             no_covers=no_covers, use_cache=use_cache,
         )
     elif mode == "fxl":
         res = convert_visual_photo_book(
-            pdf_path, out_epub, work_dir, forensics, normalizer,
+            active_pdf, out_epub, work_dir, forensics, normalizer,
             workers=workers, bleed_strength=bleed_strength,
             epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
             use_cache=use_cache,
@@ -2962,7 +2987,7 @@ def _run_pipeline_impl(
             reason_lbl = "visual_photo_book" if forensics.archetype == "visual_photo_book" else "native_separated_figures"
             print(f"  [Route] {reason_lbl} + rapid-layout available -> hybrid reflow + figure separation", flush=True)
             res = convert_hybrid_illustrated_book(
-                pdf_path, out_epub, work_dir, forensics, normalizer,
+                active_pdf, out_epub, work_dir, forensics, normalizer,
                 workers=workers, bleed_strength=bleed_strength,
                 epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
                 no_covers=no_covers, use_cache=use_cache,
@@ -2970,14 +2995,14 @@ def _run_pipeline_impl(
         else:
             print("  [Route] visual_photo_book (install pdf2epub-local[layout] for hybrid figure separation) -> fxl", flush=True)
             res = convert_visual_photo_book(
-                pdf_path, out_epub, work_dir, forensics, normalizer,
+                active_pdf, out_epub, work_dir, forensics, normalizer,
                 workers=workers, bleed_strength=bleed_strength,
                 epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
                 use_cache=use_cache,
             )
     else:
         res = convert_reflowable_book(
-            pdf_path, out_epub, work_dir, forensics, normalizer,
+            active_pdf, out_epub, work_dir, forensics, normalizer,
             ocr_mode=ocr_mode, dpi=dpi, workers=workers,
             do_dewarp=do_dewarp, bleed_strength=bleed_strength,
             epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
@@ -2986,6 +3011,16 @@ def _run_pipeline_impl(
             skip_photo_plates=skip_photo_plates,
             use_cache=use_cache,
         )
+    if spread_info.applied:
+        res["spread_split"] = {
+            "mode": spread_info.mode,
+            "input_pages": spread_info.input_pages,
+            "output_pages": spread_info.output_pages,
+            "spreads_split": spread_info.spreads_split,
+            "portrait_kept": spread_info.portrait_kept,
+            "dropped_blanks": spread_info.dropped_blanks,
+            "median_split_x": spread_info.median_split_x,
+        }
     res["forensics_summary"] = {
         "n_pages": forensics.n_pages,
         "size_mb": forensics.size_mb,

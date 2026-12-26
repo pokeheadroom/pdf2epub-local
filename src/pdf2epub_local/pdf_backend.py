@@ -334,6 +334,42 @@ def _assemble_words_from_charboxes(
     return full_txt.replace("\ufffe", "-"), words
 
 
+def _get_page_crop_x_window(page: Any) -> tuple[float, float] | None:
+    """Return `(cb_left, cb_right)` when a page's CropBox restricts MediaBox horizontally."""
+    try:
+        mb = page.get_mediabox()
+        cb = page.get_cropbox()
+        if not mb or not cb:
+            return None
+        mb_l, _mb_b, mb_r, _mb_t = [float(v) for v in mb]
+        cb_l, _cb_b, cb_r, _cb_t = [float(v) for v in cb]
+        if (cb_r - cb_l) > 10.0 and ((cb_r - cb_l) < (mb_r - mb_l) - 1.0 or cb_l > mb_l + 1.0):
+            return cb_l, cb_r
+    except Exception:
+        return None
+    return None
+
+
+def _clip_words_to_crop_x(words: list[RawWordBox], crop_win: tuple[float, float]) -> list[RawWordBox]:
+    cb_l, cb_r = crop_win
+    max_w = max(1.0, cb_r - cb_l)
+    kept: list[RawWordBox] = []
+    for wd in words:
+        xc = 0.5 * (wd.x0 + wd.x1)
+        if xc < cb_l - 0.5 or xc > cb_r + 0.5:
+            continue
+        x0 = max(0.0, min(max_w, wd.x0 - cb_l))
+        x1 = max(x0, min(max_w, wd.x1 - cb_l))
+        kept.append(
+            RawWordBox(
+                x0=x0, y0=wd.y0, x1=x1, y1=wd.y1, text=wd.text,
+                is_bold=wd.is_bold, is_italic=wd.is_italic,
+                font_size=wd.font_size, runs=wd.runs,
+            )
+        )
+    return kept
+
+
 def extract_page_words_and_text(
     doc: pdfium.PdfDocument,
     page_index: int,
@@ -345,17 +381,22 @@ def extract_page_words_and_text(
     Uses per-character PDFium boxes (`get_charbox`) to assemble whole words directly, preventing
     kerning-overlapping duplicate bigrams (`Wh Wh`, `Yo Yo`, `aj aj`) and 1-char word shredding
     caused by `get_rect()` + `get_text_bounded()`. Falls back to bounded rects only if char indices
-    diverge from `get_text_range()`.
+    diverge from `get_text_range()`. When a virtual CropBox restricts MediaBox horizontally
+    (from upstream 2-page spread splitting), words and text are clipped and shifted to `[0..width_pt]`.
     """
     page = doc[page_index]
     try:
         w, h = page.get_size()
         rot = int(page.get_rotation() or 0) % 360
+        crop_win = _get_page_crop_x_window(page) if rot == 0 else None
         tp = page.get_textpage()
         try:
             assembled = _assemble_words_from_charboxes(tp, float(h), include_styles=include_styles)
             if assembled is not None:
                 txt, words = assembled
+                if crop_win is not None:
+                    words = _clip_words_to_crop_x(words, crop_win)
+                    txt = "\n".join(ln.text for ln in group_words_into_lines(words))
                 return float(w), float(h), rot, txt, words
 
             txt = (tp.get_text_range() or "").replace("\ufffe", "-")
@@ -372,6 +413,9 @@ def extract_page_words_and_text(
                 x0 = max(0.0, float(left))
                 x1 = max(x0, float(right))
                 words.append(RawWordBox(x0=x0, y0=y0, x1=x1, y1=y1, text=re.sub(r"\s+", " ", piece)))
+            if crop_win is not None:
+                words = _clip_words_to_crop_x(words, crop_win)
+                txt = "\n".join(ln.text for ln in group_words_into_lines(words))
             return float(w), float(h), rot, txt, words
         finally:
             tp.close()
@@ -696,6 +740,21 @@ def extract_pdfminer_lines(pdf_path: Path | str, page_index: int) -> list[RawLin
     from pdfminer.high_level import extract_pages
     from pdfminer.layout import LAParams, LTTextContainer, LTTextLine
 
+    crop_win: tuple[float, float] | None = None
+    try:
+        d_chk = open_pdf(pdf_path)
+        try:
+            pg_chk = d_chk[page_index]
+            try:
+                if (int(pg_chk.get_rotation() or 0) % 360) == 0:
+                    crop_win = _get_page_crop_x_window(pg_chk)
+            finally:
+                pg_chk.close()
+        finally:
+            d_chk.close()
+    except Exception:
+        crop_win = None
+
     out: list[RawLineBox] = []
     for layout in extract_pages(str(pdf_path), page_numbers=[page_index], laparams=LAParams()):
         page_h = float(layout.height)
@@ -711,8 +770,16 @@ def extract_pdfminer_lines(pdf_path: Path | str, page_index: int) -> list[RawLin
                 txt = re.sub(r"\s+", " ", (ln.get_text() or "").replace("\ufffe", "-")).strip()
                 if not txt:
                     continue
-                par_id += 1
                 x0, y0_b, x1, y1_b = [float(v) for v in ln.bbox]
+                if crop_win is not None:
+                    cb_l, cb_r = crop_win
+                    xc = 0.5 * (x0 + x1)
+                    if xc < cb_l - 1.0 or xc > cb_r + 1.0:
+                        continue
+                    max_w = max(1.0, cb_r - cb_l)
+                    x0 = max(0.0, min(max_w, x0 - cb_l))
+                    x1 = max(x0, min(max_w, x1 - cb_l))
+                par_id += 1
                 y0 = max(0.0, page_h - y1_b)
                 y1 = max(y0, page_h - y0_b)
                 out.append(
@@ -767,6 +834,7 @@ def extract_page_links(doc: pdfium.PdfDocument, page_index: int) -> list[dict[st
     page = doc[page_index]
     try:
         _w, h = page.get_size()
+        crop_win = _get_page_crop_x_window(page) if (int(page.get_rotation() or 0) % 360) == 0 else None
         tp = page.get_textpage()
         try:
             pos = ctypes.c_int(0)
@@ -775,6 +843,15 @@ def extract_page_links(doc: pdfium.PdfDocument, page_index: int) -> list[dict[st
                 rect = pdf_raw.FS_RECTF()
                 if not pdf_raw.FPDFLink_GetAnnotRect(annot, ctypes.byref(rect)):
                     continue
+                rl, rr = float(rect.left), float(rect.right)
+                if crop_win is not None:
+                    cb_l, cb_r = crop_win
+                    xc = 0.5 * (rl + rr)
+                    if xc < cb_l - 1.0 or xc > cb_r + 1.0:
+                        continue
+                    max_w = max(1.0, cb_r - cb_l)
+                    rl = max(0.0, min(max_w, rl - cb_l))
+                    rr = max(rl, min(max_w, rr - cb_l))
                 dest = pdf_raw.FPDFLink_GetDest(doc.raw, annot)
                 dest_idx = int(pdf_raw.FPDFDest_GetDestPageIndex(doc.raw, dest)) if dest else -1
                 uri_str = ""
@@ -797,9 +874,9 @@ def extract_page_links(doc: pdfium.PdfDocument, page_index: int) -> list[dict[st
                 if dest_p1 is not None or uri_str:
                     out.append({
                         "rect_tl": [
-                            round(float(rect.left), 1),
+                            round(rl, 1),
                             round(max(0.0, float(h) - float(rect.top)), 1),
-                            round(float(rect.right), 1),
+                            round(rr, 1),
                             round(max(0.0, float(h) - float(rect.bottom)), 1),
                         ],
                         "dest_page": dest_p1,
@@ -966,8 +1043,21 @@ def extract_native_page_images(
     out_dir.mkdir(parents=True, exist_ok=True)
     extracted: list[dict[str, Any]] = []
 
-    def _walk_images(obj: Any, page_h: float) -> None:
+    def _walk_images(obj: Any, page_h: float, crop_win: tuple[float, float] | None = None) -> None:
         if isinstance(obj, LTImage):
+            x0, y0_b, x1, y1_b = [float(v) for v in obj.bbox]
+            if crop_win is not None:
+                cb_l, cb_r = crop_win
+                # Skip images entirely outside the active half-page CropBox
+                if x1 <= cb_l + 2.0 or x0 >= cb_r - 2.0:
+                    return
+                max_w = max(1.0, cb_r - cb_l)
+                # Keep images that lie substantially inside this half (or span full spread)
+                x0_c = max(0.0, min(max_w, x0 - cb_l))
+                x1_c = max(x0_c, min(max_w, x1 - cb_l))
+                if (x1_c - x0_c) < 0.15 * max(1.0, x1 - x0):
+                    return
+                x0, x1 = x0_c, x1_c
             stream = obj.stream
             try:
                 w, h = int(obj.srcsize[0]), int(obj.srcsize[1])
@@ -982,7 +1072,6 @@ def extract_native_page_images(
             idx = len(extracted) + 1
             fname = f"native_{page_index + 1:03d}_{idx}.jpg"
             pil_img.save(str(out_dir / fname), format="JPEG", quality=88, optimize=True, progressive=True)
-            x0, y0_b, x1, y1_b = [float(v) for v in obj.bbox]
             extracted.append({
                 "filename": fname,
                 "bbox_pt": [round(x0, 1), round(max(0.0, page_h - y1_b), 1), round(x1, 1), round(max(0.0, page_h - y0_b), 1)],
@@ -992,7 +1081,22 @@ def extract_native_page_images(
             })
         elif isinstance(obj, LTFigure):
             for child in obj:
-                _walk_images(child, page_h)
+                _walk_images(child, page_h, crop_win)
+
+    crop_win_p: tuple[float, float] | None = None
+    try:
+        d_chk = open_pdf(pdf_path)
+        try:
+            pg_chk = d_chk[page_index]
+            try:
+                if (int(pg_chk.get_rotation() or 0) % 360) == 0:
+                    crop_win_p = _get_page_crop_x_window(pg_chk)
+            finally:
+                pg_chk.close()
+        finally:
+            d_chk.close()
+    except Exception:
+        crop_win_p = None
 
     with Path(pdf_path).open("rb") as fh:
         from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
@@ -1008,6 +1112,6 @@ def extract_native_page_images(
             layout = device.get_result()
             page_h = float(layout.height)
             for item in layout:
-                _walk_images(item, page_h)
+                _walk_images(item, page_h, crop_win_p)
             break
     return extracted

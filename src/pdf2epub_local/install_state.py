@@ -301,13 +301,14 @@ def _probe_nvidia() -> tuple[bool, str, int]:
     if not smi:
         return False, "", 0
     try:
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        from .diagnostics import hidden_subprocess_kwargs
+
         out = subprocess.check_output(
             [smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
             stderr=subprocess.DEVNULL,
             timeout=5,
-            creationflags=flags,
             text=True,
+            **hidden_subprocess_kwargs(),
         )
         line = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
         if not line:
@@ -446,14 +447,15 @@ def create_windows_shortcuts(
         ])
         created.append(str(lnk))
 
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    from .diagnostics import hidden_subprocess_kwargs
+
     subprocess.run(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "; ".join(cmds)],
         check=False,
         timeout=15,
-        creationflags=flags,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        **hidden_subprocess_kwargs(),
     )
     return [p for p in created if Path(p).is_file()]
 

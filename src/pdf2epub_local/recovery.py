@@ -19,7 +19,9 @@ import cv2
 import numpy as np
 import pytesseract
 
-from .diagnostics import record_pipeline_error
+from .diagnostics import install_silent_pytesseract, record_pipeline_error
+
+install_silent_pytesseract()
 from .normalize import SpanishNormalizer, is_plausible_caption, strip_accents
 from .vision import (
     dewarp_polynomial_baselines,

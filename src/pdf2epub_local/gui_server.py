@@ -1241,7 +1241,15 @@ def make_handler(state: GuiAppState, native_api: Any | None = None) -> type[Base
                     html_txt.encode("utf-8"),
                     "text/html; charset=utf-8",
                     extra_headers={
-                        "Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data: blob: about:;"
+                        "Content-Security-Policy": (
+                            "default-src 'self'; "
+                            "img-src 'self' data: blob:; "
+                            "font-src 'self' data: blob:; "
+                            "style-src 'self' 'unsafe-inline' blob:; "
+                            "script-src 'self'; "
+                            "worker-src 'self' blob:; "
+                            "frame-src 'self' data: blob: about:;"
+                        )
                     },
                 )
                 return
@@ -1267,14 +1275,29 @@ def make_handler(state: GuiAppState, native_api: Any | None = None) -> type[Base
 
             if path.startswith("/static/"):
                 rel = path[len("/static/"):]
-                if ".." in rel or "/" in rel or "\\" in rel:
+                if (
+                    not rel
+                    or rel.startswith("/")
+                    or ".." in rel.split("/")
+                    or "\\" in rel
+                    or ":" in rel
+                ):
                     self._send_json({"error": "bad path"}, 400)
                     return
                 fp = (sdir / rel).resolve()
-                if not fp.is_file() or sdir.resolve() not in fp.parents:
+                sdir_res = sdir.resolve()
+                if not fp.is_file() or sdir_res not in fp.parents:
                     self._send_json({"error": "not found"}, 404)
                     return
-                ctype = mimetypes.guess_type(fp.name)[0] or "application/octet-stream"
+                low = fp.name.lower()
+                if low.endswith((".js", ".mjs")):
+                    ctype = "text/javascript; charset=utf-8"
+                elif low.endswith(".css"):
+                    ctype = "text/css; charset=utf-8"
+                elif low.endswith(".svg"):
+                    ctype = "image/svg+xml"
+                else:
+                    ctype = mimetypes.guess_type(fp.name)[0] or "application/octet-stream"
                 self._send_bytes(fp.read_bytes(), ctype)
                 return
 
@@ -1322,6 +1345,35 @@ def make_handler(state: GuiAppState, native_api: Any | None = None) -> type[Base
                     jid = qs.get("job_id", [""])[0]
                     pg = int(qs.get("page", ["1"])[0])
                     self._send_json(state.get_epub_page_html(jid, pg))
+                elif path == "/api/inspect/epub-meta":
+                    jid = qs.get("job_id", [""])[0]
+                    with state.lock:
+                        job = state.jobs_by_id.get(jid)
+                    if job is None or not job.output_epub or not Path(job.output_epub).is_file():
+                        self._send_json({"available": False, "epub_name": "", "offset_pdf_minus_printed": None, "n_pages": 0, "kept_pages": 0})
+                    else:
+                        ep_p = Path(job.output_epub)
+                        self._send_json({
+                            "available": True,
+                            "epub_name": ep_p.name,
+                            "epub_size": ep_p.stat().st_size,
+                            "offset_pdf_minus_printed": job.report.get("offset_pdf_minus_printed"),
+                            "n_pages": int(job.n_pages or 0),
+                            "kept_pages": int(job.report.get("kept_pages") or getattr(job, "kept_pages", 0) or job.n_pages or 0),
+                        })
+                elif path == "/api/inspect/epub-file":
+                    jid = qs.get("job_id", [""])[0]
+                    with state.lock:
+                        job = state.jobs_by_id.get(jid)
+                    if job is None or not job.output_epub or not Path(job.output_epub).is_file():
+                        self._send_json({"error": "EPUB not available for this job"}, 404)
+                    else:
+                        ep_p = Path(job.output_epub)
+                        self._send_bytes(
+                            ep_p.read_bytes(),
+                            "application/epub+zip",
+                            extra_headers={"Cache-Control": "no-store"},
+                        )
                 elif path == "/api/inspect/diff-summary":
                     jid = qs.get("job_id", [""])[0]
                     pg = int(qs.get("page", ["1"])[0])

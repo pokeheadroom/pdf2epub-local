@@ -802,10 +802,12 @@
     stack.style.width = `${w}px`;
     stack.style.height = `${h}px`;
 
-    for (const id of ["img-a-side", "img-b-side", "iframe-b-side"]) {
+    for (const id of ["img-a-side", "img-b-side"]) {
       const el = $(id);
-      el.style.width = `${w}px`;
-      el.style.height = `${h}px`;
+      if (el) {
+        el.style.width = `${w}px`;
+        el.style.height = `${h}px`;
+      }
     }
   }
 
@@ -824,10 +826,11 @@
     }, { passive: false });
   }
 
-  // Synchronized scroll in Side-by-Side mode
+  // Synchronized scroll in Side-by-Side mode (ONLY for pixel-matched image layers, never reflowed EPUB3!)
   function syncScroll(src, dst) {
     src.addEventListener("scroll", () => {
       if (syncingScroll) return;
+      if ($("cmp-layer-b")?.value === "epub" && $("cmp-target-type")?.value !== "panorama") return;
       syncingScroll = true;
       dst.scrollTop = src.scrollTop;
       dst.scrollLeft = src.scrollLeft;
@@ -905,6 +908,11 @@
       $("tag-b").textContent = $("cmp-layer-b").selectedOptions[0].textContent;
       if (lB === "epub") {
         isEpubB = true;
+        // Real EPUB3 reader (foliate-js) always runs in Side-by-Side mode so it never gets squished/overlaid
+        if (viewMode !== "side") {
+          viewMode = "side";
+          document.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.mode === "side"));
+        }
       } else {
         urlB = `/api/inspect/pdf-page?job_id=${encodeURIComponent(activeJobId)}&page=${pg}&layer=${encodeURIComponent(lB)}&dpi=150&token=${encodeURIComponent(TOKEN)}`;
       }
@@ -948,14 +956,26 @@
 
     $("img-b-ov").classList.toggle("hidden", isEpubB);
     $("img-b-side").classList.toggle("hidden", isEpubB);
-    $("iframe-b-ov").classList.toggle("hidden", !isEpubB);
-    $("iframe-b-side").classList.toggle("hidden", !isEpubB);
+    $("iframe-b-ov").classList.toggle("hidden", true);
+    if (window.Pdf2EpubReader) window.Pdf2EpubReader.setVisible(isEpubB && viewMode === "side");
 
     if (isEpubB) {
+      applyViewMode();
       const pg = Math.max(1, parseInt($("cmp-page").value, 10) || 1);
-      const ep = await apiGet(`/api/inspect/epub-page?job_id=${encodeURIComponent(activeJobId)}&page=${pg}`);
-      if (isSide) $("iframe-b-side").srcdoc = ep.html || "";
-      else $("iframe-b-ov").srcdoc = ep.html || "";
+      const totalPg = Math.max(1, job.kept_pages || job.n_pages || 1);
+      if (window.Pdf2EpubReader) {
+        const meta = await apiGet(`/api/inspect/epub-meta?job_id=${encodeURIComponent(activeJobId)}`);
+        if (!meta.available) {
+          window.Pdf2EpubReader.destroy();
+          const st = $("epub-status-bar");
+          if (st) { st.textContent = "Run conversion first to open EPUB3 in reader."; st.classList.add("warn"); }
+        } else {
+          const epubUrl = `/api/inspect/epub-file?job_id=${encodeURIComponent(activeJobId)}&token=${encodeURIComponent(TOKEN)}`;
+          await window.Pdf2EpubReader.openEpub(activeJobId, epubUrl, meta);
+          await window.Pdf2EpubReader.syncToPdfPage(pg, totalPg, meta.offset_pdf_minus_printed);
+        }
+      }
+      return;
     } else {
       if (isSide) $("img-b-side").src = urlB;
       else $("img-b-ov").src = urlB;

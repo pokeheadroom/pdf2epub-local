@@ -3,11 +3,13 @@
 The Python source code of `pdf2epub-local` is licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
 Unlike early v0.1 prototypes, `pdf2epub-local` v0.2.0 does **not** depend on AGPL-licensed PDF bindings (`PyMuPDF`).
 
-## Bundled Data Asset
+## Bundled Data & Frontend Assets
 
 | Asset | Source | License | Role |
 |---|---|---|---|
 | `src/pdf2epub_local/data/es_50k.txt` | [hermitdave/FrequencyWords](https://github.com/hermitdave/FrequencyWords) (`es/es_50k.txt`) | **CC BY-SA 4.0** | Spanish word-frequency dictionary for OCR quality scoring, leading-digit repair, caption gating, and SymSpellPy edit-distance-1 accent fixes |
+| `src/pdf2epub_local/gui_static/vendor/foliate-js/` | [johnfactotum/foliate-js](https://github.com/johnfactotum/foliate-js) (`view.js`, `epub.js`, `paginator.js`, `fixed-layout.js`, `epubcfi.js`, `progress.js`, `overlayer.js`, `text-walker.js`, `search.js`) | **MIT** | Offline native ES-module EPUB3 reader inside the desktop GUI Compare view (renders actual OPF spine, CSS, fonts, images, `nav.xhtml` TOC, `page-list`, footnotes, and fixed-layout books) |
+| `src/pdf2epub_local/gui_static/vendor/foliate-js/vendor/zip.js` | [@zip.js/zip.js](https://github.com/gildas-lormeau/zip.js) (bundled by `foliate-js`) | **BSD-3-Clause** | In-browser ZIP reader for `.epub` archives (`useWebWorkers: false`) |
 
 Under CC BY-SA 4.0, any modified/derived copy of `es_50k.txt` must retain attribution and be shared under CC BY-SA 4.0 or a compatible license.
 

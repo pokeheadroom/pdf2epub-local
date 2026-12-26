@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.12 — Sliding-Window Corruption Audit, Embedded-Layer Health Check & Targeted Escalation
+
+### Added
+- **3-line sliding-window corruption detector (`recovery.py`):** Flags localized bleed-through/OCR garble even when clean bottom paragraphs dilute the page average (e.g., mixed-case/digit noise, punctuation bursts, mid-word glitches, vowel-starved tokens, and out-of-vocabulary fragments for `es`/`en` with academic abbreviation, productive Spanish affix, and foreign-quote guards). Wired into `audit_epub_text_quality()` and `load_or_run_ocr()`.
+- **Embedded-layer health check & targeted escalation (`recovery.py`, `ocr.py`, `pipeline.py`):** Samples `ocr_mode="embedded"` pages for missing English ligatures (`oficial`, `suferings`, `diferent`), fused function+Name tokens (`ofJoseph`, `ofTrotsky`), apostrophe-digit artifacts (`20'h`, `16'h`), inline flattened superscripts (`tendency1`, `1936.6`), and sliding-window corruption. Logs warnings to `logs/pipeline_errors.jsonl` and escalates *only* flagged pages (capped at 40 per engine per book) to local `GLM-OCR-Q8_0` when installed, or adaptive Sauvola local thresholding + Tesseract 5 (`sauvola_bleed_preprocess`), keeping clean pages untouched.
+- **Edge-page VLM coherence arbitration (`vlm_ocr.py`):** When `GLM-OCR` output on a flagged page still trips the sliding-window detector, arbitrates against local `PaddleOCR-VL-1.6` (when installed) and picks the higher-coherence result.
+- **Unit tests (`tests/test_v212_audit_escalation.py`, `129/129` passing).**
+
+### Fixed
+- **Visual-QA polish:** Scanned unnumbered bottom-band publisher notes bottom-up so preceding blockquotes stay in body prose; split consecutive glued numbered footnotes into separate `<aside epub:type="footnote">` blocks; widened consensus folio offset ceiling to `±120` (preserving front-matter-heavy offsets like `39` and `42`); tuned PDFium charbox spacing threshold (`0.34 -> 0.42`, eliminating split geometric-sans words like `H u m an os`); added horizontal 2-page spread TOC splitting and `/ Pág.N` parsing; rejected OCR `!` inside author names and prevented continuation-line title phrases from becoming authors.
+
+## 2.11 — Guardrails, Column-Scoped Line Grouping, Hybrid Caption Masking, Footnotes, Consensus Offset & Metadata Hygiene
+
+### Added
+- **Pass 0 systemic guardrails (`diagnostics.py`, `tests/test_pass0_guardrails.py`):**
+  - Static `inspect.signature` kwarg gate validating internal call sites across `src/pdf2epub_local/` with negative self-tests for bogus kwargs.
+  - Replaced bare `except:` / `except Exception: pass` across 10 production OCR/layout/pipeline/GUI modules with structured, rotating, path-redacted `logs/pipeline_errors.jsonl` logging (redacting both Windows `\` and POSIX `/` absolute paths) and worker-event propagation.
+  - Deterministic SHA-256 cache-key fingerprinting (`cache_schema_ver = "2.11.0"`) for `ocr_cache.jsonl`, `ocr_key_pages.jsonl`, `hybrid_cache.jsonl`, `toc_recovery_cache.jsonl`, and `vlm_cache.jsonl` with automatic invalidation on engine, model, DPI, preprocessing flag, or schema mismatch.
+- **Horizontal 2-page spread detection & splitting (`layout.py`):** Detects symmetric landscape 2-page spreads (`width >= 1.35 * height`, minimal cross-midpoint lines) and processes left half then right half cleanly with independent column/header/footnote handling.
+- **Unit tests (`tests/test_v211_layout_metadata.py`, `125/125` passing at `v2.11`).**
+
+### Fixed
+- **Column-scoped line grouping & justified word-burst order (`pdf_backend.py`, `layout.py`):** Partitions words by detected vertical column gutter first, clusters visual lines using `~0.38×` median-height tolerance, sorts strictly left-to-right by `x0`, keeps justified single-column word bursts together, and splits isolated outer-margin folios.
+- **Hybrid caption masking, cross-column/mid-word hyphen join & stray quote disambiguation (`pipeline.py`, `layout.py`, `normalize.py`):** Extracts lines overlapping `raw_caption_boxes` onto figure `<figcaption>` before prose assembly so column-end hyphens join across columns (`con-` + `tinuo`), prevents `top_full` splitting narrow column-1 lines beside inset figures (`me-` + `canismos`), adds Spanish bound-suffix de-hyphenation (`mejora-miento`), and clears lone closing quotes after `.`, `,`, `;` lacking a matching opening quote.
+- **Hybrid numbered & unnumbered bottom footnote isolation (`layout.py`, `pipeline.py`):** Uses visual bbox height alongside font size (fixing ClearScan `fs=1.0` PDFs), supports dotted numbered footnotes (`56.`), adds geometric bottom-band isolation for unnumbered publisher/editorial notes, and wires `cp.footnotes` into hybrid `<section class="footnotes"><aside epub:type="footnote">` output.
+- **Consensus printed-folio offset & duplicate chapter dedup (`layout.py`, `pipeline.py`):** Replaces the hard `<= 2` offset clamp with MAD-filtered rolling consensus median voting and merges adjacent duplicate chapter splits sharing the same leading Roman/numeric heading.
+- **Sparse cover title/author split & front-matter hygiene (`structure.py`, `pipeline.py`):** Splits cover titles from bylines on `>= 18%` visual height drops, sanitizes stray underscores and truncated editor tails, rejects vowel-starved/subtitle OCR author junk, and filters isolated half-title/imprint lines from `ch_001` opening prose.
+
 ## 2.10 — Document Mode, Crash Fix, Multilingual TOC/Language Detection, Header Deduplication & Visual QA Hardening
 
 ### Fixed

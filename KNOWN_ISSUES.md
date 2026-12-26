@@ -1,4 +1,21 @@
-# Known Issues, v2.10 Verification & Remaining Roadmap
+# Known Issues, v2.12 Verification & Remaining Roadmap
+
+## v2.11–v2.12 Release Summary & Side-by-Side Visual QA Audit
+
+- **`v2.11` (`a68b466`, `125/125` tests) & `v2.12` (`129/129` tests) verified across the 12-document corpus (`12/12` W3C EPUBCheck `5.4.0` `PASS (0F/0E/0W)`, `0` errors / `0` `TypeError`s in `logs/pipeline_errors.jsonl`, 20 side-by-side PDFium + headless Chrome PNG inspections):**
+  - **Pass 0 guardrails:** Static `inspect.signature` gate, zero silent `except Exception: pass` across production OCR/layout/pipeline/GUI paths, cross-platform (`/` & `\`) path redaction, and SHA-256 cache-key fingerprinting (`cache_schema_ver = "2.11.0"`).
+  - **2-col justified born-digital journal (`15` pp.):** Zero orphan single-word prose paragraphs, exact left-to-right column reading order (`0.02 MB`, `0/0`, `audit OK`).
+  - **Born-digital book with late-chapter drift (`212` pp.):** Deduplicated to a single `XII.` chapter (`16` chapters, `16/16` TOC, `0.23 MB`, `0/0`, `audit OK`).
+  - **ClearScan English essay collection (`250` pp.):** Clean title `TROTSKY on Literature and Art` (no `_and`, no truncation), author `Leon Trotsky` (rejected OCR `!`), Part 1 prose flows uninterrupted with publisher note deferred to `fn-31-1` (`2.23 MB`, `0/0`, `audit OK`).
+  - **Long born-digital book (`755` pp.):** Consensus `offset = -3` aligns `#pg_566` accurately and isolates split footnotes `fn-563-56` / `fn-563-57` (`1.73 MB`, `0/0`, `audit OK`).
+  - **Long scanned English book (`993` pp., `ocr_mode="embedded"`):** Clean title split from `Leon Trotsky`, `offset = 39` preserved (`20/22` TOC), embedded-layer health check warned on `307` noisy pages, auto-escalating `39` via `GLM-OCR` + `11` via Sauvola while leaving `928` clean pages untouched (`8.60 MB`, `0/0`, `1` honestly flagged stutter page).
+  - **Regression checks (`0/0` EPUBCheck across all 5):** `1,689`-page digital book (`0/0`, `audit OK`), MRC paperback scan (`29/32` TOC, half-title/imprint dropped from `ch_001`, publisher author junk cleared, `audit OK`), classic `482`-page scan (`7/7` TOC, `audit OK`), `748`-page chronicle (`190/190` TOC, `135` FN / `22` linked), and `246`-page hybrid photobook (`194` images, p. 47 Kodak caption moved to `<figcaption>`, `con-`+`tinuo` and `me-`+`canismos` joined, stray `"` cleared).
+  - **Photographed image folder (`139` pp., `classic`):** Author `Rubén Rivera Álvarez` recovered, `62` footnotes, p. 24 bleed-through caught by sliding window & auto-escalated to `GLM-OCR` (`0.9766`), `1` remaining corrupt page (`pg_114`) honestly flagged (`0.10 MB`, `0/0`).
+  - **Horizontal 2-page spread manual (`56` pp., `54×` `1224×792`):** Read L→R in `66s` (`1.27 MB`, `0/0`, `H u m an os` → `Humanos`).
+
+### Remaining Minor Follow-Ups Observed in Visual QA
+- **Horizontal 2-page spread folios & OCR-bridged TOCs:** Spreads advance printed folios at `2×` per PDF sheet (`printed ≈ 2 × pdf_page − C`), so a `slope = 1` offset drifts `#pg_N` anchors; TOC pages re-OCR'd across the center gutter bypass `is_horizontal_spread()`; poster-cover text clusters can mis-assign an institution line as author.
+- **Metadata / OCR edge cases:** An Internet Archive scanner credit line on sparse cover p. 2 can slip into `authors`; rare misread footnote callout numerals (`63` → `6%`) stay inline; `text_audit` honestly flags isolated residual OCR noise (`ezln` `pg_114`, `stalin` `pg_868`, `mexico` `pg_82`/`236`, `historia` `original_index.xhtml`).
 
 ## v2.10 Release Summary & Visual QA Audit
 

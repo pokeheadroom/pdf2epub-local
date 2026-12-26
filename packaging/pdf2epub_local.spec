@@ -22,6 +22,7 @@ hiddenimports = [
     "pdf2epub_local.gui_app",
     "pdf2epub_local.gui_server",
     "pdf2epub_local.bootstrap",
+    "pdf2epub_local.diagnostics",
     "pdf2epub_local.install_state",
     "pdf2epub_local.updater",
     "pdf2epub_local.wizard_server",

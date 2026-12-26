@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.0 — Editorial Complexity Classifier, 1:1 `pre-paginated` EPUB3 & Standalone HTML Viewer, Real `foliate-js` Reader
+
+Major release completing the full spectrum from reflowable books to heavily designed magazines, manuals, and textbooks — 100% offline, MIT/Apache-2.0, zero GPL/AGPL.
+
+### Added
+- **Deterministic editorial-design complexity classifier (`complexity.py`, `preflight.py`, `pipeline.py`, `gui_static/app.js`):** Scores PDFs `0–100` in ~1s without OCR or LLMs across 5 signals (saturated accent hue families, mid-page display typography jumps, disjoint side-by-side styled zones, discrete graphic density, and colored box/vector chrome) → `reflowable` (`< 35`), `hybrid_rich` (`35–59`), or `designed_editorial` (`>= 60` → `html_or_fxl`). Surfaced directly as a **Design** pill in Desktop GUI Pre-flight and advisory output in CLI/pipeline logs. *(Separates designed manuals at `85.1` from prose/archival books at `0.0–29.6` on the reference corpus.)*
+- **1:1 Editorial Fixed-Layout EPUB3 (`--mode fxl-editorial`, `html_export.py`, `epub_builder.py`):** Renders designed manuals/magazines as valid EPUB3 `pre-paginated` books (`EPUBCheck 5.4.0` `0F/0E/0W`) pairing crisp page graphics with an aligned transparent PDFium selectable/searchable text layer, clickable internal & external PDF link hotspots, `nav.xhtml` `page-list`, and automatic TOC extraction (bookmarks with printed `TOC`/`ÍNDICE` fallback). Opens 1:1 in Thorium Reader and the built-in `foliate-js` reader.
+- **Standalone Offline HTML Viewer (`--mode html`, `html_export.py`):** Zero-CDN offline HTML viewer (`<out>.html` + `<stem>_pages/`, or `single_file=True` base64) with selectable text overlay, clickable PDF links, collapsible TOC sidebar (bookmarks or printed `ÍNDICE` fallback), zoom, `1/2`-page spread toggle, keyboard navigation, and `@media print`.
+- **Desktop GUI & PyInstaller support (`gui_server.py`, `gui_static/index.html`, `gui_static/app.js`, `packaging/pdf2epub_local.spec`):** Added `fxl-editorial` and `html` mode options to Queue & Retry selectors, wired `html` execution in `gui_server.py`, surfaced complexity pills in Pre-flight, and added `pdf2epub_local.complexity` & `pdf2epub_local.html_export` to `hiddenimports`.
+- **Regression tests (`tests/test_complexity_and_html.py`, `147/147` passing).**
+
+### Fixed
+- **Complexity reason string (`complexity.py`):** Distinguished mixed illustrated spreads from `native_separated` graphic density when `native_separated_ratio == 0`.
+- **Custom CSS on fixed-layout EPUB3 (`epub_builder.py`):** Allowed `custom_css` to override default `FXL_CSS` when passed for `fixed_layout=True`.
+
 ## 2.14 — Design-Aware Dynamic EPUB3, Hybrid Table Figures, Pull-Quote Citations & Native `/SMask` Routing
 
 ### Added

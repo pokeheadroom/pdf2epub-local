@@ -199,5 +199,14 @@ def run_preflight_check(
         "metadata_issues": fr.metadata_issues,
         "warnings": warnings,
     }
+    from .complexity import assess_layout_complexity
+
+    cx_rep = assess_layout_complexity(rp, forensics=fr)
+    pf_payload["complexity"] = asdict(cx_rep)
+    if cx_rep.classification == "designed_editorial":
+        warnings.append(
+            f"Heavily designed editorial layout detected (score={cx_rep.score}/100): "
+            "consider `--mode html` (standalone HTML) or `--mode fxl-editorial` (pre-paginated EPUB3) for 1:1 visual fidelity."
+        )
     pf_payload["vlm_recommendation"] = assess_vlm_recommendation(input_kind="pdf", preflight=pf_payload)
     return pf_payload

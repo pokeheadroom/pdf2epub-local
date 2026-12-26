@@ -336,7 +336,7 @@ def write_epub3(
     safe_chapters = [(ch, _safe_oebps_href(ch.filename)) for ch in chapters]
 
     safe_title = (meta.title or "").strip() or "Untitled"
-    css_bytes = ((FXL_CSS if fixed_layout else (custom_css or REFLOW_CSS))).encode("utf-8")
+    css_bytes = (custom_css or (FXL_CSS if fixed_layout else REFLOW_CSS)).encode("utf-8")
     nav_bytes = _build_nav_xhtml(safe_title, nav_entries, landmarks, page_list, lang=meta.language)
     ncx_bytes = _build_ncx(book_uid, safe_title, nav_entries)
 

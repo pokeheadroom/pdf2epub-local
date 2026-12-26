@@ -439,6 +439,10 @@
     el.classList.remove("hidden");
     const lc = pf.layer_counts || {};
     const ty = pf.typography_sample || {};
+    const cx = pf.complexity || null;
+    const cxPill = cx
+      ? `<span class="pill ${cx.classification === "designed_editorial" ? "warn" : "ok"}" title="${escapeHtml((cx.reasons || []).join("; "))}">Design: ${escapeHtml(cx.classification || "")} (${cx.score}/100 → ${escapeHtml(cx.recommended_output || "")})</span>`
+      : "";
     const warnHtml = (pf.warnings || []).length
       ? `<div class="muted small" style="color:#fcd34d;margin-top:6px;">${pf.warnings.map((w) => "• " + escapeHtml(w)).join("<br/>")}</div>`
       : "";
@@ -448,6 +452,7 @@
         <div><strong>Pre-flight: ${escapeHtml(pf.filename || "")}</strong>
           <span class="pill info">${escapeHtml(pf.archetype || "")}</span>
           <span class="pill ver">${escapeHtml(pf.recommended_route || "")}</span>
+          ${cxPill}
           <span class="pill ${pf.ocr_needed_pages_est <= 5 ? "ok" : "warn"}">OCR est: ${pf.ocr_needed_pages_est}/${pf.n_pages} pp.</span>
           <span class="pill">${escapeHtml(pf.estimated_runtime || "")}</span>
         </div>

@@ -562,7 +562,7 @@ class GuiAppState:
             },
         )
         mode = str(resolved.get("mode", "auto"))
-        if mode not in ("auto", "reflow", "hybrid", "fxl"):
+        if mode not in ("auto", "reflow", "hybrid", "fxl", "fxl-editorial", "html"):
             mode = "auto"
         ocr_mode = str(resolved.get("ocr_mode", "always"))
         if ocr_mode not in ("always", "auto", "embedded"):
@@ -694,6 +694,18 @@ class GuiAppState:
                                     ocr_engine=eff["ocr_engine"],
                                     toolset_dir=self.toolset_dir,
                                 )
+                            elif eff["mode"] == "html":
+                                from .html_export import export_designed_html
+                                from .spread_split import maybe_split_horizontal_spreads
+
+                                sp_h = maybe_split_horizontal_spreads(Path(nxt.pdf_path), work_dir, use_cache=eff["use_cache"])
+                                out_html = out_epub.with_suffix(".html")
+                                rep = export_designed_html(
+                                    Path(sp_h.active_pdf),
+                                    out_html,
+                                    dpi=max(110, min(220, eff["dpi"] if eff["dpi"] <= 220 else 150)),
+                                )
+                                out_epub = out_html
                             else:
                                 rep = run_pipeline(
                                     Path(nxt.pdf_path),

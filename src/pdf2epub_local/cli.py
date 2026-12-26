@@ -80,7 +80,7 @@ def cmd_preflight(pdf_path: Path, output: Path | None) -> None:
 @click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path), help="Output EPUB3 path.")
 @click.option("-w", "--work-dir", type=click.Path(file_okay=False, path_type=Path), default=None, help="Cache/intermediate work directory.")
 @click.option("--preset", type=click.Choice(list(PRESET_NAMES)), default="auto", show_default=True, help="Configuration preset (explicit flags override preset defaults).")
-@click.option("--mode", type=click.Choice(["auto", "reflow", "hybrid", "fxl"]), default=None)
+@click.option("--mode", type=click.Choice(["auto", "reflow", "hybrid", "fxl", "fxl-editorial", "html"]), default=None)
 @click.option("--ocr", "ocr_mode", type=click.Choice(["always", "auto", "embedded"]), default=None)
 @click.option("--ocr-engine", type=click.Choice(["auto", "glm-ocr", "paddle-vl", "vlm", "classic"]), default=None, help="OCR engine for photo/image folders (auto defaults to GLM-OCR when installed and recommends it when missing).")
 @click.option("--non-interactive", is_flag=True, help="Do not prompt interactively when GLM-OCR is recommended under --ocr-engine auto.")
@@ -178,6 +178,19 @@ def cmd_convert(
             ocr_engine=eff_engine,
         )
     else:
+        if str(cfg.get("mode", "auto")) == "html":
+            from .html_export import export_designed_html
+            from .spread_split import maybe_split_horizontal_spreads
+
+            sp_h = maybe_split_horizontal_spreads(input_path, wd, use_cache=not no_cache)
+            html_out = output if output.suffix.lower() in (".html", ".htm") else output.with_suffix(".html")
+            res = export_designed_html(
+                Path(sp_h.active_pdf),
+                html_out,
+                dpi=max(110, min(220, int(cfg.get("dpi", 150)) if int(cfg.get("dpi", 150)) <= 220 else 150)),
+            )
+            click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
         if eff_engine == "auto":
             from .preflight import run_preflight_check
 

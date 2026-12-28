@@ -515,9 +515,13 @@ def _join_segment_boxes(seg: list[RawWordBox], avg_h: float, fragmented_row: boo
         else:
             gap = wd.x0 - prev_wd.x1
             prev_t = parts[-1]
-            # Glue adjacent 1-char (or kerning-split) glyph boxes unless gap clearly marks a word space
-            glue_thr = max(1.8, avg_h * (0.28 if fragmented_row else 0.22))
-            is_short_frag = (len(prev_t) == 1 and prev_t.isalpha()) or (len(piece) == 1 and piece.isalpha())
+            # Glue adjacent 1-char (or kerning-split) glyph boxes only on truly fragmented rows or near-touching kerning,
+            # never fusing standalone Romance 1-letter words (`y`, `e`, `o`, `u`, `a`) onto neighboring words!
+            _standalone_1ch = {"y", "e", "o", "u", "a", "Y", "E", "O", "U", "A"}
+            glue_thr = max(1.8, avg_h * 0.28) if fragmented_row else max(0.6, avg_h * 0.06)
+            is_short_frag = (len(prev_t) == 1 and prev_t.isalpha() and prev_t not in _standalone_1ch) or (
+                len(piece) == 1 and piece.isalpha() and piece not in _standalone_1ch
+            )
             if (fragmented_row or is_short_frag) and gap <= glue_thr:
                 # Trim overlapping duplicate suffix/prefix char from bounded-rect kerning pairs
                 if len(prev_t) >= 2 and len(piece) >= 1 and prev_t[-1] == piece[0] and gap <= 0.5:

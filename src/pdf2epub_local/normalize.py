@@ -327,7 +327,11 @@ class SpanishNormalizer:
     def normalize_line(self, text: str) -> str:
         if not text:
             return ""
-        s = ftfy.fix_text(text)
+        # Preserve Word legacy single-quote / apostrophe glyphs (`„` U+201E / `‟` U+201F) before ftfy uncurls them to `"`
+        s = text.replace("\u201e", "\u2018").replace("\u201f", "\u2019")
+        # Map Wingdings / Symbol Private Use Area bullets to standard Unicode bullets
+        s = s.replace("\uf0b7", "•").replace("\uf0a7", "•").replace("\uf0d8", "▸").replace("\uf0fc", "✓")
+        s = ftfy.fix_text(s)
         s = unicodedata.normalize("NFC", s)
         s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufeff\ufffd]", "", s)
         s = s.replace("\u00ad", "")
@@ -335,6 +339,10 @@ class SpanishNormalizer:
         for name, pat, repl in SAFE_REGEX_RULES:
             if self.language != "es" and name in _SPANISH_ONLY_RULES:
                 continue
+            if name == "curly_apostrophe_noise":
+                # Keep closing single quote/apostrophe when balanced with an opening quote (e.g. 'economía')
+                if s.count("'") >= 2 or "\u2018" in s or re.search(r"(?:^|[\s(])['’][A-Za-zÁÉÍÓÚÜÑáéíóúüñ]", s):
+                    continue
             if callable(repl):
                 changed = 0
 

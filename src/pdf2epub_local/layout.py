@@ -20,6 +20,19 @@ from .normalize import SpanishNormalizer, disambiguate_stray_closing_quotes, str
 from .ocr import LineBox, PageTextResult
 
 ROMAN_RE = re.compile(r"^[IVXLCDMivxlcdm]+$")
+_MONTHS_PAT = (
+    r"(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre|"
+    r"january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"janvier|f[eé]vrier|mars|avril|mai|juin|juillet|ao[uû]t|septembre|octobre|novembre|d[eé]cembre|"
+    r"janeiro|fevereiro|mar[cç]o|maio|junho|julho|setembro|outubro|novembro|dezembro)"
+)
+_DATE_ONLY_HEAD_RE = re.compile(
+    rf"^(?:(?:(?:fines|mediados|principios|finales|comienzos)\s+de\s+|[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]+\.?\s+)?"
+    rf"(?:\d{{1,2}}(?:\s*[-–—]\s*\d{{1,2}})?(?:\s+de)?\s+{_MONTHS_PAT}(?:\s+de\s+\d{{4}})?|"
+    rf"{_MONTHS_PAT}(?:\s*[-–—/]\s*{_MONTHS_PAT})?(?:\s+de\s+\d{{4}}|\s+\d{{4}})?|"
+    rf"\d{{1,2}}\s+{_MONTHS_PAT}\s*[-–—]\s*\d{{1,2}}\s+{_MONTHS_PAT}))\.?$",
+    re.I,
+)
 
 
 def roman_to_int(s: str) -> int | None:
@@ -89,6 +102,9 @@ def _is_header_or_folio_line(
     t = ln.text.strip()
     yc = 0.5 * (ln.y0 + ln.y1)
     if yc < 0.102 * ph:
+        # Never mistake standalone chronology date stamps (e.g. `27 abril`, `18-28 febrero`) for running headers/folios
+        if _DATE_ONLY_HEAD_RE.match(t):
+            return False, None
         folio = _extract_folio_from_line(t)
         # Never strip a bold display chapter title (e.g., short all-caps "PEN" at 28pt over 20pt body)
         if folio is None and ln.is_bold and page_med_fs > 0 and ln.font_size >= page_med_fs * 1.20:
@@ -373,7 +389,16 @@ def _join_lines_into_paragraphs(
         indented = (not both_centered) and ((ln.x0 - base_left) > max(6.0, med_h * 0.65))
         prev_short = (not both_centered) and ((prev.x1 - base_left) < 0.80 * col_w)
         prev_term = bool(re.search(r"[.!?…»\"”:]\s*$", prev.text.strip()))
-        big_gap = dy > med_pitch * 1.55
+        prev_fs_v = float(prev.font_size or 0.0)
+        ln_fs_v = float(ln.font_size or 0.0)
+        same_large_heading = (
+            prev_fs_v >= med_h * 1.25
+            and abs(prev_fs_v - ln_fs_v) <= 1.5
+            and prev.is_bold == ln.is_bold
+            and prev.is_italic == ln.is_italic
+            and dy <= prev_fs_v * 1.65
+        )
+        big_gap = (dy > med_pitch * 1.55) and not same_large_heading
         para_gap = (dy > med_pitch * 1.28) and prev_term and not re.match(r"^[a-záéíóúüñ]", txt)
         prev_col = getattr(prev, "color_hex", "") or ""
         ln_col = getattr(ln, "color_hex", "") or ""
@@ -396,12 +421,19 @@ def _join_lines_into_paragraphs(
             and txt[0].islower()
             and dy <= med_pitch * 2.5
         )
-        new_para = (not soft_hyphen_cont) and (
-            big_gap
-            or para_gap
-            or style_break
-            or (indented and (prev_short or prev_term))
-            or (prev_short and prev_term and not re.match(r"^[a-záéíóúñ]", txt))
+        date_line_break = (
+            (bool(ln.is_bold) and bool(_DATE_ONLY_HEAD_RE.match(txt)))
+            or (bool(prev.is_bold) and bool(_DATE_ONLY_HEAD_RE.match(prev.text.strip())))
+        )
+        new_para = date_line_break or (
+            (not soft_hyphen_cont)
+            and (
+                big_gap
+                or para_gap
+                or style_break
+                or (indented and (prev_short or prev_term))
+                or (prev_short and prev_term and not re.match(r"^[a-záéíóúñ]", txt))
+            )
         )
 
         if new_para:
@@ -600,11 +632,11 @@ def clean_pages_and_infer_offset(
                 raw_t = ln.text.strip()
                 norm_top = re.sub(r"[^a-záéíóúüñ\s]+", " ", raw_t.lower())
                 norm_top = re.sub(r"\s+", " ", norm_top).strip()
-                if 4 <= len(norm_top) <= 75 and norm_top not in seen_top:
+                if 4 <= len(norm_top) <= 180 and norm_top not in seen_top:
                     seen_top.add(norm_top)
                     top_counts[norm_top] += 1
                 ex_key = re.sub(r"\s+", " ", raw_t.lower()).strip()
-                if 2 <= len(ex_key) <= 45 and ex_key not in seen_exact:
+                if 2 <= len(ex_key) <= 180 and ex_key not in seen_exact:
                     seen_exact.add(ex_key)
                     top_exact_counts[ex_key] += 1
     repeated_headers = {k for k, v in top_counts.items() if v >= 3}
@@ -661,14 +693,27 @@ def clean_pages_and_infer_offset(
         for ln in res.lines:
             is_hf, f = _is_header_or_folio_line(ln, res.width, res.height, page_med_fs=page_med_fs)
             yc_ln = 0.5 * (ln.y0 + ln.y1)
-            if not is_hf and (repeated_headers or repeated_exact_headers) and res.height > 0 and yc_ln < 0.102 * res.height:
+            if (
+                not is_hf
+                and not _DATE_ONLY_HEAD_RE.match(ln.text.strip())
+                and (repeated_headers or repeated_exact_headers)
+                and res.height > 0
+                and yc_ln < 0.102 * res.height
+            ):
                 ex_k = re.sub(r"\s+", " ", ln.text.strip().lower()).strip()
                 nk_t = re.sub(r"\s+", " ", re.sub(r"[^a-záéíóúüñ\s]+", " ", ln.text.strip().lower())).strip()
                 # Exact repeating top-band tokens (e.g. journal issue badges `N° 7`) strip regardless of bold/size
                 if ex_k in repeated_exact_headers and (yc_ln < 0.065 * res.height or not (ln.is_bold and page_med_fs > 0 and ln.font_size >= page_med_fs * 1.20)):
                     is_hf = True
                     f = _extract_folio_from_line(ln.text)
-                elif not (ln.is_bold and page_med_fs > 0 and ln.font_size >= page_med_fs * 1.20) and nk_t in repeated_headers:
+                elif not (ln.is_bold and page_med_fs > 0 and ln.font_size >= page_med_fs * 1.20) and (
+                    nk_t in repeated_headers
+                    or (
+                        yc_ln < 0.065 * res.height
+                        and len(nk_t) >= 12
+                        and any(nk_t in rh_k for rh_k in repeated_headers if len(rh_k) >= 40)
+                    )
+                ):
                     is_hf = True
                     f = _extract_folio_from_line(ln.text)
             if not is_hf and repeated_footers and yc_ln > 0.905 * res.height:
@@ -832,10 +877,15 @@ def clean_pages_and_infer_offset(
                     continue
                 t_st = p.text.strip()
                 words_h = t_st.split()
-                if not t_st or len(t_st) > 100 or len(words_h) > 12:
+                is_large_display = float(p.font_size) >= med_body_fs * 1.20
+                max_h_chars = 200 if is_large_display else 100
+                max_h_words = 28 if is_large_display else 12
+                if not t_st or len(t_st) > max_h_chars or len(words_h) > max_h_words:
                     continue
-                # Reject mid-sentence continuations, URLs, fragments, and lead-ins
+                # Reject mid-sentence continuations, URLs, chronology date stamps, fragments, and lead-ins
                 if t_st[0].islower() or t_st.lower().startswith(("http://", "https://", "www.")):
+                    continue
+                if _DATE_ONLY_HEAD_RE.match(t_st):
                     continue
                 if t_st.endswith((",", ";", ":", "-", "–", "…", "...", "(")):
                     continue

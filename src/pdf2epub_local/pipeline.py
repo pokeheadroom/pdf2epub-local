@@ -1039,6 +1039,7 @@ def convert_visual_photo_book(
     bleed_strength: str = "soft",
     epubcheck_jar: Path | None = None,
     tessdata_dir: Path | None = None,
+    no_covers: bool = False,
     use_cache: bool = True,
 ) -> dict[str, Any]:
     """Fixed-Layout EPUB3 preserving exact book spread parity + parallel rendering."""
@@ -2051,13 +2052,16 @@ def convert_hybrid_illustrated_book(
         toc_pnos: set[int] = set()
         for p in sorted(ocr_res):
             txt = ocr_res[p].plain_text()
-            if p <= 24 and (
-                (TOC_HEAD_MULTILANG_RE.search(txt[:300]) and not is_alphabetical_name_index_page(txt))
-                or ((p - 1) in toc_pnos and _is_toc_continuation_text(txt))
-            ):
-                toc_pnos.add(p)
-                toc_pages_info.append((p, ocr_res[p].lines, ocr_res[p].width))
-                toc_heights[p] = ocr_res[p].height
+            if p <= 24 and not is_alphabetical_name_index_page(txt):
+                has_toc_head_top = bool(TOC_HEAD_MULTILANG_RE.search(txt[:300]))
+                has_toc_head_lower = bool(
+                    TOC_HEAD_MULTILANG_RE.search(txt) and _is_toc_continuation_text(txt)
+                )
+                is_toc_cont = (p - 1) in toc_pnos and _is_toc_continuation_text(txt)
+                if has_toc_head_top or has_toc_head_lower or is_toc_cont:
+                    toc_pnos.add(p)
+                    toc_pages_info.append((p, ocr_res[p].lines, ocr_res[p].width))
+                    toc_heights[p] = ocr_res[p].height
 
         folio_sample_pairs: list[tuple[int, int]] = []
         scan_step = max(1, (n - 18) // 160) if n > 180 else 1
@@ -2592,7 +2596,9 @@ def convert_hybrid_illustrated_book(
                 while toc_idx < len(toc_starts) and pno >= toc_starts[toc_idx][0]:
                     if cur["pages"]:
                         sections.append(cur)
-                    cur = {"title": toc_starts[toc_idx][1], "pages": []}
+                        cur = {"title": toc_starts[toc_idx][1], "pages": []}
+                    elif cur["title"] in (_lbl(meta.language, "prelim"), _lbl(meta.language, "body")):
+                        cur["title"] = toc_starts[toc_idx][1]
                     toc_idx += 1
                 cur["pages"].append(pno)
             if cur["pages"]:
@@ -2647,26 +2653,44 @@ def convert_hybrid_illustrated_book(
                 pdf_to_printed[pno] = pr_pg
             toc_title_to_file[(sec["pages"][0], sec["title"])] = cf
 
-        # Build linked Sumario / Índice page now that target chapter files are known
-        if toc_entries:
-            s_html = ['    <section><h1>Sumario</h1><ul class="toc-list">']
-            for te in toc_entries:
-                if te.pdf_page is not None and te.pdf_page in pdf_to_printed:
-                    te.printed_page = pdf_to_printed.get(te.pdf_page, te.printed_page)
-                pg_str = f'<span class="toc-pg">{te.printed_page}</span>' if te.printed_page else ""
-                cls_li = ' class="lvl2"' if te.level == 2 else ""
-                t_file = None
-                if te.pdf_page is not None:
-                    t_file = pdf_to_file.get(te.pdf_page)
-                    if not t_file:
-                        nxt_p = next((p for p in sorted(pdf_to_file) if p >= te.pdf_page), None)
-                        t_file = pdf_to_file.get(nxt_p) if nxt_p is not None else None
-                if t_file:
-                    s_html.append(f'      <li{cls_li}><a href="{_esc(t_file)}">{_esc(te.title)}</a>{pg_str}</li>')
+        # Pre-index TOC entries by target PDF page so exact `#toc-NNN` anchors attach directly to rendered headings
+        def _norm_toc_key(s: str) -> str:
+            t_k = strip_accents(s or "").strip().lower()
+            t_k = re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹]+", "", t_k)
+            # Strip inline/trailing footnote digits glued to letters or closing punctuation (keep standalone years like 1930)
+            t_k = re.sub(r"(?<=[a-z.,;:»”\"')!?])\d{1,3}(?=$|[\s.,;:»”\"')!?])", "", t_k)
+            t_k = re.sub(r"[^a-z0-9]+", " ", t_k).strip()
+            return t_k
+
+        toc_entries_by_pno: dict[int, list[tuple[int, TocEntry, str]]] = {}
+        toc_anchor_hrefs: dict[int, str] = {}
+        sumario_insert_idx = len(chapters)
+        for ti_0, te in enumerate(toc_entries, start=1):
+            if te.pdf_page is not None and te.pdf_page in pdf_to_printed:
+                te.printed_page = pdf_to_printed.get(te.pdf_page, te.printed_page)
+            if te.pdf_page is not None:
+                toc_entries_by_pno.setdefault(te.pdf_page, []).append((ti_0, te, _norm_toc_key(te.title)))
+
+        def _claim_toc_anchors(pno_c: int, cur_file: str, heading_text: str, *, allow_body_p: bool = False) -> list[str]:
+            cands_t = toc_entries_by_pno.get(pno_c)
+            if not cands_t:
+                return []
+            hn = _norm_toc_key(heading_text)
+            if not hn:
+                return []
+            claimed: list[str] = []
+            for ti_c, _te_c, tn in cands_t:
+                if ti_c in toc_anchor_hrefs:
+                    continue
+                if allow_body_p:
+                    matched = hn == tn or (len(tn) >= 12 and (hn.startswith(tn) or tn in hn or hn in tn))
                 else:
-                    s_html.append(f'      <li{cls_li}>{_esc(te.title)}{pg_str}</li>')
-            s_html.append("    </ul></section>")
-            chapters.append(EpubChapter(id="sumario", filename="sumario.xhtml", title="Sumario", body_html="\n".join(s_html)))
+                    matched = hn == tn or (len(tn) >= 10 and (tn in hn or hn in tn))
+                if matched:
+                    aid_t = f"toc-{ti_c:03d}"
+                    toc_anchor_hrefs[ti_c] = f"{cur_file}#{aid_t}"
+                    claimed.append(aid_t)
+            return claimed
 
         fig_counter = 0
         pano_counter = 0
@@ -2687,7 +2711,12 @@ def convert_hybrid_illustrated_book(
         if toc_entries:
             nav_entries.append((_lbl(meta.language, "sumario"), "sumario.xhtml", 1))
 
-        def _render_text_with_pdf_links(raw_text: str, pno: int, cur_file: str) -> str:
+        def _render_text_with_pdf_links(
+            raw_text: str,
+            pno: int,
+            cur_file: str,
+            y_range: tuple[float, float] | None = None,
+        ) -> str:
             nonlocal pdf_links_created
             esc_txt = _esc(raw_text)
             p_links = pdf_links_by_pno.get(pno)
@@ -2695,16 +2724,30 @@ def convert_hybrid_illustrated_book(
                 return esc_txt
             bracket_dest: dict[str, int] = {}
             back_dest: int | None = None
+            text_uris: list[tuple[str, str]] = []
+            text_dests: list[tuple[str, int]] = []
             for lk in p_links:
                 dp = lk.get("dest_page")
+                uri = str(lk.get("uri") or "").strip()
+                raw_lt = str(lk.get("text") or "").strip()
+                lt = re.sub(r"\s+", "", raw_lt)
+                # Ensure text/URI links only attach inside their own vertical band (prevents footnote links bleeding onto headings!)
+                in_y_band = True
+                rect_tl = lk.get("rect_tl")
+                if y_range is not None and isinstance(rect_tl, (list, tuple)) and len(rect_tl) == 4:
+                    ly0, ly1 = float(rect_tl[1]), float(rect_tl[3])
+                    in_y_band = not (ly1 < y_range[0] - 10.0 or ly0 > y_range[1] + 10.0)
+                if in_y_band and uri and uri.lower().startswith(("http://", "https://", "mailto:")) and len(raw_lt) >= 4:
+                    text_uris.append((raw_lt, uri))
                 if not dp:
                     continue
-                lt = re.sub(r"\s+", "", str(lk.get("text") or ""))
                 m_br = re.fullmatch(r"\[(\d{1,4}|\*+)\]", lt)
                 if m_br:
                     bracket_dest.setdefault(m_br.group(1), int(dp))
                 elif lt in ("<<", "«", "<"):
                     back_dest = int(dp)
+                elif in_y_band and len(raw_lt) >= 6 and int(dp) in pdf_to_file:
+                    text_dests.append((raw_lt, int(dp)))
             if bracket_dest:
                 def _sub_br(m: re.Match[str]) -> str:
                     nonlocal pdf_links_created
@@ -2743,13 +2786,74 @@ def convert_hybrid_illustrated_book(
                     if n_rep:
                         esc_txt = esc_txt_new
                         pdf_links_created += n_rep
+            # Link external URI annotations and non-bracketed internal /Dest annotations without nested <a> tags
+            if (text_uris or text_dests) and "<a " not in esc_txt:
+                candidates: list[tuple[str, str, bool]] = []
+                for l_txt, l_uri in text_uris:
+                    candidates.append((l_txt, l_uri, True))
+                for l_txt, l_dp in text_dests:
+                    candidates.append((l_txt, f"{pdf_to_file[l_dp]}#pg_{pdf_to_printed[l_dp]}", False))
+                candidates.sort(key=lambda item: len(item[0]), reverse=True)
+                seen_lt: set[str] = set()
+                # If the whole span lies inside a single PDF link snippet, wrap once cleanly
+                raw_norm = re.sub(r"\s+", " ", raw_text).strip()
+                raw_cmp = re.sub(r"^[•\-\*\u2022\uf0b7\uf0a7]\s*", "", raw_norm)
+                wrapped_whole = False
+                if len(raw_cmp) >= 6:
+                    for l_txt, l_href, is_ext in candidates:
+                        lt_norm = re.sub(r"\s+", " ", l_txt).strip()
+                        if raw_cmp == lt_norm or (len(raw_cmp) >= 12 and raw_cmp in lt_norm and len(raw_cmp) >= len(lt_norm) * 0.4):
+                            extra = ' rel="noopener noreferrer"' if is_ext else ""
+                            lead_m = re.match(r"^([•\-\*\u2022\uf0b7\uf0a7]\s*)", raw_text)
+                            lead = _esc(lead_m.group(1)) if lead_m else ""
+                            body_esc = _esc(raw_text[len(lead_m.group(1)) :] if lead_m else raw_text)
+                            if body_esc.strip():
+                                esc_txt = f'{lead}<a href="{_esc(l_href)}"{extra}>{body_esc}</a>'
+                                pdf_links_created += 1
+                                wrapped_whole = True
+                                break
+                if not wrapped_whole:
+                    for l_txt, l_href, is_ext in candidates:
+                        lt_esc = _esc(re.sub(r"\s+", " ", l_txt).strip())
+                        if len(lt_esc) < 6 or lt_esc in seen_lt:
+                            continue
+                        seen_lt.add(lt_esc)
+                        if lt_esc in esc_txt and "<a " not in esc_txt:
+                            extra = ' rel="noopener noreferrer"' if is_ext else ""
+                            esc_txt = esc_txt.replace(lt_esc, f'<a href="{_esc(l_href)}"{extra}>{lt_esc}</a>', 1)
+                            pdf_links_created += 1
             return esc_txt
 
         for s_idx, sec in enumerate(sections, start=1):
             fname = f"ch_{s_idx:03d}.xhtml"
-            sec_title_norm = strip_accents(sec["title"]).strip().lower()
-            parts: list[str] = [f'    <h1>{_esc(sec["title"])}</h1>']
+            sec_title_norm = _norm_toc_key(sec["title"])
+            # Avoid duplicating/misplacing a synthetic top <h1> when the section's first page already emits a matching <h2>/<h3>
+            first_cp_h = cleaned_by_pno.get(sec["pages"][0]) if sec["pages"] else None
+            first_pg_has_matching_h = False
+            if first_cp_h and sec_title_norm:
+                for p_h in first_cp_h.body_paragraphs:
+                    if p_h.kind in ("h2", "h3") or (p_h.kind == "p" and p_h.is_bold and len(p_h.text) <= 220):
+                        ph_n = _norm_toc_key(p_h.text)
+                        if ph_n == sec_title_norm or (len(sec_title_norm) >= 12 and (sec_title_norm in ph_n or ph_n in sec_title_norm)):
+                            first_pg_has_matching_h = True
+                            break
+            sec_h1_claimed = _claim_toc_anchors(sec["pages"][0], fname, sec["title"]) if (not first_pg_has_matching_h and sec["pages"]) else []
+            sec_h1_id_attr = f' id="{sec_h1_claimed[0]}"' if sec_h1_claimed else ""
+            sec_h1_extra = "".join(f'<span id="{aid}"/>' for aid in sec_h1_claimed[1:])
+            parts: list[str] = (
+                []
+                if first_pg_has_matching_h
+                else [f'    <h1{sec_h1_id_attr}>{sec_h1_extra}{_esc(sec["title"])}</h1>']
+            )
+            emitted_sec_heading = not first_pg_has_matching_h
+            sec_first_anchor = sec_h1_claimed[0] if sec_h1_claimed else ""
             sec_printed_pages: list[int] = []
+            sec_fn_linked_keys: set[tuple[int, str]] = set()
+            sec_fn_labels_by_pno: dict[int, set[str]] = {
+                pno_f: {fn.footnote_num for fn in cleaned_by_pno[pno_f].footnotes if fn.footnote_num}
+                for pno_f in sec["pages"]
+                if pno_f in cleaned_by_pno and cleaned_by_pno[pno_f].footnotes
+            }
             for pno in sec["pages"]:
                 hres = hybrid_pages[pno]
                 cp = cleaned_by_pno.get(pno)
@@ -2886,11 +2990,19 @@ def convert_hybrid_illustrated_book(
                     total_body_words += sum(len(x.text.split()) for x in paras)
                 elif paras and not is_short_caption_only:
                     def _render_para_inline(p_obj: Any, strip_n: int = 0) -> str:
+                        fn_lbls_p = sec_fn_labels_by_pno.get(pno, set())
+                        p_yr = (
+                            (float(p_obj.y0), float(p_obj.y1))
+                            if (getattr(p_obj, "y0", None) is not None and getattr(p_obj, "y1", None) is not None)
+                            else None
+                        )
                         if p_obj.style_runs and p_obj.kind == "p":
                             runs_use = _strip_prefix_from_runs(p_obj.style_runs, strip_n) or p_obj.style_runs
                             rp_list = []
                             for r_txt, r_b, r_i in runs_use:
-                                chunk = _render_text_with_pdf_links(r_txt, pno, fname)
+                                chunk = _render_text_with_pdf_links(r_txt, pno, fname, y_range=p_yr)
+                                if fn_lbls_p and "<a " not in chunk:
+                                    chunk = _link_inline_footnotes(r_txt, pno, fn_lbls_p, sec_fn_linked_keys)
                                 if r_b and r_i:
                                     chunk = f"<strong><em>{chunk}</em></strong>"
                                 elif r_b:
@@ -2900,7 +3012,9 @@ def convert_hybrid_illustrated_book(
                                 rp_list.append(chunk)
                             return "".join(rp_list)
                         txt_use = p_obj.text[strip_n:].lstrip() if strip_n > 0 else p_obj.text
-                        out_in = _render_text_with_pdf_links(txt_use, pno, fname)
+                        out_in = _render_text_with_pdf_links(txt_use, pno, fname, y_range=p_yr)
+                        if fn_lbls_p and "<a " not in out_in:
+                            out_in = _link_inline_footnotes(txt_use, pno, fn_lbls_p, sec_fn_linked_keys)
                         if p_obj.kind == "p":
                             if p_obj.is_bold:
                                 out_in = f"<strong>{out_in}</strong>"
@@ -2909,10 +3023,16 @@ def convert_hybrid_illustrated_book(
                         return out_in
 
                     def _render_quote_inner(blk_q: Any) -> str:
+                        qp = blk_q.para
+                        q_yr = (
+                            (float(qp.y0), float(qp.y1))
+                            if (getattr(qp, "y0", None) is not None and getattr(qp, "y1", None) is not None)
+                            else None
+                        )
                         if blk_q.merged_runs:
                             rp_q = []
                             for r_txt, r_b, r_i in blk_q.merged_runs:
-                                ch_q = _render_text_with_pdf_links(r_txt, pno, fname)
+                                ch_q = _render_text_with_pdf_links(r_txt, pno, fname, y_range=q_yr)
                                 if r_b and r_i:
                                     ch_q = f"<strong><em>{ch_q}</em></strong>"
                                 elif r_b:
@@ -2921,7 +3041,7 @@ def convert_hybrid_illustrated_book(
                                     ch_q = f"<em>{ch_q}</em>"
                                 rp_q.append(ch_q)
                             return "".join(rp_q)
-                        return _render_text_with_pdf_links(blk_q.merged_text or blk_q.para.text, pno, fname)
+                        return _render_text_with_pdf_links(blk_q.merged_text or blk_q.para.text, pno, fname, y_range=q_yr)
 
                     blocks_p = assemble_pullquote_blocks(paras, page_w=float(hres.width_pt))
                     # Collect small inset figures as card-pairing candidates (in PDF pt coordinates)
@@ -3027,8 +3147,16 @@ def convert_hybrid_illustrated_book(
                         blk = node.block
                         assert blk is not None
                         para = blk.para
-                        p_norm = strip_accents(para.text).strip().lower()
-                        if para.kind == "h2" and p_norm == sec_title_norm:
+                        p_norm = _norm_toc_key(para.text)
+                        # Only suppress a duplicate h2/year line if we already emitted a matching top <h1> for this section!
+                        is_dup_year_p = (
+                            emitted_sec_heading
+                            and (not first_pg_has_matching_h)
+                            and para.kind == "p"
+                            and p_norm == sec_title_norm
+                            and bool(re.fullmatch(r"(?:19|20)\d{2}", p_norm))
+                        )
+                        if (emitted_sec_heading and (not first_pg_has_matching_h) and para.kind == "h2" and p_norm == sec_title_norm) or is_dup_year_p:
                             if tag_pb:
                                 parts.append(f'    <p class="first">{tag_pb}</p>')
                             for sl in slot_list:
@@ -3056,22 +3184,58 @@ def convert_hybrid_illustrated_book(
                             continue
                         linked_inner = _render_para_inline(para)
                         if para.kind == "h2":
-                            parts.append(f"    <h2{col_style}>{tag_pb}{linked_inner}</h2>")
+                            h_claimed = _claim_toc_anchors(pno, fname, para.text)
+                            if not sec_first_anchor and h_claimed:
+                                sec_first_anchor = h_claimed[0]
+                            hid_attr = f' id="{h_claimed[0]}"' if h_claimed else ""
+                            hextra = "".join(f'<span id="{aid}"/>' for aid in h_claimed[1:])
+                            parts.append(f"    <h2{hid_attr}{col_style}>{hextra}{tag_pb}{linked_inner}</h2>")
+                            if p_norm == sec_title_norm or (len(sec_title_norm) >= 12 and (sec_title_norm in p_norm or p_norm in sec_title_norm)):
+                                emitted_sec_heading = True
                             headings_emitted += 1
                         elif para.kind == "h3":
-                            parts.append(f"    <h3{col_style}>{tag_pb}{linked_inner}</h3>")
+                            h_claimed = _claim_toc_anchors(pno, fname, para.text)
+                            if not sec_first_anchor and h_claimed:
+                                sec_first_anchor = h_claimed[0]
+                            hid_attr = f' id="{h_claimed[0]}"' if h_claimed else ""
+                            hextra = "".join(f'<span id="{aid}"/>' for aid in h_claimed[1:])
+                            parts.append(f"    <h3{hid_attr}{col_style}>{hextra}{tag_pb}{linked_inner}</h3>")
+                            if p_norm == sec_title_norm or (len(sec_title_norm) >= 12 and (sec_title_norm in p_norm or p_norm in sec_title_norm)):
+                                emitted_sec_heading = True
                             headings_emitted += 1
                         else:
                             sem_h = classify_semantic_paragraph(para.text, is_italic=bool(para.is_italic))
-                            if sem_h == "callout":
+                            # Detect opening italic epigraph right before a major heading on the same page
+                            nxt_node = nodes_p[n_i + 1] if (n_i + 1) < len(nodes_p) else None
+                            nxt_para = nxt_node.block.para if (nxt_node and nxt_node.block is not None) else None
+                            is_epigraph = (
+                                n_i <= 1
+                                and nxt_para is not None
+                                and nxt_para.kind in ("h2", "h3")
+                                and para.text.lstrip()[:1] in ('"', "“", "«")
+                                and (
+                                    bool(para.is_italic)
+                                    or bool(para.style_runs and sum(len(r[0]) for r in para.style_runs if r[2]) >= len(para.text) * 0.50)
+                                )
+                            )
+                            if is_epigraph:
+                                parts.append(f'    <p class="epigraph"{col_style}>{tag_pb}{linked_inner}</p>')
+                            elif sem_h == "callout":
                                 co_style = f' style="border-left-color:{eff_col};"' if eff_col else ""
                                 parts.append(f'    <aside class="callout"{co_style}><p{col_style}>{tag_pb}{linked_inner}</p></aside>')
                             elif sem_h == "pullquote":
                                 bq_style = f' style="border-left-color:{eff_col};color:{eff_col};"' if eff_col else ""
                                 parts.append(f'    <blockquote class="pullquote"{bq_style}><p>{tag_pb}{linked_inner}</p></blockquote>')
                             else:
+                                p_claimed = _claim_toc_anchors(pno, fname, para.text, allow_body_p=True)
+                                if not sec_first_anchor and p_claimed:
+                                    sec_first_anchor = p_claimed[0]
+                                if p_claimed and (p_norm == sec_title_norm or (len(sec_title_norm) >= 12 and (sec_title_norm in p_norm or p_norm in sec_title_norm))):
+                                    emitted_sec_heading = True
+                                pid_attr = f' id="{p_claimed[0]}"' if p_claimed else ""
+                                pextra = "".join(f'<span id="{aid}"/>' for aid in p_claimed[1:])
                                 cls = ' class="first"' if n_i == 0 else ""
-                                parts.append(f"    <p{cls}{col_style}>{tag_pb}{linked_inner}</p>")
+                                parts.append(f"    <p{pid_attr}{cls}{col_style}>{pextra}{tag_pb}{linked_inner}</p>")
                         total_body_words += len(para.text.split())
                         for sl in slot_list:
                             _emit_inset_figs(sl)
@@ -3130,6 +3294,7 @@ def convert_hybrid_illustrated_book(
                 parts.append('    <section class="footnotes" epub:type="footnotes">')
                 parts.append(f"      <h2>{_esc(_lbl(meta.language, 'notes'))}</h2>")
                 seen_hyb_fn_ids: set[str] = set()
+                used_hyb_back: set[tuple[int, str]] = set()
                 for fn_i, fn in enumerate(sec_fns, start=1):
                     lbl_fn = fn.footnote_num or str(fn_i)
                     base_fid = f"fn-{fn.pdf_page}-{lbl_fn}"
@@ -3139,19 +3304,56 @@ def convert_hybrid_illustrated_book(
                         fid = f"{base_fid}-{dup_n}"
                         dup_n += 1
                     seen_hyb_fn_ids.add(fid)
+                    back_h = ""
+                    fk_h = (fn.pdf_page, lbl_fn)
+                    if fk_h in sec_fn_linked_keys and fk_h not in used_hyb_back:
+                        used_hyb_back.add(fk_h)
+                        back_h = f' <a class="fn-back" epub:type="backlink" role="doc-backlink" href="#fnref-{fn.pdf_page}-{_esc(lbl_fn)}" aria-label="Volver">↩</a>'
+                    fn_yr = (
+                        (float(fn.y0), float(fn.y1))
+                        if (getattr(fn, "y0", None) is not None and getattr(fn, "y1", None) is not None)
+                        else None
+                    )
+                    fn_body_html = _render_text_with_pdf_links(fn.text, fn.pdf_page, fname, y_range=fn_yr)
                     prefix = f"<strong>{_esc(fn.footnote_num)}.</strong> " if fn.footnote_num else ""
                     parts.append(
                         f'      <aside class="footnote" id="{_esc(fid)}" epub:type="footnote">'
-                        f"<p>{prefix}{_esc(fn.text)}</p></aside>"
+                        f"<p>{prefix}{fn_body_html}{back_h}</p></aside>"
                     )
                 parts.append("    </section>")
 
             body_html = "\n".join(parts)
             chapters.append(EpubChapter(id=f"ch-{s_idx:03d}", filename=fname, title=sec["title"], body_html=body_html))
-            nav_entries.append((sec["title"][:120], fname, 1))
+            nav_href = f"{fname}#{sec_first_anchor}" if (sec_first_anchor and f'id="{sec_first_anchor}"' in body_html) else fname
+            nav_entries.append((sec["title"][:120], nav_href, 1))
             for pg in sec_printed_pages:
                 if f'id="pg_{pg}"' in body_html:
                     page_list.append((str(pg), f"{fname}#pg_{pg}"))
+
+        # Build linked Sumario / Índice page now that exact `#toc-NNN` heading anchors are known
+        if toc_entries:
+            s_html = ['    <section><h1>Sumario</h1><ul class="toc-list">']
+            for ti_s, te in enumerate(toc_entries, start=1):
+                pg_str = f'<span class="toc-pg">{te.printed_page}</span>' if te.printed_page else ""
+                cls_li = ' class="lvl2"' if te.level == 2 else ""
+                t_href = toc_anchor_hrefs.get(ti_s)
+                if not t_href and te.pdf_page is not None:
+                    tf = pdf_to_file.get(te.pdf_page)
+                    if tf:
+                        t_href = f"{tf}#pg_{pdf_to_printed[te.pdf_page]}"
+                    else:
+                        nxt_p = next((p for p in sorted(pdf_to_file) if p >= te.pdf_page), None)
+                        if nxt_p is not None:
+                            t_href = f"{pdf_to_file[nxt_p]}#pg_{pdf_to_printed[nxt_p]}"
+                if t_href:
+                    s_html.append(f'      <li{cls_li}><a href="{_esc(t_href)}">{_esc(te.title)}</a>{pg_str}</li>')
+                else:
+                    s_html.append(f'      <li{cls_li}>{_esc(te.title)}{pg_str}</li>')
+            s_html.append("    </ul></section>")
+            chapters.insert(
+                sumario_insert_idx,
+                EpubChapter(id="sumario", filename="sumario.xhtml", title="Sumario", body_html="\n".join(s_html)),
+            )
 
         if meta.description and not standalone_doc:
             bc_html = make_synopsis_html(meta) + f'\n    <p class="back-note">pdf2epub-local hybrid · {_esc(meta.archive_url or forensics.filename or pdf_path.name)}.</p>'
@@ -3345,7 +3547,7 @@ def _run_pipeline_impl(
             active_pdf, out_epub, work_dir, forensics, normalizer,
             workers=workers, bleed_strength=bleed_strength,
             epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
-            use_cache=use_cache,
+            no_covers=no_covers, use_cache=use_cache,
         )
     elif mode == "auto" and (
         forensics.archetype == "visual_photo_book"
@@ -3366,7 +3568,7 @@ def _run_pipeline_impl(
                 active_pdf, out_epub, work_dir, forensics, normalizer,
                 workers=workers, bleed_strength=bleed_strength,
                 epubcheck_jar=epubcheck_jar, tessdata_dir=tessdata_dir,
-                use_cache=use_cache,
+                no_covers=no_covers, use_cache=use_cache,
             )
     else:
         res = convert_reflowable_book(

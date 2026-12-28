@@ -1026,7 +1026,7 @@ def _convert_images_with_vlm_impl(
         seen_p: set[str] = set()
         for head in lines[:2]:
             nk = re.sub(r"\s+", " ", re.sub(r"[^a-záéíóúüñ\s]+", " ", head.lower())).strip()
-            if 4 <= len(nk) <= 75 and nk not in seen_p:
+            if 4 <= len(nk) <= 180 and nk not in seen_p:
                 seen_p.add(nk)
                 top_counts[nk] += 1
     repeated_headers = {k for k, v in top_counts.items() if v >= 3}
@@ -1076,6 +1076,8 @@ def _convert_images_with_vlm_impl(
         cur["items"].append(("pb", pno, folio, None, None))
         for b in body_blks:
             b_clean = re.sub(r"(\w)-\s*\n\s*(\w)", r"\1\2", b)
+            # Collapse raw TOC dot-leader runs emitted by plain-text VLM transcription
+            b_clean = re.sub(r"(?:\.\s*){4,}", " ", b_clean)
             b_clean = re.sub(r"\s+", " ", b_clean).strip()
             total_words += len(b_clean.split())
             cur["items"].append(("p", pno, folio, b_clean, fn_labels))

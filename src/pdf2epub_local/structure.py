@@ -52,13 +52,16 @@ _JUNK_TITLE_PREFIX_RE = re.compile(
 _JUNK_AUTHORS = frozenset({
     "usuario", "user", "admin", "administrador", "administrator", "owner", "default",
     "guest", "invitado", "author", "autor", "unknown", "desconocido", "pc", "hp",
-    "dell", "lenovo", "windows", "mac", "root", "test", "n/a", "none", "anonymous",
+    "dell", "lenovo", "toshiba", "acer", "asus", "compaq", "hewlett-packard",
+    "packard bell", "vaio", "thinkpad", "windows", "mac", "root", "test", "n/a", "none", "anonymous",
     "anónimo", "anonimo", "student", "alumno", "contents", "table of contents",
     "index", "índice", "indice", "sumario", "contenido", "foreword", "preface",
     "prefacio", "introduction", "introducción", "introduccion", "prólogo", "prologo",
     "chapter", "capítulo", "capitulo", "copyright", "acknowledgements", "acknowledgments",
     "agradecimientos", "bibliography", "bibliografía", "bibliografia", "notes", "notas",
     "appendix", "apéndice", "apendice", "glossary", "glosario", "sommaire", "sumário",
+    "obras escogidas", "obras completas", "selected works", "collected works",
+    "oeuvres choisies", "obras reunidas",
 })
 _JUNK_AUTHOR_WORD_RE = re.compile(
     r"\b(?:contents|foreword|preface|introduction|introducci[oó]n|appraisal|influence|"
@@ -552,8 +555,13 @@ def extract_back_cover_blurb(lines: list[LineBox], pw: float, ph: float, normali
         if (ln.x1 - ln.x0) > max(35.0, (ln.y1 - ln.y0) * 1.4)
         and ln.conf >= 45.0
     ]
-    # Reject printer's colophons so they never masquerade as a publisher synopsis blurb
+    # Reject printer's colophons and back-catalog / series link lists so they never masquerade as a publisher synopsis blurb
     full_low = " ".join(normalizer.normalize_line(ln.text) for ln in horiz).lower()
+    bullet_lines = sum(1 for ln in horiz if ln.text.strip()[:1] in ("•", "\uf0b7", "\uf0a7", "▪", "◦"))
+    if bullet_lines >= 4 and bullet_lines >= len(horiz) * 0.18:
+        return ""
+    if re.search(r"consulta\s+tambi[eé]n\s+nuestras\s+otras\s+series", full_low):
+        return ""
     colophon_hits = len(re.findall(
         r"se\s+termin[oó]\s+de\s+imprimir|en\s+los\s+talleres\s+de|\bejemplares\b|"
         r"cuidaron\s+de\s+la\s+edici[oó]n|impreso\s+y\s+hecho\s+en|ach[eè]ve\s+d['’]imprimer|"
@@ -645,6 +653,21 @@ def parse_printed_toc(
     all_rows_flat: list[tuple[list[LineBox], str, int | None, str, float, str, bool]] = []
     toc_page_nos = {p for p, _l, _w in toc_lines_by_page}
 
+    # Pre-detect repeating TOC-page running headers (including mixed-case headers spanning multiple TOC pages)
+    toc_hdr_counts: Counter[str] = Counter()
+    for _pno_h, _lns_h, _pw_h in toc_lines_by_page:
+        _ph_h = page_heights_by_page.get(_pno_h, 0.0) or max((ln.y1 for ln in _lns_h), default=1.0)
+        _top_lns = [ln for ln in _lns_h if (0.5 * (ln.y0 + ln.y1)) / max(1.0, _ph_h) < 0.095]
+        _seen_th: set[str] = set()
+        for _ln_h in _top_lns:
+            _tk = re.sub(r"\s+", " ", re.sub(r"[^a-záéíóúüñ\s]+", " ", _ln_h.text.strip().lower())).strip()
+            if len(_tk) >= 15 and _tk not in _seen_th:
+                _seen_th.add(_tk)
+                toc_hdr_counts[_tk] += 1
+    repeated_toc_hdrs = {k for k, v in toc_hdr_counts.items() if v >= 2}
+    _all_toc_fs = [ln.font_size for _p, _ls, _w in toc_lines_by_page for ln in _ls if ln.font_size and ln.font_size > 0]
+    med_toc_fs = float(sorted(_all_toc_fs)[len(_all_toc_fs) // 2]) if _all_toc_fs else 0.0
+
     for pno, lines, pw in toc_lines_by_page:
         page_text = "\n".join(ln.text for ln in lines)
         if is_alphabetical_name_index_page(page_text):
@@ -681,6 +704,8 @@ def parse_printed_toc(
             for sr in sub_rows:
                 rows_with_pw.append((sr, sub_pw))
 
+        page_rows_start = len(all_rows_flat)
+        saw_dot_on_page = False
         for row_idx, (row, pw) in enumerate(rows_with_pw):
             row.sort(key=lambda l: l.x0)
             row_yc_frac = (0.5 * (row[0].y0 + row[0].y1)) / max(1.0, ph)
@@ -690,12 +715,23 @@ def parse_printed_toc(
             if not joined:
                 continue
             if _TOC_ONLY_HEADER_RE.match(joined):
+                # Discard pre-heading colophon/editorial lines on a mixed TOC opener page (e.g. p.3 below colophon)
+                if not saw_dot_on_page and len(all_rows_flat) > page_rows_start:
+                    del all_rows_flat[page_rows_start:]
                 continue
             if re.match(r"^\d{1,4}$", joined):
                 continue
             # Skip running TOC page headers (e.g. `8BOOK TITLE...`, `10 BOOK TITLE...`)
             has_dot_leader = bool(re.search(r"(?:\.\s*){3,}|…|·{3,}|ooo|000", raw_joined, re.I))
+            if has_dot_leader:
+                saw_dot_on_page = True
             if (row_idx == 0 or row_yc_frac < 0.095) and not has_dot_leader:
+                _row_nk = re.sub(r"\s+", " ", re.sub(r"[^a-záéíóúüñ\s]+", " ", raw_joined.lower())).strip()
+                _row_fs = max((float(l.font_size or 0.0) for l in row), default=0.0)
+                if _row_nk in repeated_toc_hdrs or (
+                    row_yc_frac < 0.065 and med_toc_fs > 0 and 0 < _row_fs <= med_toc_fs * 0.80
+                ):
+                    continue
                 m_hdr_run = re.match(r"^(?:\d{1,4}\s*)?([A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑ\s:.,'’\"“-]{8,})(?:\s+\d{1,4})?$", joined)
                 if m_hdr_run:
                     alpha_h = [c for c in m_hdr_run.group(1) if c.isalpha()]
@@ -712,7 +748,10 @@ def parse_printed_toc(
                     title_part = strip_leader_noise(normalizer.normalize_line(" ".join(l.text.strip() for l in row[:-1])))
             else:
                 m_slash_pg = re.search(r"\s*/\s*p[aá]g\.?\s*(\d{1,4})\s*$", joined, re.I)
-                m_tail = None if m_slash_pg else re.search(r"(?:[\s.…·,;:_o0c]{2,}|\s+)(\d{1,4}|[IVX]{1,5})\s*$", joined)
+                m_tail = None if m_slash_pg else re.search(
+                    r"(?:(?:[ \t]+)?(?:[.…·,;:_]{2,}|[o0c]{3,})+[ \t.…·,;:_]*|[ \t]+)(\d{1,4}|[IVX]{1,5})\s*$",
+                    joined,
+                )
                 if m_slash_pg:
                     pv = int(m_slash_pg.group(1))
                     if 1 <= pv <= 2000:
@@ -937,7 +976,9 @@ def extract_metadata_cascade(
         # Exclude TOC / index / `Pág. N`-dense pages from TextRank front-matter synopsis
         clean_front_chunks: list[str] = []
         for _fpno, fv in sorted(front_texts.items()):
-            if not fv or TOC_HEAD_MULTILANG_RE.search(fv[:300]) or is_alphabetical_name_index_page(fv):
+            if not fv or TOC_HEAD_MULTILANG_RE.search(fv) or is_alphabetical_name_index_page(fv):
+                continue
+            if len(re.findall(r"(?:\.\s*){4,}\s*\d+", fv)) >= 2:
                 continue
             if len(re.findall(r"(?:/\s*)?p[aá]g\.?\s*\d+", fv, re.I)) >= 3:
                 continue

@@ -46,11 +46,11 @@ _SERIF_KEYWORDS = (
 _MONO_KEYWORDS = ("courier", "consolas", "mono", "menlo", "fira code", "inconsolata")
 
 _CALLOUT_LABEL_RE = re.compile(
-    r"^(?:consejo\s+de\s+oro|en\s+resumen|resumen|actividad\s*\d*|autoevaluaci[oó]n|"
+    r"^(?:(?:consejo\s+de\s+oro|en\s+resumen|resumen|actividad\s*\d*|autoevaluaci[oó]n|"
     r"recomendamos|cine\s+recomendaci[oó]n|para\s+saber\s+m[aá]s|sab[ií]as\s+que|"
-    r"ejercicio\s*\d*|ejemplo\s*\d*|nota\s*importante|importante\s*:|nota\s*:|"
-    r"clave\s*:|dato\s+clave|key\s+takeaway|tip\s*:|note\s*:|summary\s*:|warning\s*:|"
-    r"example\s*\d*|activity\s*\d*|resumo|dica\s*:|en\s+bref|astuce\s*:|exercice\s*\d*)\b",
+    r"ejercicio\s*\d*|ejemplo\s*\d+|nota\s*importante|dato\s+clave|key\s+takeaway|"
+    r"example\s*\d+|activity\s*\d*|resumo|en\s+bref|exercice\s*\d*)\b|"
+    r"(?:ejemplo|importante|nota|clave|tip|note|summary|warning|example|dica|astuce)\s*[:.—–-])",
     re.I,
 )
 
@@ -315,11 +315,19 @@ h1, h2, h3 {{
   text-align: {h_align};
 }}
 h1 {{ {h1_deco} }}
-h2 {{ {h2_deco} }}
+h2 {{ color: #111827; font-weight: 700; margin: 1.45em 0 0.65em 0; {h2_deco} }}
 h3 {{ color: #1f2937; border-left: 3px solid {p.accent_soft_hex}; padding-left: 0.5em; text-align: left; }}
 {p_rule}
 p.first, p.noindent, .synopsis p, .colophon p, .caption, aside.callout p, blockquote.pullquote p {{
   text-indent: 0;
+}}
+p.epigraph {{
+  font-size: 0.90em;
+  font-style: italic;
+  line-height: 1.45;
+  margin: 0.9em 1.8em 1.8em 1.8em;
+  text-indent: 0;
+  color: #374151;
 }}
 /* Full-page bold centered section/part dividers */
 .part-divider {{
@@ -646,6 +654,17 @@ def assemble_pullquote_blocks(paras: list[Any], page_w: float = 612.0) -> list[A
             continue
 
         p_col = getattr(p, "color_hex", "") or ""
+        # Ignore classic hyperlink blues so inline links never masquerade as editorial pull-quotes
+        _is_link_blue = False
+        _hc = p_col.lstrip("#")
+        if len(_hc) == 6:
+            try:
+                _rr, _gg, _bb = int(_hc[0:2], 16), int(_hc[2:4], 16), int(_hc[4:6], 16)
+                if _bb >= 175 and _rr <= 45 and _gg <= 110:
+                    _is_link_blue = True
+            except ValueError:
+                _is_link_blue = False
+        eff_pq_col = "" if _is_link_blue else p_col
         p_fs = float(getattr(p, "font_size", 0.0) or 0.0)
         unclosed_q = _has_open_unclosed(t_st)
         # Reject titled book/movie mentions (`“La chica...” (2011) es una película...`)
@@ -660,10 +679,10 @@ def assemble_pullquote_blocks(paras: list[Any], page_w: float = 612.0) -> list[A
         is_styled_q = (
             t_st[0] in _open_qs
             and (not is_titled_mention)
-            and (unclosed_q or bool(p_col) or p_fs >= 13.5 or bool(getattr(p, "is_italic", False)))
+            and (unclosed_q or bool(eff_pq_col) or p_fs >= 13.5 or bool(getattr(p, "is_italic", False)))
         )
-        # Do not treat ordinary black body dialogue as a multi-paragraph pull-quote
-        if not (is_styled_q and (bool(p_col) or p_fs >= 13.5 or (unclosed_q and bool(getattr(p, "is_italic", False))))):
+        # Do not treat ordinary black body dialogue or hyperlink-blue text as a multi-paragraph pull-quote
+        if not (is_styled_q and (bool(eff_pq_col) or p_fs >= 13.5 or (unclosed_q and bool(getattr(p, "is_italic", False))))):
             out.append(AssembledBlock(para=p, slot_indices=[i + 1]))
             i += 1
             continue

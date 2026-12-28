@@ -1,5 +1,35 @@
 # Changelog
 
+## 3.1.2 — Linked TOC Anchors, Heading Integrity, Running Headers, Chronology Dates & `fxl` Fix
+
+### Fixed
+- **Printed TOC detection & exact anchor linking (`pipeline.py`, `structure.py`):**
+  - Detected mixed opener pages where `Índice` / `TOC` sits below colophon text (not just in `txt[:300]`) and discarded pre-`Índice` editorial rows during `parse_printed_toc()`.
+  - Pre-detected and stripped repeating mixed-case and small-font top-band running headers on TOC continuation pages so they no longer leak into `sumario.xhtml` or chapter titles.
+  - Fixed trailing dot-leader regex (`m_tail`) so trailing `o`/`0`/`c` characters before leaders are never swallowed (e.g., `trabajo`, `crediticio`, `1930`).
+  - Built `sumario.xhtml` after chapter rendering so `sumario.xhtml` and `nav.xhtml` link directly to exact `id="toc-NNN"` heading anchors (falling back to `#pg_N`).
+- **PDF link annotation rendering & footnote scoping (`pipeline.py`):**
+  - Extended `_render_text_with_pdf_links()` to emit `<a href>` for external `/URI` (`http://`, `https://`, `mailto:`) and non-bracketed internal `/Dest` annotations without nested `<a>` tags.
+  - Scoped link matching to the vertical line band (`y_range`, `±10 pt` against `rect_tl`) across body paragraphs, quotes, and footnotes so footnote `/URI` links never bleed onto body headings.
+  - Wired `_link_inline_footnotes()` and `fn-back` (`↩`) bidirectional backlinks into hybrid mode.
+- **Eaten, duplicated & mis-styled headings (`pipeline.py`, `layout.py`, `design_style.py`):**
+  - Preserved the first TOC entry title when multiple entries share the same PDF page and guarded mid-page heading suppression behind `emitted_sec_heading` so real mid-page `<h2>`/`<h3>` titles are never dropped unless a matching top `<h1>` was emitted.
+  - Recognized bold `<p>` headings in `first_pg_has_matching_h` / `_claim_toc_anchors()`, stripped inline/trailing glued footnote digits in `_norm_toc_key()` while keeping standalone years (`1930`–`1938`), and suppressed redundant duplicate year opener lines beneath `<h1 id="toc-...">1930</h1>`–`1938`.
+  - Kept multi-line large display titles together (`same_large_heading`) and promoted large bold headings (`>= 1.20 * med_body_fs`) up to `28` words / `200` chars to `<h2>`.
+  - Tagged opening italic quotes immediately before `<h2>`/`<h3>` headings as `<p class="epigraph">` with distinct spacing/sizing in `design_style.py` and styled `h2` explicitly.
+- **Chronology dates & long running headers (`layout.py`, `vlm_ocr.py`):**
+  - Added `_DATE_ONLY_HEAD_RE` (es/en/fr/pt + `fines|mediados|principios|finales|comienzos de`) guarding header/folio stripping, Pass-0 `repeated_headers` matching, paragraph breaks around bold dates, and heading promotion.
+  - Raised running-header detection caps from `75`/`45` → `180` chars (`layout.py`, `vlm_ocr.py`), matched split top-band header substrings (`y < 0.065 * height`), and collapsed raw `(?:\.\s*){4,}` dot-leader runs in `vlm_ocr.py`.
+- **Word spacing, glyphs, callouts, pull-quotes & metadata (`pdf_backend.py`, `normalize.py`, `design_style.py`, `structure.py`):**
+  - Prevented `_join_segment_boxes()` from gluing standalone 1-letter Romance words (`y`, `e`, `o`, `u`, `a`) onto neighboring words on normal rows.
+  - Mapped Word legacy `\u201e`/`\u201f` → `\u2018`/`\u2019` and Wingdings PUA bullets (`\uf0b7`, `\uf0a7`, `\uf0d8`, `\uf0fc`) before `ftfy.fix_text()`, and preserved balanced closing single quotes against `curly_apostrophe_noise`.
+  - Tightened `_CALLOUT_LABEL_RE` (`ejemplo`/`example`) so prose like `"ejemplo, ..."` does not trigger false callout boxes, and ignored classic hyperlink blues in `assemble_pullquote_blocks()`.
+  - Added OEM/series junk terms (`toshiba`, `acer`, `asus`, `compaq`, `hewlett-packard`, `packard bell`, `vaio`, `thinkpad`, `obras escogidas`, `obras completas`, `selected works`, `collected works`, `oeuvres choisies`, `obras reunidas`) to `_JUNK_AUTHORS`, rejected bulleted back-catalog blurbs in `extract_back_cover_blurb()`, and excluded dot-leader/TOC pages from fallback TextRank `dc:description`.
+- **Fixed-layout `no_covers` `NameError` (`pipeline.py`):** Added the missing `no_covers: bool = False` parameter to `convert_visual_photo_book()` and forwarded `no_covers=no_covers` at both call sites.
+
+### Added
+- **Regression tests (`tests/test_v312_toc_links_and_headings.py`):** Covers `no_covers` signature, TOC parsing/header stripping/trailing-char preservation, junk authors & back-catalog rejection, TextRank TOC exclusion, chronology date guards, long/split running headers, multi-line display `h2` promotion, standalone Romance 1-letter word spacing, callout/hyperlink-blue guards, `„`/`‟` + PUA + balanced single-quote normalization, and `vlm_ocr` dot-leader collapsing.
+
 ## 3.1.1 — Windows WebView2 / `pythonnet` Startup Hardening & Post-Update Cleanup
 
 ### Fixed

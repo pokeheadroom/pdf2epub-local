@@ -3,10 +3,34 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
 import shutil
 import sys
+import threading
 import webbrowser
 from pathlib import Path
+
+
+def _configure_frozen_pythonnet_env() -> None:
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return
+    dll_name = f"python{sys.version_info.major}{sys.version_info.minor}.dll"
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass))
+    exe_dir = Path(sys.executable).resolve().parent
+    candidates.extend([exe_dir / "_internal", exe_dir])
+    for cand in candidates:
+        dll_path = cand / dll_name
+        if dll_path.is_file():
+            os.environ.setdefault("PYTHONNET_PYDLL", str(dll_path))
+            break
+    os.environ.setdefault("PYTHONNET_RUNTIME", "netfx")
+
+
+def _is_webview_init_error(exc: BaseException) -> bool:
+    return isinstance(exc, (RuntimeError, ImportError, OSError)) or type(exc).__name__ == "WebViewException"
 
 
 def _run_uninstall() -> int:
@@ -60,6 +84,7 @@ def launch_wizard(*, mode: str = "install", browser_only: bool = False) -> None:
             srv.shutdown()
         return
     try:
+        _configure_frozen_pythonnet_env()
         import webview  # type: ignore
 
         win = webview.create_window(
@@ -73,6 +98,18 @@ def launch_wizard(*, mode: str = "install", browser_only: bool = False) -> None:
         state._window = win
         state._window_close_cb = lambda: win.destroy()
         webview.start(gui="edgechromium" if sys.platform == "win32" else None)
+    except Exception as exc:
+        if not _is_webview_init_error(exc):
+            raise
+        if os.environ.get("PDF2EPUB_NO_BROWSER_FALLBACK") == "1":
+            raise
+        state._window = None
+        state._window_close_cb = lambda: threading.Thread(target=srv.shutdown, daemon=True).start()
+        webbrowser.open(url)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
     finally:
         srv.shutdown()
 

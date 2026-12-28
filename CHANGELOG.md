@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.1.1 — Windows WebView2 / `pythonnet` Startup Hardening & Post-Update Cleanup
+
+### Fixed
+- **Pinned `pythonnet` on Windows (`pyproject.toml`):** Constrained the `gui` extra to `pythonnet>=3.0.5,<3.1; sys_platform == "win32"` (supports Python 3.12 and 3.13) to avoid unpinned `3.2.1` initialization regressions in frozen Windows builds.
+- **Explicit frozen `pythonnet` runtime configuration (`gui_app.py`, `gui_entry.py`, `setup_wizard_entry.py`, `packaging/pdf2epub_local.spec`, `packaging/setup_wizard.spec`):** Added `PYTHONNET_PYDLL` (pointing to the bundled `python3*.dll`) and `PYTHONNET_RUNTIME=netfx` pinning before importing `webview`, and added `"clr"` explicitly to both PyInstaller specs' `hiddenimports`.
+- **Diagnostic logging & browser fallback on WebView2 failure (`gui_app.py`, `gui_entry.py`, `setup_wizard_entry.py`):** Caught `RuntimeError`, `ImportError`, `OSError`, and `WebViewException` during `webview` initialization/start (preventing unhandled PyInstaller crash dialogs and secondary `.NET` `0xe0434352` teardown errors), logged path-redacted environment details and traceback to `<data_root>/logs/pipeline_errors.jsonl` in the main app/in-app wizard, and fell back to opening the local UI in the default browser (opt-out via `PDF2EPUB_NO_BROWSER_FALLBACK=1`).
+
+### Added
+- **Automatic old-update cleanup (`updater.py`, `gui_entry.py`):** Added `cleanup_old_updates(keep_latest_zips=1)` called on `--post-update` relaunch to remove extracted `updates/staging/` directories and superseded portable release zips while preserving the newest zip and update logs.
+- **Regression tests (`tests/test_gui_startup_and_cleanup.py`, `151/151` passing).**
+
 ## 3.1 — Real Responsive Editorial Cards, Semantic Lists, Descender-Safe Word Order & Glued Footnotes
 
 Pure adaptable, reflowable HTML/CSS upgrade inside EPUB3 — zero page snapshots, zero hidden overlays — verified on both desktop/Thorium and mobile screens with clean rich-text copy/paste (`<strong>`, `<em>`, `<ul>`/`<li>`, `<ol>`/`<li>`, `<blockquote>`/`<cite>`, `<aside class="editorial-card">`, `<aside class="summary-card">`).

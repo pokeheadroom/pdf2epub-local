@@ -71,15 +71,27 @@ def _run_headless_setup() -> int:
 
 
 def _launch_inapp_wizard(mode: str = "modify") -> int:
+    import os
+    import threading
+    import webbrowser
+    from pdf2epub_local.gui_app import (
+        _is_webview_init_error,
+        configure_frozen_pythonnet_env,
+        log_webview_init_failure,
+        notify_browser_fallback_async,
+    )
     from pdf2epub_local.wizard_server import WizardState, start_wizard_server
-    import webview  # type: ignore
 
     state = WizardState(mode=mode)
     srv, port = start_wizard_server(state, port=0)
+    url = f"http://127.0.0.1:{port}/"
     try:
+        configure_frozen_pythonnet_env()
+        import webview  # type: ignore
+
         win = webview.create_window(
             "pdf2epub-local Setup Wizard",
-            url=f"http://127.0.0.1:{port}/",
+            url=url,
             width=980,
             height=700,
             min_size=(820, 580),
@@ -88,6 +100,20 @@ def _launch_inapp_wizard(mode: str = "modify") -> int:
         state._window = win
         state._window_close_cb = lambda: win.destroy()
         webview.start(gui="edgechromium" if sys.platform == "win32" else None)
+    except Exception as exc:
+        if not _is_webview_init_error(exc):
+            raise
+        log_webview_init_failure("wizard", exc, extra={"url": url, "mode": mode})
+        if os.environ.get("PDF2EPUB_NO_BROWSER_FALLBACK") == "1":
+            raise
+        state._window = None
+        state._window_close_cb = lambda: threading.Thread(target=srv.shutdown, daemon=True).start()
+        webbrowser.open(url)
+        notify_browser_fallback_async(url)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
     finally:
         srv.shutdown()
     return 0
@@ -125,7 +151,9 @@ def _run_uninstall() -> int:
 
 
 def _record_post_update(new_ver: str) -> None:
-    from pdf2epub_local.install_state import load_install_state, save_install_state
+    from pdf2epub_local.diagnostics import record_pipeline_error
+    from pdf2epub_local.install_state import get_data_root, load_install_state, save_install_state
+    from pdf2epub_local.updater import cleanup_old_updates
 
     st = load_install_state()
     st["installed_version"] = new_ver
@@ -134,6 +162,16 @@ def _record_post_update(new_ver: str) -> None:
     hist.append({"version": new_ver, "event": "in_place_update"})
     st["history"] = hist[-20:]
     save_install_state(st)
+    try:
+        cleanup_old_updates(keep_latest_zips=1)
+    except Exception as exc:
+        record_pipeline_error(
+            "updater",
+            "cleanup_old_updates_failed",
+            exc,
+            data_root=get_data_root(),
+            level="warn",
+        )
 
 
 if __name__ == "__main__":

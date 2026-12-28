@@ -24,6 +24,7 @@ hiddenimports = [
     "pdf2epub_local.updater",
     "pdf2epub_local.bootstrap",
     "pdf2epub_local.wizard_server",
+    "clr",
     "webview",
     "webview.platforms.edgechromium",
     "webview.platforms.winforms",

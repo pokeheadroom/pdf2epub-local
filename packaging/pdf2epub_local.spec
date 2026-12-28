@@ -39,6 +39,7 @@ hiddenimports = [
     "pdf2epub_local.complexity",
     "pdf2epub_local.recovery",
     "pdf2epub_local.layer_check",
+    "clr",
     "webview",
     "webview.platforms.edgechromium",
     "webview.platforms.winforms",

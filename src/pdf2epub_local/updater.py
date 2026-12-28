@@ -520,3 +520,58 @@ def stage_in_place_update(
         "preserve_portable": preserve_portable,
         "launched": bool(launch_helper and sys.platform == "win32"),
     }
+
+
+def cleanup_old_updates(
+    work_dir: Path | None = None,
+    *,
+    keep_latest_zips: int = 1,
+) -> dict[str, Any]:
+    """Remove extracted `updates/staging/` and older downloaded release zips, keeping logs."""
+    import shutil
+
+    up_root = work_dir or (get_data_root() / "updates")
+    summary: dict[str, Any] = {
+        "ok": True,
+        "removed_staging": False,
+        "removed_zips": [],
+        "kept_zips": [],
+        "freed_bytes": 0,
+        "errors": [],
+    }
+    if not up_root.is_dir():
+        return summary
+
+    staging_root = up_root / "staging"
+    if staging_root.exists():
+        freed_stage = 0
+        for item in staging_root.rglob("*"):
+            try:
+                if item.is_file():
+                    freed_stage += item.stat().st_size
+            except OSError:
+                pass
+        try:
+            shutil.rmtree(staging_root)
+            summary["removed_staging"] = True
+            summary["freed_bytes"] += freed_stage
+        except OSError as exc:
+            summary["ok"] = False
+            summary["errors"].append(f"staging: {exc}")
+
+    keep_n = max(0, int(keep_latest_zips))
+    zips = [p for p in up_root.glob("pdf2epub-local-*-win-x64-portable.zip") if p.is_file()]
+    zips.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    for idx, zp in enumerate(zips):
+        if idx < keep_n:
+            summary["kept_zips"].append(zp.name)
+            continue
+        try:
+            sz = zp.stat().st_size
+            zp.unlink()
+            summary["removed_zips"].append(zp.name)
+            summary["freed_bytes"] += sz
+        except OSError as exc:
+            summary["ok"] = False
+            summary["errors"].append(f"{zp.name}: {exc}")
+    return summary

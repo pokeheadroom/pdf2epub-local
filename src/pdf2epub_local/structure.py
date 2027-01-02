@@ -650,7 +650,7 @@ def parse_printed_toc(
     page_heights_by_page = page_heights_by_page or {}
     entries: list[TocEntry] = []
     pending_title = ""
-    all_rows_flat: list[tuple[list[LineBox], str, int | None, str, float, str, bool]] = []
+    all_rows_flat: list[tuple[list[LineBox], str, int | None, str, float, str, bool, int | None]] = []
     toc_page_nos = {p for p, _l, _w in toc_lines_by_page}
 
     # Pre-detect repeating TOC-page running headers (including mixed-case headers spanning multiple TOC pages)
@@ -733,7 +733,15 @@ def parse_printed_toc(
                 ):
                     continue
                 m_hdr_run = re.match(r"^(?:\d{1,4}\s*)?([A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑ\s:.,'’\"“-]{8,})(?:\s+\d{1,4})?$", joined)
-                if m_hdr_run:
+                has_right_pg = len(row) >= 2 and bool(re.match(r"^\d{1,4}$", row[-1].text.strip())) and row[-1].x0 > pw * 0.56
+                is_chap_prefix = bool(
+                    re.match(
+                        r"^(?:(?:[IVXLCDM]+|TIT|TII|IIl|Ill|I1|Il|1I|1l|lI)\.(?=\s|$)|(?:CAP[IÍ]TULO|CHAPTER|CHAPITRE|PARTE|PART|SECCI[OÓ]N|SECTION)\b)",
+                        joined,
+                        re.I,
+                    )
+                )
+                if m_hdr_run and not has_right_pg and not is_chap_prefix:
                     alpha_h = [c for c in m_hdr_run.group(1) if c.isalpha()]
                     if alpha_h and (sum(1 for c in alpha_h if c.isupper()) / len(alpha_h)) >= 0.85:
                         continue
@@ -741,7 +749,7 @@ def parse_printed_toc(
             page_num: int | None = None
             title_part = joined
             right_tok = row[-1].text.strip()
-            if len(row) >= 2 and re.match(r"^\d{1,4}$", right_tok) and row[-1].x0 > pw * 0.62:
+            if len(row) >= 2 and re.match(r"^\d{1,4}$", right_tok) and row[-1].x0 > pw * 0.56:
                 pv = int(right_tok)
                 if 1 <= pv <= 2000:
                     page_num = pv
@@ -761,26 +769,37 @@ def parse_printed_toc(
                     cand = m_tail.group(1)
                     p_val = int(cand) if cand.isdigit() else roman_to_int(cand)
                     has_leader = bool(re.search(r"(?:\.\s*){2,}|…|·{2,}|ooo|000|\s{2,}", raw_joined[: max(0, len(raw_joined) - len(cand))]))
-                    if p_val is not None and 1 <= p_val <= 2000 and (has_leader or row[-1].x1 > pw * 0.72):
+                    is_year_like = (1800 <= (p_val or 0) <= 2099) and not has_leader
+                    if p_val is not None and 1 <= p_val <= 2000 and not is_year_like and (has_leader or row[-1].x1 > pw * 0.60):
                         page_num = p_val
                         title_part = joined[: m_tail.start()].strip()
 
-            # Check targeted right-margin digit OCR hints if page number was hidden by faint bleed-through
-            if page_num is None and right_hints:
-                for hy, hval in right_hints:
-                    if abs(hy - row_yc_frac) <= 0.014:
-                        pv = int(hval)
-                        if 1 <= pv <= 2000:
-                            page_num = pv
-                            break
+            # Recover/cross-check right-margin digit OCR hints (300-DPI crop) for faint or misread page numbers.
+            # Always prefer the closest vertical match inside the band, and store the candidate for monotonicity repair.
+            best_rh_pv: int | None = None
+            if right_hints:
+                best_rh = min(
+                    (h for h in right_hints if abs(h[0] - row_yc_frac) <= 0.016),
+                    key=lambda h: abs(h[0] - row_yc_frac),
+                    default=None,
+                )
+                if best_rh is not None:
+                    pv_rh = int(best_rh[1])
+                    if 1 <= pv_rh <= 2000:
+                        best_rh_pv = pv_rh
+            if page_num is None and best_rh_pv is not None:
+                page_num = best_rh_pv
 
             # Recover faint Roman numeral prefix from targeted left-margin OCR hints
             roman_hint = ""
             if left_hints:
-                for hy, rval in left_hints:
-                    if abs(hy - row_yc_frac) <= 0.014:
-                        roman_hint = rval
-                        break
+                best_lh = min(
+                    (h for h in left_hints if abs(h[0] - row_yc_frac) <= 0.016),
+                    key=lambda h: abs(h[0] - row_yc_frac),
+                    default=None,
+                )
+                if best_lh is not None:
+                    roman_hint = best_lh[1]
 
             title_part = re.sub(r"[\s.…·_]+$", "", title_part)
             title_part = re.sub(r"\s+(?:[o0c.…·,;:]{4,}|(?:oo|\.\.){2,}[a-z0-9.…]*)$", "", title_part, flags=re.I).strip()
@@ -793,10 +812,24 @@ def parse_printed_toc(
             title_part = re.sub(r"^CAPÍTULO\s+(?:IM|IIl|Ill|111|IIIl|TII)\b", "CAPÍTULO III", title_part, flags=re.I)
             title_part = re.sub(r"^CAPÍTULO\s+[l1]\b", "CAPÍTULO I", title_part, flags=re.I)
             title_part = re.sub(r"^CAPÍTULO\s+([IVXLCDM]+)[.,]?\s*", lambda m: f"CAPÍTULO {m.group(1).upper()}. ", title_part, flags=re.I)
-            all_rows_flat.append((row, joined, page_num, title_part, float(row[0].x0), roman_hint, has_dot_leader))
+            title_part = re.sub(r"^(?:Il|I1|1I|1l|lI)\.\s+(?=[A-ZÁÉÍÓÚÑ])", "II. ", title_part)
+            title_part = re.sub(r"^(?:IIl|Ill|II1|1II|IIIl|TII)\.\s+(?=[A-ZÁÉÍÓÚÑ])", "III. ", title_part)
+            all_rows_flat.append((row, joined, page_num, title_part, float(row[0].x0), roman_hint, has_dot_leader, best_rh_pv))
 
     if not all_rows_flat:
         return entries
+
+    # Cross-check non-monotonic parsed page numbers against 300-DPI right-margin hints (fixes e.g. `93` misread as `86` between 91 and 94)
+    for idx_r in range(len(all_rows_flat)):
+        _rw, _jn, _pg, _tp, _x0, _rm, _dl, _rh_pv = all_rows_flat[idx_r]
+        if _pg is None or _rh_pv is None or _pg == _rh_pv:
+            continue
+        prev_pg = next((all_rows_flat[k][2] for k in range(idx_r - 1, -1, -1) if all_rows_flat[k][2] is not None), None)
+        next_pg = next((all_rows_flat[k][2] for k in range(idx_r + 1, len(all_rows_flat)) if all_rows_flat[k][2] is not None), None)
+        cur_ok = (prev_pg is None or _pg >= prev_pg) and (next_pg is None or _pg <= next_pg)
+        rh_ok = (prev_pg is None or _rh_pv >= prev_pg) and (next_pg is None or _rh_pv <= next_pg)
+        if not cur_ok and rh_ok:
+            all_rows_flat[idx_r] = (_rw, _jn, _rh_pv, _tp, _x0, _rm, _dl, _rh_pv)
 
     num_rows = [r for r in all_rows_flat if r[2] is not None]
     dot_leader_rows = sum(1 for r in num_rows if r[6])
@@ -821,9 +854,9 @@ def parse_printed_toc(
     )
 
     _lvl1_re = re.compile(
-        r"^(?:CAP[IÍ]TULO|CHAPTER|CHAPITRE|PR[OÓ]LOGO|PREFACE|PREFACIO|FOREWORD|"
-        r"INTRODUCCI[OÓ]N|INTRODUCTION|PRESENTACI[OÓ]N|CR[EÉ]DITOS|[IÍ]NDICE|"
-        r"PARTE|PART|(?:PRIMERA|SEGUNDA|TERCERA|CUARTA|QUINTA)\s+PARTE|"
+        r"^(?:CAP[IÍ]TULO|CHAPTER|CHAPITRE|AGRADECIMIENTOS|ACKNOWLEDGEMENTS?|PR[OÓ]LOGO|PREFACE|PREFACIO|FOREWORD|"
+        r"INTRODUCCI[OÓ]N|INTRODUCTION|PRESENTACI[OÓ]N|CONCLUSI[OÓ]N(?:ES)?|CONCLUSIONS?|EP[IÍ]LOGO|EPILOGUE|"
+        r"CR[EÉ]DITOS|[IÍ]NDICE|PARTE|PART|(?:PRIMERA|SEGUNDA|TERCERA|CUARTA|QUINTA)\s+PARTE|"
         r"GLOSARIO|GLOSSARY|CRONOLOG[IÍ]A|APPENDIX|AP[EÉ]NDICE|BIBLIOGRAF[IÍ]A|BIBLIOGRAPHY|"
         r"INDEX|[IVXLCDM]+\.)",
         re.I,
@@ -831,7 +864,7 @@ def parse_printed_toc(
 
     if sumario_style:
         chap_prefix = ""
-        for _row, joined, page_num, title_part, x0, _rh, _dl in all_rows_flat:
+        for _row, joined, page_num, title_part, x0, _rh, _dl, _rh_pv in all_rows_flat:
             if not title_part:
                 continue
             if re.match(r"^(?:CAP[IÍ]TULO|CHAPTER)\s+[IVXLCDM\d]+\.?$", title_part.strip(), re.I) and page_num is None:
@@ -862,7 +895,7 @@ def parse_printed_toc(
         return prev + " " + nxt
 
     pending_roman = ""
-    for _row, joined, page_num, title_part, _x0, roman_hint, _dl in all_rows_flat:
+    for _row, joined, page_num, title_part, _x0, roman_hint, _dl, _rh_pv in all_rows_flat:
         if roman_hint and not pending_roman and not re.match(r"^(?:[IVXLCDM]+\.|CAP[IÍ]TULO|CHAPTER)", title_part, re.I):
             pending_roman = roman_hint
         if page_num is not None:
@@ -871,6 +904,10 @@ def parse_printed_toc(
             full_title = re.sub(r"^(?:L|l)\s+(?=[“\"'«*])", "I. ", full_title)
             full_title = re.sub(r"^(?:TL|TI|IL)\.?\s+(?=[“\"'«*])", "II. ", full_title)
             full_title = re.sub(r"^(?:TIT|TII|IIl|III)\.?\s+(?=[“\"'«*])", "III. ", full_title)
+            full_title = re.sub(r"^1\.\s+(?=[A-ZÁÉÍÓÚÜÑ]{2,})", "I. ", full_title)
+            full_title = re.sub(r"^(?:IT|TI|TL|Il|1I)\.\s+(?=[A-ZÁÉÍÓÚÜÑ]{2,})", "II. ", full_title)
+            full_title = re.sub(r"^(?:TIT|TII|IIl)\.?\s+(?=[A-ZÁÉÍÓÚÜÑ]{2,})", "III. ", full_title)
+            full_title = re.sub(r"^TV\.\s+(?=[A-ZÁÉÍÓÚÜÑ]{2,})", "IV. ", full_title)
             if pending_roman and not re.match(r"^(?:[IVXLCDM]+\.|CAP[IÍ]TULO|CHAPTER|PR[OÓ]LOGO)", full_title, re.I):
                 full_title = f"{pending_roman} {full_title}"
             full_title = re.sub(r"\*{2,}\s*", "", full_title)
@@ -989,4 +1026,10 @@ def extract_metadata_cascade(
             meta.description_source = "extractive_textrank_front_matter"
             meta.provenance.append("Description generated via deterministic TextRank over front matter")
 
+    if meta.description:
+        cleaned_desc = re.sub(r"\b(?:[A-Z]{2,6}\s+Librar(?:y|ies)|WITHDRAWN)\s*[A-Za-z0-9_-]{0,16}\b", "", meta.description, flags=re.I)
+        cleaned_desc = re.sub(r"https?://archive\.org/\S+", "", cleaned_desc, flags=re.I)
+        cleaned_desc = re.sub(r"\b([A-Za-záéíóúüñ]{2,})-\s+([a-záéíóúüñ]{2,})\b", r"\1\2", cleaned_desc)
+        cleaned_desc = normalizer.clean_paragraph(cleaned_desc)
+        meta.description = re.sub(r"\s+", " ", cleaned_desc).strip()
     return meta

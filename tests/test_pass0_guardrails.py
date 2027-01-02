@@ -31,6 +31,7 @@ from pdf2epub_local import (  # noqa: E402
     ocr,
     pipeline,
     presets,
+    recovery,
     structure,
     vlm_ocr,
 )
@@ -43,6 +44,10 @@ def _build_guarded_callables() -> dict[str, Any]:
         "segment_and_ocr_hybrid_page": layout_onnx.segment_and_ocr_hybrid_page,
         "HybridPageResult": layout_onnx.HybridPageResult,
         "ExtractedFigure": layout_onnx.ExtractedFigure,
+        "detect_bordered_tables": layout_onnx.detect_bordered_tables,
+        "extract_scanned_table_item": layout_onnx.extract_scanned_table_item,
+        "recover_toc_page_lines": recovery.recover_toc_page_lines,
+        "ocr_toc_margin_hints": ocr.ocr_toc_margin_hints,
         "load_or_run_ocr": ocr.load_or_run_ocr,
         "LineBox": ocr.LineBox,
         "PageTextResult": ocr.PageTextResult,

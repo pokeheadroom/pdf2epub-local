@@ -53,9 +53,13 @@ SAFE_REGEX_RULES: list[tuple[str, re.Pattern[str], object]] = [
     ("semi_as_i_bang", re.compile(r"(?:(?<=^)|(?<=[\s\"“«(]));([A-ZÁÉÍÓÚÑ][a-záéíóúñ]{2,})"), r"¡\1"),
     ("digit6_to_o_acute", re.compile(r"(?<=[bcdfghjklmnñpqrstvwxyzBCDFGHJKLMNÑPQRSTVWXYZ])6(?=[bcdfghjklmnñpqrstvwxyzBCDFGHJKLMNÑPQRSTVWXYZaeiouáéíóú])"), "ó"),
     ("digit0_to_o_in_word", re.compile(r"(?<=[a-záéíóúñA-ZÁÉÍÓÚÑ]{2})0(?=[a-záéíóúñA-ZÁÉÍÓÚÑ])"), "o"),
+    ("digit0_as_es_conjunction", re.compile(r"(\b[a-záéíóúüñ]{2,}\s+)0(?=\s+[a-záéíóúüñ]{2,}\b)"), r"\1o"),
     ("pound_g_error", re.compile(r"£([a-záéíóúñ]{3,})"), r"g\1"),
     ("curly_apostrophe_noise", re.compile(r"(?<=[a-záéíóúñ])['’`´](?=\s|[,.;:!?]|$)"), ""),
     ("stray_pipe_edge", re.compile(r"(?:^|\s)\|(?=\s|$)"), " "),
+    ("cuapro_to_cuadro", re.compile(r"\bCua[bp]ro(?=\s+\d+\b)"), "Cuadro"),
+    ("CUAPRO_TO_CUADRO", re.compile(r"\bCUA[BP]RO(?=\s+\d+\b)"), "CUADRO"),
+    ("cuapro_lower_to_cuadro", re.compile(r"\bcua[bp]ro(?=\s+\d+\b)"), "cuadro"),
     ("double_quote_dup", re.compile(r'""+'), '"'),
     ("double_period_typo", re.compile(r"(?<!\.)\.\.(?!\.)"), "."),
     ("space_before_punct", re.compile(r"[ \t]+([,.;:!?…])"), r"\1"),
@@ -120,6 +124,94 @@ def strip_leader_noise(text: str) -> str:
 _OPEN_QUOTES = ('"', "“", "«")
 _CLOSE_QUOTES = ('"', "”")
 _STRAY_SUP_QUOTE_RE = re.compile(r"([.,;])([\"”])(?=\s+(?:[A-ZÁÉÍÓÚÜÑ¡¿]|$)|$)")
+
+
+_CAMELCASE_ALLOW = frozenset({
+    "mcgraw", "macmillan", "javascript", "typescript", "opencv", "github",
+    "youtube", "epubcheck", "latex", "indesign", "powerpoint", "playstation",
+    "iphone", "ipad", "macos", "ios", "postscript", "wordperfect", "pagebreak",
+})
+_ES_LOWER_CONNECTORS = frozenset({
+    "a", "al", "con", "de", "del", "e", "el", "en", "entre", "hacia",
+    "la", "las", "los", "o", "para", "por", "sin", "sobre", "u", "y",
+})
+
+
+def is_mixed_case_ocr_token(tok: str) -> bool:
+    """Return True if a >=4-letter token shows alternating small-caps OCR casing (e.g. NuEstRa, CamINos)."""
+    if len(tok) < 4 or not tok.isalpha():
+        return False
+    if tok.lower() in _CAMELCASE_ALLOW:
+        return False
+    # Exclude valid Roman numerals (e.g. XVIII) or all-upper / all-lower / normal Titlecase
+    if tok.isupper() or tok.islower() or (tok[0].isupper() and tok[1:].islower()):
+        return False
+    # Internal uppercase after index 0 alongside at least one lowercase char
+    has_up = any(c.isupper() for c in tok[1:])
+    has_lo = any(c.islower() for c in tok)
+    if not (has_up and has_lo):
+        return False
+    # Allow simple two-part CamelCase like `McDonald` only if it starts with Mc/Mac
+    if tok.startswith(("Mc", "Mac")) and tok[2:].isalpha():
+        return False
+    return True
+
+
+def repair_smallcaps_mixed_case(text: str) -> tuple[str, int]:
+    """Repair small-caps OCR alternating-case artifacts (e.g. `NuEstRa MadRE`, `CamINos HaCIa`, `expresiOn`)."""
+    if not text:
+        return text, 0
+    alpha = [c for c in text if c.isalpha()]
+    if not alpha:
+        return text, 0
+    upper_share = sum(1 for c in alpha if c.isupper()) / len(alpha)
+    words = text.split()
+    cap_start_share = sum(1 for w in words if w and w[0].isupper()) / max(1, len(words))
+    heading_like = (upper_share >= 0.45 and cap_start_share >= 0.45) or upper_share >= 0.65
+    all_caps_line = upper_share >= 0.80 and len(words) >= 2
+
+    fixed_count = 0
+
+    def _fix_tok(m: re.Match[str]) -> str:
+        nonlocal fixed_count
+        tok = m.group(0)
+        if not is_mixed_case_ocr_token(tok):
+            return tok
+        fixed_count += 1
+        # Lowercase-start mixed-case in prose (e.g. `expresiOn`, `chamAnica`, `investigaciOn`)
+        if tok[0].islower() and not all_caps_line:
+            return tok.lower()
+        if all_caps_line:
+            return tok.upper()
+        if heading_like:
+            lo = tok.lower()
+            if m.start() > 0 and lo in _ES_LOWER_CONNECTORS:
+                return lo
+            return tok[0].upper() + tok[1:].lower()
+        # Mid-sentence uppercase-start mixed-case (e.g. `PApaAGos`, `GoNZÁLEz`)
+        return tok[0].upper() + tok[1:].lower()
+
+    out = re.sub(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{4,}", _fix_tok, text)
+    return out, fixed_count
+
+
+def collapse_spaced_letters(text: str) -> tuple[str, int]:
+    """Collapse runs of >=4 single uppercase letters separated by single spaces (e.g. `P A N C H I T O`)."""
+    if not text or " " not in text:
+        return text, 0
+    count = 0
+
+    def _join_run(m: re.Match[str]) -> str:
+        nonlocal count
+        raw = m.group(0)
+        letters = raw.split()
+        if len(letters) < 4:
+            return raw
+        count += 1
+        return "".join(letters)
+
+    out = re.sub(r"(?<![A-Za-zÁÉÍÓÚÜÑáéíóúüñ])(?:[A-ZÁÉÍÓÚÜÑ]\s){3,}[A-ZÁÉÍÓÚÜÑ](?![A-Za-zÁÉÍÓÚÜÑáéíóúüñ])", _join_run, text)
+    return out, count
 
 
 def disambiguate_stray_closing_quotes(text: str) -> tuple[str, int]:
@@ -377,6 +469,18 @@ class SpanishNormalizer:
                 _fix_speck_hyphen,
                 s,
             )
+        # Strip stray OCR closing bracket glued to a word when no opening bracket exists on the line
+        if "]" in s and "[" not in s:
+            s_nb, nb_cnt = re.subn(r"(?<=[A-Za-zÁÉÍÓÚÜÑáéíóúüñ])\](?=\s|$|[.,;:!?])", "", s)
+            if nb_cnt:
+                self.stats["rule:stray_close_bracket"] += nb_cnt
+                s = s_nb
+        s, sp_cnt = collapse_spaced_letters(s)
+        if sp_cnt:
+            self.stats["rule:spaced_letters_collapse"] += sp_cnt
+        s, sc_cnt = repair_smallcaps_mixed_case(s)
+        if sc_cnt:
+            self.stats["rule:smallcaps_mixed_case_fix"] += sc_cnt
         s = re.sub(r"[ \t]{2,}", " ", s).strip()
         return s
 
@@ -416,7 +520,7 @@ class SpanishNormalizer:
             tl = tok.lower()
             if self.is_known_word(tl):
                 return tok
-            for bad, good in [("rn", "m"), ("I", "l"), ("1", "l"), ("cl", "d"), ("vv", "w"), ("ii", "u")]:
+            for bad, good in [("rn", "m"), ("I", "l"), ("1", "l"), ("cl", "d"), ("vv", "w"), ("ii", "u"), ("nb", "mb"), ("cién", "ción"), ("cien", "ción"), ("fas", "ías"), ("ld", "ló"), ("ia", "úa"), ("inb", "mb")]:
                 if bad in tok:
                     cand = tok.replace(bad, good, 1)
                     if cand.lower() in self.words and self.words[cand.lower()] >= 500:

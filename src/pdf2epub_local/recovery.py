@@ -143,7 +143,9 @@ def score_text_candidate(text: str, mean_conf: float, normalizer: SpanishNormali
     leader_junk = len(re.findall(r"(?i)\b[o0cn]{7,}\b", clean))
     weird = len(re.findall(r"[\{\}\|~`^]", clean))
     stray_cons = len(re.findall(r"(?<![A-Za-zÁÉÍÓÚÜÑáéíóúüñ])[bcdfghjklmnpqrstvwxz](?![A-Za-zÁÉÍÓÚÜÑáéíóúüñ.])", clean))
-    penalty = (0.12 * diw) + (0.14 * midword_glitch) + (0.15 * leader_junk) + (0.04 * weird) + (0.08 * stray_cons)
+    from .normalize import is_mixed_case_ocr_token
+    mixed_case = sum(1 for t in toks if is_mixed_case_ocr_token(t))
+    penalty = (0.12 * diw) + (0.14 * midword_glitch) + (0.15 * leader_junk) + (0.04 * weird) + (0.08 * stray_cons) + min(0.45, 0.09 * mixed_case)
     # Weight dictionary hit heavily over raw engine confidence because OCR engines
     # (Tesseract vs RapidOCR PP-OCRv5) are not calibrated on the same confidence scale.
     return round(max(0.0, 0.68 * dict_hit + 0.27 * conf_norm + accent_bonus - penalty), 4)

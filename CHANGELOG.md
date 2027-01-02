@@ -1,5 +1,30 @@
 # Changelog
 
+## 3.1.3 — Bordered Table Extraction, Leaderless TOC & Margin-Hint Recovery, Small-Caps/Spaced-Letter OCR Normalization & Scanned Headings
+
+### Added
+- **Bordered table detection & hybrid extraction (`layout_onnx.py`, `pipeline.py`, `design_style.py`):**
+  - Added OpenCV morphological horizontal/vertical grid detector (`detect_bordered_tables`) merged with `PP-DocLayoutV3` `table` boxes in hybrid Phase A, masking table regions out of both Phase B Tesseract and Stage-2 RapidOCR.
+  - Added `extract_scanned_table_item()`: reconstructs clean 2–4 column grids as semantic HTML `<table>` (`2×` cubic cell upscaling, border-pipe stripping, small-caps cleanup, strict outer-border completeness + zero-skipped-row guards, and unbalanced quote/colon/junk bullet-corruption guards), falling back cleanly to border-snapped 220-DPI JPEG crops (`table_PPP_I.jpg`) with accessible `alt` text when cells are dense or noisy.
+  - Styled `.table-wrap` and `table.extracted-table` in `design_style.py` matching `table.data-table` (borders, navy header, padding, zebra striping, horizontal scroll wrapper).
+- **Spaced-letter & small-caps OCR normalization (`normalize.py`, `recovery.py`):**
+  - Added `collapse_spaced_letters`, `is_mixed_case_ocr_token`, `repair_smallcaps_mixed_case`, standalone Spanish conjunction `0 → o` repair, stray unmatched `]` cleanup, `Cua[bp]ro → Cuadro` case-preserving caption normalization, and dictionary-verified Spanish glyph swaps (`-cién → -ción`, `nb → mb`, `fas → ías`, etc.).
+  - Added a mixed-case alternation penalty in `score_text_candidate()` so Stage-2 OCR prefers clean text over small-caps gibberish.
+- **Regression tests (`tests/test_v313_tables_toc_smallcaps.py`) and API signature guardrails (`tests/test_pass0_guardrails.py`):**
+  - Covers small-caps/spaced-letter normalization, glyph rules (incl. `Cuapro → Cuadro`), mixed-case scoring, bordered table detection/outer-border/bullet fallbacks, leaderless TOC & `row_idx == 0` chapter protection, monotonic `right_hints` page-number repair, `CUADRO N` & section-heading guards, and general IA digitization-year override.
+  - Added `detect_bordered_tables`, `extract_scanned_table_item`, `recover_toc_page_lines`, and `ocr_toc_margin_hints` to `tests/test_pass0_guardrails.py`.
+
+### Fixed
+- **Leaderless TOC parsing, margin-hint recovery & EPUBCheck-clean `nav.xhtml` (`structure.py`, `pipeline.py`):**
+  - Fixed `recover_toc_page_lines()` call sites in both `convert_visual_photo_book` and `convert_hybrid_illustrated_book` to match the real signature alongside `ocr_toc_margin_hints()` (previously silently swallowed by `except Exception:`).
+  - Extended `_is_toc_continuation_text()` and `parse_printed_toc()` for leaderless right-aligned TOCs (`0.56`/`0.60` thresholds with 4-digit year exclusion `1800–2099`), added Roman numeral OCR prefix repairs (`I1.`/`TL.` → `II.`, `IIl.` → `III.`, etc.), protected `row_idx == 0` uppercase chapter/page-numbered rows from `m_hdr_run` (including fixing the regex `\.\b` lookahead so dotted Roman numerals without inline page numbers match `is_chap_prefix`), added `AGRADECIMIENTOS`/`CONCLUSIÓN`/`EPÍLOGO` to `_lvl1_re`, selected the closest `right_hints`/`left_hints` match, and cross-checked non-monotonic parsed page numbers against 300-DPI right-margin hints.
+  - Deduplicated `Sumario` and reading-order-sorted unique level-2 `nav.xhtml` children (resolving EPUBCheck `5.4.0` `RSC-005` and `NAV-011` → `0F / 0E / 0W`).
+- **Scanned-book heading promotion & caption preservation (`layout.py`):**
+  - Guarded `_CAPTION_LINE_RE` (`cua[dbp]ro`, `cuapro`, `tabla`, `foto`, `mapa`, `ilustración`, `figura`, etc.) before `_extract_folio_from_line()`, in Pass-0b `repeated_headers` matching, and in `_split_column_footnotes()` so `CUADRO N` labels and titles are never dropped as folios, repeating headers, or unnumbered footnotes.
+  - Guarded `_MAJOR_CHAPTER_HEAD_RE` chapter openers from running-header stripping, narrowed the heuristic non-folio ALL-CAPS rule to the top margin strip (`yc < 0.068 * ph`) so unique section headings survive, and triggered scanned-book `h2`/`h3` promotion whenever `is_bold` font metadata is absent.
+- **Metadata & boilerplate hygiene (`pipeline.py`, `structure.py`):**
+  - Excluded Internet Archive boilerplate pages from front-matter extraction, generalized colophon publication-year precedence over any IA digitization year (no hardcoded year), restricted institutional publisher regexes to `[ \t]+` (preventing cross-newline capture from dedication pages) while trimming trailing street addresses, stripped generic library stamps/URLs from descriptions, and removed raw `archive.org` URLs from back-matter notes.
+
 ## 3.1.2 — Linked TOC Anchors, Heading Integrity, Running Headers, Chronology Dates & `fxl` Fix
 
 ### Fixed

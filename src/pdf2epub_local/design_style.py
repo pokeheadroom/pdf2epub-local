@@ -491,7 +491,11 @@ aside.editorial-card .ec-body blockquote.pullquote {{
   aside.editorial-card .ec-body blockquote.pullquote cite.pullquote-cite {{ text-align: center; }}
 }}
 /* Responsive semantic HTML tables & complex table figure fallback */
-table.data-table {{
+.table-wrap {{
+  overflow-x: auto;
+  margin: 1.2em 0;
+}}
+table.data-table, table.extracted-table {{
   width: 100%;
   border-collapse: collapse;
   margin: 1.2em 0;
@@ -499,7 +503,10 @@ table.data-table {{
   line-height: 1.38;
   page-break-inside: avoid;
 }}
-table.data-table th {{
+.table-wrap table.extracted-table {{
+  margin: 0;
+}}
+table.data-table th, table.extracted-table th {{
   background: {p.accent_hex};
   color: #ffffff;
   font-weight: 700;
@@ -507,13 +514,13 @@ table.data-table th {{
   padding: 0.45em 0.55em;
   border: 1px solid {p.accent_hex};
 }}
-table.data-table td {{
+table.data-table td, table.extracted-table td {{
   padding: 0.4em 0.55em;
   border: 1px solid #cbd5e1;
   vertical-align: top;
   word-wrap: break-word;
 }}
-table.data-table tbody tr:nth-child(even) td {{
+table.data-table tbody tr:nth-child(even) td, table.extracted-table tbody tr:nth-child(even) td {{
   background: {p.accent_tint_hex};
 }}
 figure.table-figure {{

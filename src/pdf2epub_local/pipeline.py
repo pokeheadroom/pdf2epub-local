@@ -76,6 +76,8 @@ from .layout_onnx import (
     is_layout_engine_available,
     load_hybrid_cache,
     merge_nested_photo_plate,
+    detect_bordered_tables,
+    extract_scanned_table_item,
     ocr_masked_canvas,
     save_hybrid_cache_line,
     segment_and_ocr_hybrid_page,
@@ -450,7 +452,22 @@ def _is_toc_continuation_text(txt: str) -> bool:
     )
     dot_only_hits = sum(1 for ln in lines if re.search(r"(?:\.\s*){4,}", ln))
     pag_hits = len(re.findall(r"(?:/\s*)?p[aá]g\.?\s*\d+", txt or "", re.I))
-    return leader_hits >= 2 or dot_only_hits >= 3 or pag_hits >= 3
+    if leader_hits >= 2 or dot_only_hits >= 3 or pag_hits >= 3:
+        return True
+    # Leaderless TOC continuation (title + single space + right-aligned page number on >=4 short lines)
+    trail_nums: list[int] = []
+    for ln in lines:
+        if len(ln) <= 95:
+            m_tn = re.search(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,}\s+(\d{1,3})\s*$", ln)
+            if m_tn:
+                v = int(m_tn.group(1))
+                if 1 <= v <= 1500:
+                    trail_nums.append(v)
+    if len(trail_nums) >= 4:
+        non_dec = sum(1 for i in range(1, len(trail_nums)) if trail_nums[i] >= trail_nums[i - 1] - 2)
+        if non_dec >= max(2, int((len(trail_nums) - 1) * 0.65)):
+            return True
+    return False
 
 
 def _enrich_metadata_from_title_and_colophon(
@@ -473,13 +490,21 @@ def _enrich_metadata_from_title_and_colophon(
         meta.edition = re.sub(r"\s+", " ", m_ed.group(1)).strip().capitalize()
         meta.provenance.append(f"edition parsed from text: '{meta.edition}'")
 
-    # Year
-    m_cy = re.search(r"(?:copyright|©|\(c\)|edici[oó]n,?)\s*[^0-9]{0,20}((?:19|20)\d{2})", combined, re.I)
-    if m_cy and not meta.year:
+    # Year (prefer colophon copyright/edition lines over generic title/digitization-scan years)
+    ia_scan_years = set(
+        re.findall(r"(?:digitized\s+by|internet\s+archive)[^0-9]{0,40}((?:19|20)\d{2})", combined, re.I)
+    )
+    col_clean = re.sub(r"(?im)^.*(?:archive\.org|internet\s+archive|digitized\s+by).*$", "", colophon_text or "")
+    comb_clean = re.sub(r"(?im)^.*(?:archive\.org|internet\s+archive|digitized\s+by).*$", "", combined)
+    m_cy = (
+        re.search(r"(?:primera\s+edici[oó]n|edici[oó]n|copyright|©|D\.?\s*R\.?\s*©|\(c\))\s*[^0-9]{0,25}((?:19|20)\d{2})", col_clean, re.I)
+        or re.search(r"(?:primera\s+edici[oó]n|copyright|©|D\.?\s*R\.?\s*©|\(c\)|edici[oó]n,?)\s*[^0-9]{0,20}((?:19|20)\d{2})", comb_clean, re.I)
+    )
+    if m_cy and (not meta.year or meta.year in ia_scan_years):
         meta.year = m_cy.group(1)
         meta.provenance.append(f"year parsed from copyright/edition line: {meta.year}")
     elif not meta.year:
-        yrs = [int(y) for y in re.findall(r"\b((?:19|20)\d{2})\b", combined) if 1900 <= int(y) <= 2030]
+        yrs = [int(y) for y in re.findall(r"\b((?:19|20)\d{2})\b", col_clean or comb_clean) if 1900 <= int(y) <= 2030]
         if yrs:
             meta.year = str(max(yrs))
             meta.provenance.append(f"year parsed (latest in colophon/title): {meta.year}")
@@ -491,12 +516,16 @@ def _enrich_metadata_from_title_and_colophon(
         r"(Fundaci[oó]n\s+Televisa(?:\s*[,y]\s*Lunwerg)?)",
         r"(Lunwerg(?:\s+Editores)?)",
         r"(Editores\s+Mexicanos\s+Unidos(?:,\s*S\.?\s*A\.?)?)",
+        r"(El[ \t]+Colegio[ \t]+de[ \t]+[A-ZÁÉÍÓÚÜÑ][A-Za-záéíóúüñ]+(?:[ \t]+[A-Za-záéíóúüñ]+){0,3})",
+        r"(Universidad[ \t]+(?:Nacional[ \t]+)?[A-ZÁÉÍÓÚÜÑ][A-Za-záéíóúüñ]+(?:[ \t]+[A-Za-záéíóúüñ]+){0,4})",
+        r"(Instituto[ \t]+Nacional[ \t]+de[ \t]+[A-ZÁÉÍÓÚÜÑ][A-Za-záéíóúüñ]+(?:[ \t]+[A-Za-záéíóúüñ]+){0,4})",
     ]
     pubs = []
     for pat in pub_patterns:
         m = re.search(pat, combined, re.I)
         if m:
             val = re.sub(r"\s+", " ", m.group(1)).strip()
+            val = re.sub(r"\s+(?:Parque|Calle|Av\.?|Avenida|Blvd\.?|Col\.?|C\.?\s*P\.?|Tel\.?|Apartado|A\.?\s*C\.?)(?:\s+.*)?$", "", val, flags=re.I).strip(" ,;.-")
             if val.lower() not in {p.lower() for p in pubs}:
                 pubs.append(val)
     if pubs and not meta.publisher:
@@ -1078,11 +1107,23 @@ def convert_visual_photo_book(
         cover_info = save_cover_image(doc, work_dir / "cover.jpg", page_index=0, max_width=1280, jpeg_quality=86)
         cover_bytes = Path(cover_info["path"]).read_bytes()
 
-        front_texts = {p: ocr_res[p].plain_text() for p in sorted(ocr_res) if p <= 16}
+        front_texts = {
+            p: ocr_res[p].plain_text()
+            for p in sorted(ocr_res)
+            if p <= 16 and forensics.pages[p - 1].role != "ia_boilerplate"
+        }
         colophon_texts = {
             p: ocr_res[p].plain_text()
             for p in sorted(ocr_res)
-            if forensics.pages[p - 1].role == "colophon" or p in (12, n - 5, n - 6)
+            if forensics.pages[p - 1].role != "ia_boilerplate"
+            and (
+                forensics.pages[p - 1].role == "colophon"
+                or p in (8, 12, n - 2, n - 3, n - 5, n - 6)
+                or (
+                    (p <= 10 or p >= n - 4)
+                    and bool(re.search(r"primera\s+edici[oó]n|d\.?\s*r\.?\s*©|isbn|termin[oó]\s+de\s+imprimir", ocr_res[p].plain_text(), re.I))
+                )
+            )
         }
         back_lines = ocr_res[n].lines if n in ocr_res else []
         meta = extract_metadata_cascade(forensics, doc, back_lines, front_texts, colophon_texts, normalizer)
@@ -1120,7 +1161,36 @@ def convert_visual_photo_book(
                     offset_votes.append((i + 1) - f)
         offset = max(set(offset_votes), key=offset_votes.count) if offset_votes else 2
 
-        toc_entries = parse_printed_toc(toc_pages_info, normalizer, offset=offset, page_heights_by_page=toc_heights)
+        toc_margin_hints: dict[int, dict[str, list[tuple[float, str]]]] = {}
+        if toc_pages_info and born_dig_frac < 0.80:
+            recovered_toc_info: list[tuple[int, list[LineBox], float]] = []
+            for tp_pno, tp_lines, tp_w in toc_pages_info:
+                try:
+                    rgb_toc = render_page_rgb(doc, tp_pno - 1, dpi=240)
+                    _rec_lns, _rec_ev = recover_toc_page_lines(
+                        rgb_toc,
+                        tp_w,
+                        toc_heights[tp_pno],
+                        tp_lines,
+                        normalizer,
+                        lang=ocr_lang,
+                        pdf_page=tp_pno,
+                    )
+                    recovered_toc_info.append((tp_pno, _rec_lns or tp_lines, tp_w))
+                    _m_hints = ocr_toc_margin_hints(pdf_path, tp_pno - 1, dpi=300, lang=ocr_lang)
+                    if _m_hints:
+                        toc_margin_hints[tp_pno] = _m_hints
+                except Exception as exc_toc_fxl:
+                    record_pipeline_error("toc", "recover_toc_failed", exc_toc_fxl, work_dir=work_dir, level="warn", extra={"pdf_page": tp_pno})
+                    recovered_toc_info.append((tp_pno, tp_lines, tp_w))
+            toc_pages_info = recovered_toc_info
+        toc_entries = parse_printed_toc(
+            toc_pages_info,
+            normalizer,
+            offset=offset,
+            margin_hints_by_page=toc_margin_hints,
+            page_heights_by_page=toc_heights,
+        )
 
         vp_w = max_plate_width
         vp_h = int(round(forensics.median_height / max(1.0, forensics.median_width) * vp_w))
@@ -2030,7 +2100,7 @@ def convert_hybrid_illustrated_book(
         back_lines = [] if standalone_doc else (ocr_res[n].lines if n in ocr_res else [])
         meta = extract_metadata_cascade(forensics, doc, back_lines, front_texts, colophon_texts, normalizer)
         meta.language = doc_lang
-        title_text = "\n".join(ocr_res[p].plain_text() for p in sorted(ocr_res) if 1 <= p <= 11 and len(ocr_res[p].plain_text()) <= 850)
+        title_text = "\n".join(ocr_res[p].plain_text() for p in sorted(ocr_res) if 1 <= p <= 11 and forensics.pages[p - 1].role != "ia_boilerplate" and len(ocr_res[p].plain_text()) <= 850)
         for p_cov in range(1, min(6, n + 1)):
             if p_cov not in ocr_res or not ocr_res[p_cov].lines:
                 continue
@@ -2097,7 +2167,36 @@ def convert_hybrid_illustrated_book(
         )
         cons_off = compute_consensus_folio_offset(folio_sample_pairs, max_abs_offset=120)
         offset = cons_off if cons_off is not None else (0 if is_text_article else 2)
-        toc_entries = parse_printed_toc(toc_pages_info, normalizer, offset=offset, page_heights_by_page=toc_heights)
+        toc_margin_hints_hyb: dict[int, dict[str, list[tuple[float, str]]]] = {}
+        if toc_pages_info and born_dig_frac < 0.80:
+            recovered_toc_hyb: list[tuple[int, list[LineBox], float]] = []
+            for tp_pno, tp_lines, tp_w in toc_pages_info:
+                try:
+                    rgb_toc = render_page_rgb(doc, tp_pno - 1, dpi=240)
+                    _rec_lns, _rec_ev = recover_toc_page_lines(
+                        rgb_toc,
+                        tp_w,
+                        toc_heights[tp_pno],
+                        tp_lines,
+                        normalizer,
+                        lang=ocr_lang,
+                        pdf_page=tp_pno,
+                    )
+                    recovered_toc_hyb.append((tp_pno, _rec_lns or tp_lines, tp_w))
+                    _m_hints = ocr_toc_margin_hints(pdf_path, tp_pno - 1, dpi=300, lang=ocr_lang)
+                    if _m_hints:
+                        toc_margin_hints_hyb[tp_pno] = _m_hints
+                except Exception as exc_toc:
+                    record_pipeline_error("toc", "recover_toc_failed", exc_toc, work_dir=work_dir, level="warn", extra={"pdf_page": tp_pno})
+                    recovered_toc_hyb.append((tp_pno, tp_lines, tp_w))
+            toc_pages_info = recovered_toc_hyb
+        toc_entries = parse_printed_toc(
+            toc_pages_info,
+            normalizer,
+            offset=offset,
+            margin_hints_by_page=toc_margin_hints_hyb,
+            page_heights_by_page=toc_heights,
+        )
         bookmarks_used = 0
         if not toc_entries:
             bms = filter_junk_bookmarks(extract_pdf_bookmarks(doc))
@@ -2354,6 +2453,55 @@ def convert_hybrid_illustrated_book(
                     ))
                     used_boxes.append([float(x0), float(y0), float(x1), float(y1)])
 
+                # Detect ruled/bordered tables & ONNX tables on scanned pages, mask them from body OCR,
+                # and extract cleanly as semantic HTML <table> or crisp table figure crop.
+                tbl_boxes_px = detect_bordered_tables(
+                    rgb,
+                    layout_boxes=lres.boxes,
+                    layout_classes=lres.class_names,
+                    layout_scores=lres.scores,
+                )
+                # Drop any table box that overlaps an already-extracted figure heavily
+                filtered_tbl_boxes: list[list[float]] = []
+                for tb_px in tbl_boxes_px:
+                    ov_fig = False
+                    for fb in used_boxes:
+                        ix0, iy0 = max(tb_px[0], fb[0]), max(tb_px[1], fb[1])
+                        ix1, iy1 = min(tb_px[2], fb[2]), min(tb_px[3], fb[3])
+                        if ix1 > ix0 and iy1 > iy0:
+                            inter_a = (ix1 - ix0) * (iy1 - iy0)
+                            t_a = max(1.0, (tb_px[2] - tb_px[0]) * (tb_px[3] - tb_px[1]))
+                            if inter_a / t_a >= 0.45:
+                                ov_fig = True
+                                break
+                    if not ov_fig:
+                        filtered_tbl_boxes.append(tb_px)
+                if filtered_tbl_boxes:
+                    rgb_tbl_hi = render_page_rgb(doc, pno - 1, dpi=220)
+                    p_tables_sc: list[dict[str, Any]] = []
+                    for ti_sc, tb_px in enumerate(filtered_tbl_boxes, start=1):
+                        used_boxes.append([float(tb_px[0]), float(tb_px[1]), float(tb_px[2]), float(tb_px[3])])
+                        try:
+                            t_item = extract_scanned_table_item(
+                                rgb_tbl_hi,
+                                tb_px,
+                                lw,
+                                lh,
+                                float(pw_pt),
+                                float(ph_pt),
+                                fig_dir,
+                                pno,
+                                ti_sc,
+                                lang=ocr_lang,
+                                jpeg_quality=jpeg_quality,
+                            )
+                            p_tables_sc.append(t_item)
+                            tables_extracted_count += 1
+                        except Exception as exc_st:
+                            record_pipeline_error("layout_onnx", "scanned_table_extract_failed", exc_st, work_dir=work_dir, level="warn", extra={"pdf_page": pno})
+                    if p_tables_sc:
+                        table_meta_by_pno[pno] = p_tables_sc
+
                 meta_by_pno[pno] = (float(pw_pt), float(ph_pt), lw, lh, is_two_col, figures, cap_boxes, "flattened_raster")
                 ocr_jobs.append((str(pdf_path), pno, used_boxes, lw, lh, float(pw_pt), float(ph_pt), ocr_lang, is_narrow))
                 if idx_done % 50 == 0 or idx_done == len(todo_pnos):
@@ -2379,7 +2527,7 @@ def convert_hybrid_illustrated_book(
                         continue
                     if should_escalate_hybrid_page(lines, normalizer):
                         esc_jobs.append((
-                            str(pdf_path), pno, [fg.bbox_px for fg in figures], lw, lh,
+                            str(pdf_path), pno, [fg.bbox_px for fg in figures] + [[int(round(t["bbox_pt"][0] * lw / max(1.0, pw_pt))), int(round(t["bbox_pt"][1] * lh / max(1.0, ph_pt))), int(round(t["bbox_pt"][2] * lw / max(1.0, pw_pt))), int(round(t["bbox_pt"][3] * lh / max(1.0, ph_pt)))] for t in table_meta_by_pno.get(pno, []) if len(t.get("bbox_pt", [])) == 4], lw, lh,
                             pw_pt, ph_pt, [asdict(l) for l in lines],
                         ))
 
@@ -2412,11 +2560,15 @@ def convert_hybrid_illustrated_book(
                         img_w=lw, img_h=lh, is_two_col=is_two_col, figures=figures,
                         raw_caption_boxes=cap_boxes, lines=lines, layer_mode=lmode,
                         recovery_event=rec_ev,
+                        tables=table_meta_by_pno.get(pno, []),
                     )
                     hybrid_pages[pno] = hres
                     save_hybrid_cache_line(hybrid_cache_path, hres)
 
         for pno in sorted(hybrid_pages):
+            if pno not in table_meta_by_pno and getattr(hybrid_pages[pno], "tables", None):
+                table_meta_by_pno[pno] = list(hybrid_pages[pno].tables)
+                tables_extracted_count += len(table_meta_by_pno[pno])
             ev = hybrid_pages[pno].recovery_event
             if ev:
                 recovery_events.append(ev)
@@ -2954,11 +3106,6 @@ def convert_hybrid_illustrated_book(
                                     f'<img src="{_esc(href_t)}" alt="{_esc(short_alt)}"/>'
                                     f'<figcaption class="caption">Tabla · p. {printed_pg}</figcaption></figure>'
                                 )
-                                if len(alt_t) >= 20:
-                                    parts.append(
-                                        f'    <details class="table-alt"><summary>Texto de la tabla (p. {printed_pg})</summary>'
-                                        f"<p>{_esc(alt_t)}</p></details>"
-                                    )
 
                 p_tables_cur = list(table_meta_by_pno.get(pno, []))
                 tbl_slots: dict[int, list[dict[str, Any]]] = {}
@@ -3354,9 +3501,44 @@ def convert_hybrid_illustrated_book(
                 sumario_insert_idx,
                 EpubChapter(id="sumario", filename="sumario.xhtml", title="Sumario", body_html="\n".join(s_html)),
             )
+            if not standalone_doc and not any(h.split("#", 1)[0] == "sumario.xhtml" for _, h, _ in nav_entries):
+                nav_insert_pos = min(2, len(nav_entries))
+                nav_entries.insert(nav_insert_pos, (_lbl(meta.language, "sumario"), "sumario.xhtml", 1))
+            # Enrich nav_entries with unique, reading-order-sorted level-2 TOC subheadings
+            ch_body_map = {ch.filename: ch.body_html for ch in chapters}
+            seen_nav_hrefs: set[str] = {h for _, h, _ in nav_entries}
+            enriched_nav: list[tuple[str, str, int]] = []
+            for n_title, n_href, n_lvl in nav_entries:
+                base_f, _, parent_frag = n_href.partition("#")
+                parent_pos = -1
+                bhtml = ch_body_map.get(base_f, "")
+                if parent_frag and bhtml:
+                    parent_pos = bhtml.find(f'id="{parent_frag}"')
+                enriched_nav.append((n_title, n_href, n_lvl))
+                if base_f.startswith("ch_"):
+                    kids: list[tuple[int, str, str]] = []
+                    for ti_n, te_n in enumerate(toc_entries, start=1):
+                        if te_n.level == 2:
+                            th_n = toc_anchor_hrefs.get(ti_n)
+                            if not th_n and te_n.pdf_page is not None and pdf_to_file.get(te_n.pdf_page) == base_f:
+                                th_n = f"{base_f}#pg_{pdf_to_printed[te_n.pdf_page]}"
+                            if not th_n or th_n in seen_nav_hrefs or th_n.split("#", 1)[0] != base_f:
+                                continue
+                            _, _, k_frag = th_n.partition("#")
+                            k_pos = bhtml.find(f'id="{k_frag}"') if (k_frag and bhtml) else -1
+                            # Maintain strict reading order required by EPUBCheck (NAV-011)
+                            if parent_pos >= 0 and (k_pos < 0 or k_pos <= parent_pos):
+                                continue
+                            kids.append((k_pos if k_pos >= 0 else 10**9, te_n.title[:120], th_n))
+                    kids.sort(key=lambda item: item[0])
+                    for _, k_title, k_href in kids:
+                        if k_href not in seen_nav_hrefs:
+                            seen_nav_hrefs.add(k_href)
+                            enriched_nav.append((k_title, k_href, 2))
+            nav_entries = enriched_nav
 
         if meta.description and not standalone_doc:
-            bc_html = make_synopsis_html(meta) + f'\n    <p class="back-note">pdf2epub-local hybrid · {_esc(meta.archive_url or forensics.filename or pdf_path.name)}.</p>'
+            bc_html = make_synopsis_html(meta) + f'\n    <p class="back-note">pdf2epub-local hybrid · {_esc(meta.title or forensics.filename or pdf_path.name)}.</p>'
             chapters.append(EpubChapter(id="backnote", filename="back_cover_info.xhtml", title=_lbl(meta.language, "backnote"), body_html=bc_html))
             nav_entries.append((_lbl(meta.language, "backnote"), "back_cover_info.xhtml", 1))
 

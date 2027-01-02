@@ -119,6 +119,298 @@ class HybridPageResult:
     lines: list[LineBox] = field(default_factory=list)
     layer_mode: str = "flattened_raster"
     recovery_event: dict[str, Any] | None = None
+    tables: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _cluster_line_positions(idxs: np.ndarray, gap: int = 8) -> list[int]:
+    """Return cluster center coordinates for 1-D pixel index runs."""
+    if len(idxs) == 0:
+        return []
+    centers: list[int] = []
+    start = int(idxs[0])
+    prev = start
+    for v in idxs[1:]:
+        iv = int(v)
+        if iv - prev > gap:
+            centers.append((start + prev) // 2)
+            start = iv
+        prev = iv
+    centers.append((start + prev) // 2)
+    return centers
+
+
+def detect_bordered_tables(
+    rgb: np.ndarray,
+    *,
+    layout_boxes: Any = None,
+    layout_classes: Any = None,
+    layout_scores: Any = None,
+) -> list[list[float]]:
+    """Detect ruled/bordered tables via OpenCV morphological grid extraction + optional ONNX table boxes.
+
+    100% general across languages and layouts: finds rectangular grids with >=3 horizontal rules,
+    >=3 vertical rules, and >=6 grid intersections covering >=3% of page area, plus high-confidence
+    PP-DocLayoutV3 `table` detections.
+    """
+    h, w = rgb.shape[:2]
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    bw = cv2.adaptiveThreshold(255 - gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, -3)
+    h_pre = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1)))
+    v_pre = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5)))
+    h_len = max(32, int(w * 0.18))
+    v_len = max(24, int(h * 0.045))
+    h_lines = cv2.morphologyEx(h_pre, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1)))
+    v_lines = cv2.morphologyEx(v_pre, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len)))
+    h_d = cv2.dilate(h_lines, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+    v_d = cv2.dilate(v_lines, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+    grid = cv2.bitwise_or(h_d, v_d)
+    inter = cv2.bitwise_and(h_d, v_d)
+    num_l, _labels, stats, _ = cv2.connectedComponentsWithStats(grid, connectivity=8)
+
+    boxes: list[list[float]] = []
+    for lbl in range(1, num_l):
+        x, y, bw_c, bh_c, _area = stats[lbl]
+        if bw_c < w * 0.32 or bh_c < h * 0.055:
+            continue
+        if (bw_c * bh_c) / max(1.0, float(w * h)) < 0.03:
+            continue
+        sub_inter = inter[y : y + bh_c, x : x + bw_c]
+        n_int, _, _, _ = cv2.connectedComponentsWithStats(sub_inter, connectivity=8)
+        n_inter = n_int - 1
+        h_proj = np.sum(h_lines[y : y + bh_c, x : x + bw_c] > 0, axis=1)
+        v_proj = np.sum(v_lines[y : y + bh_c, x : x + bw_c] > 0, axis=0)
+        nh = len(_cluster_line_positions(np.where(h_proj > bw_c * 0.28)[0]))
+        nv = len(_cluster_line_positions(np.where(v_proj > bh_c * 0.28)[0]))
+        if n_inter >= 6 and nh >= 3 and nv >= 3:
+            boxes.append([float(x), float(y), float(x + bw_c), float(y + bh_c)])
+
+    if layout_boxes is not None and layout_classes is not None and layout_scores is not None:
+        for tb_raw, t_cls, t_sc in zip(layout_boxes, layout_classes, layout_scores):
+            if str(t_cls).lower() != "table" or float(t_sc) < 0.55:
+                continue
+            bx0, by0, bx1, by1 = [float(v) for v in tb_raw]
+            area_f = ((bx1 - bx0) * (by1 - by0)) / max(1.0, float(w * h))
+            if area_f < 0.035 or (bx1 - bx0) < w * 0.30 or (by1 - by0) < h * 0.06:
+                continue
+            # Deduplicate against already-found OpenCV grid boxes
+            dup = False
+            for eb in boxes:
+                ix0, iy0 = max(bx0, eb[0]), max(by0, eb[1])
+                ix1, iy1 = min(bx1, eb[2]), min(by1, eb[3])
+                if ix1 > ix0 and iy1 > iy0:
+                    inter_a = (ix1 - ix0) * (iy1 - iy0)
+                    min_a = min((bx1 - bx0) * (by1 - by0), (eb[2] - eb[0]) * (eb[3] - eb[1]))
+                    if inter_a / max(1.0, min_a) >= 0.35:
+                        dup = True
+                        break
+            if not dup:
+                boxes.append([bx0, by0, bx1, by1])
+
+    boxes.sort(key=lambda b: (b[1], b[0]))
+    return boxes
+
+
+def extract_scanned_table_item(
+    rgb_hi: np.ndarray,
+    bbox_px_ref: list[float],
+    ref_w: int,
+    ref_h: int,
+    width_pt: float,
+    height_pt: float,
+    fig_dir: Path,
+    pno: int,
+    table_idx: int,
+    *,
+    lang: str = "spa",
+    jpeg_quality: int = 86,
+) -> dict[str, Any]:
+    """Extract a detected table on a scanned page as a crisp table figure crop with OCR alt text
+    (or semantic HTML <table> when a clean <=4-col grid achieves high cell-OCR confidence).
+    """
+    import html as _html
+
+    hh, hw = rgb_hi.shape[:2]
+    sx = hw / max(1.0, float(ref_w))
+    sy = hh / max(1.0, float(ref_h))
+    # Tight outer padding avoids slicing descenders of table titles immediately above the top border
+    pad = max(2, int(round(min(hw, hh) * 0.002)))
+    x0 = max(0, int(round(bbox_px_ref[0] * sx)) - pad)
+    y0 = max(0, int(round(bbox_px_ref[1] * sy)) - pad)
+    x1 = min(hw, int(round(bbox_px_ref[2] * sx)) + pad)
+    y1 = min(hh, int(round(bbox_px_ref[3] * sy)) + pad)
+    crop = rgb_hi[y0:y1, x0:x1]
+    bbox_pt = [
+        round(bbox_px_ref[0] * width_pt / max(1.0, float(ref_w)), 1),
+        round(bbox_px_ref[1] * height_pt / max(1.0, float(ref_h)), 1),
+        round(bbox_px_ref[2] * width_pt / max(1.0, float(ref_w)), 1),
+        round(bbox_px_ref[3] * height_pt / max(1.0, float(ref_h)), 1),
+    ]
+
+    # Try clean cell-by-cell grid HTML reconstruction for simple 2-4 column bordered tables
+    ch, cw = crop.shape[:2]
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    bw = cv2.adaptiveThreshold(255 - gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, -3)
+    h_lines = cv2.morphologyEx(
+        cv2.morphologyEx(bw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1))),
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (max(24, int(cw * 0.25)), 1)),
+    )
+    v_lines = cv2.morphologyEx(
+        cv2.morphologyEx(bw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5))),
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(20, int(ch * 0.20)))),
+    )
+    # Use 0.25 coverage + gap=6 so slightly skewed/thin top header borders are never missed
+    row_ys = _cluster_line_positions(np.where(np.sum(h_lines > 0, axis=1) > cw * 0.25)[0], gap=6)
+    col_xs = _cluster_line_positions(np.where(np.sum(v_lines > 0, axis=0) > ch * 0.25)[0], gap=6)
+
+    n_rows = max(0, len(row_ys) - 1)
+    n_cols = max(0, len(col_xs) - 1)
+    outer_borders_ok = (
+        len(row_ys) >= 3
+        and len(col_xs) >= 3
+        and row_ys[0] <= ch * 0.08
+        and (ch - row_ys[-1]) <= ch * 0.08
+        and col_xs[0] <= cw * 0.08
+        and (cw - col_xs[-1]) <= cw * 0.08
+    )
+    html_tbl = ""
+    alt_parts: list[str] = []
+
+    if outer_borders_ok and 2 <= n_cols <= 4 and 2 <= n_rows <= 16:
+        cell_confs: list[float] = []
+        grid_texts: list[list[str]] = []
+        grid_complete = True
+        bullet_noise_hits = 0
+        junk_tok_hits = 0
+        norm_gray = normalize_background_gray(gray, sigma=25.0, suppress_bleed=True, bleed_strength="soft")
+        for r_i in range(n_rows):
+            ry0, ry1 = row_ys[r_i] + 5, row_ys[r_i + 1] - 5
+            if ry1 - ry0 < 12:
+                # Never silently skip a row band (which drops Row 1 or promotes Row 2 to <thead>)
+                grid_complete = False
+                break
+            row_cells: list[str] = []
+            for c_i in range(n_cols):
+                cx0, cx1 = col_xs[c_i] + 5, col_xs[c_i + 1] - 5
+                if cx1 - cx0 < 12:
+                    grid_complete = False
+                    break
+                cell_img = norm_gray[ry0:ry1, cx0:cx1]
+                # Upscale compact table cells before Tesseract so 7-9pt serif glyphs meet optimal cap height
+                if cell_img.shape[0] < 160:
+                    cell_img = cv2.resize(cell_img, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+                # Pad cell with white border so Tesseract does not clip edge letters
+                cell_pad = cv2.copyMakeBorder(cell_img, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
+                try:
+                    tsv = pytesseract.image_to_data(
+                        cell_pad, lang=lang, config="--oem 1 --psm 6", output_type=pytesseract.Output.DICT
+                    )
+                    w_toks: list[str] = []
+                    for wi in range(len(tsv["text"])):
+                        wt = (tsv["text"][wi] or "").strip()
+                        wc = float(tsv["conf"][wi])
+                        if wt and wc >= 0:
+                            wt = wt.strip("|¦‖")
+                            if wt:
+                                w_toks.append(wt)
+                                cell_confs.append(wc)
+                    c_txt = re.sub(r"\s+", " ", " ".join(w_toks)).strip()
+                    from .normalize import repair_smallcaps_mixed_case as _rsc
+                    c_txt, _ = _rsc(c_txt)
+                except Exception as exc:
+                    record_pipeline_error(
+                        "layout_onnx",
+                        "table_cell_ocr_failed",
+                        exc,
+                        level="warn",
+                        extra={"pdf_page": pno, "row": r_i, "col": c_i},
+                    )
+                    c_txt = ""
+                if c_txt:
+                    # Detect OCR-corrupted bullet prefixes (`"Secretario`, `‘Mayordomo`, `:•Aguador`, `«Danza`)
+                    if re.search(r'(?:^|\s)[:;«»]•|(?:^|\s)["«»]\s*[A-ZÁÉÍÓÚÜÑ]', c_txt) and c_txt.count('"') % 2 == 1:
+                        bullet_noise_hits += 1
+                    if re.search(r"(?:^|\s)[‘’'](?=[A-ZÁÉÍÓÚÜÑ])", c_txt) and c_txt.count("'") % 2 == 0:
+                        bullet_noise_hits += 1
+                    bullet_noise_hits += len(re.findall(r"(?:^|\s)[:;][•·-]?[A-ZÁÉÍÓÚÜÑ]", c_txt))
+                    if re.search(r"_{3,}|[¢§~]|(?<![\w])[‘’']\s*[A-ZÁÉÍÓÚÜÑ]{2,}", c_txt):
+                        junk_tok_hits += 1
+                row_cells.append(c_txt)
+                if c_txt:
+                    alt_parts.append(c_txt)
+            if not grid_complete:
+                break
+            grid_texts.append(row_cells)
+
+        mean_c = (sum(cell_confs) / len(cell_confs)) if cell_confs else 0.0
+        non_empty = sum(1 for r in grid_texts for c in r if c)
+        total_cells = max(1, sum(len(r) for r in grid_texts))
+        if (
+            grid_complete
+            and len(grid_texts) == n_rows
+            and len(grid_texts) >= 2
+            and mean_c >= 84.0
+            and (non_empty / total_cells) >= 0.55
+            and bullet_noise_hits < 2
+            and junk_tok_hits == 0
+        ):
+            rows_h: list[str] = ['<div class="table-wrap"><table class="extracted-table">']
+            rows_h.append("<thead><tr>" + "".join(f"<th>{_html.escape(c)}</th>" for c in grid_texts[0]) + "</tr></thead>")
+            rows_h.append("<tbody>")
+            for r_cells in grid_texts[1:]:
+                rows_h.append("<tr>" + "".join(f"<td>{_html.escape(c)}</td>" for c in r_cells) + "</tr>")
+            rows_h.append("</tbody></table></div>")
+            html_tbl = "\n".join(rows_h)
+
+    if html_tbl:
+        return {
+            "bbox_pt": bbox_pt,
+            "html": html_tbl,
+            "img_file": "",
+            "alt_text": " ".join(alt_parts)[:800],
+        }
+
+    # Fallback: crisp cropped table figure JPEG + accessible OCR alt text
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    tfname = f"table_{pno:03d}_{table_idx}.jpg"
+    # Snap crop cleanly to detected outer table rules when present so title descenders above never bleed in
+    save_crop = crop
+    if outer_borders_ok:
+        sx0 = max(0, x0 + col_xs[0] - 2)
+        sy0 = max(0, y0 + row_ys[0] - 2)
+        sx1 = min(hw, x0 + col_xs[-1] + 2)
+        sy1 = min(hh, y0 + row_ys[-1] + 2)
+        if (sx1 - sx0) >= 60 and (sy1 - sy0) >= 40:
+            save_crop = rgb_hi[sy0:sy1, sx0:sx1]
+    Image.fromarray(save_crop).save(str(fig_dir / tfname), format="JPEG", quality=jpeg_quality, optimize=True, progressive=True)
+    if not alt_parts:
+        try:
+            raw_alt = pytesseract.image_to_string(
+                normalize_background_gray(gray, sigma=25.0, suppress_bleed=True, bleed_strength="soft"),
+                lang=lang,
+                config="--oem 1 --psm 6",
+            )
+            alt_text = re.sub(r"\s+", " ", raw_alt or "").strip()[:800]
+        except Exception as exc:
+            record_pipeline_error(
+                "layout_onnx",
+                "table_alt_ocr_failed",
+                exc,
+                level="warn",
+                extra={"pdf_page": pno, "table_idx": table_idx},
+            )
+            alt_text = ""
+    else:
+        alt_text = " ".join(alt_parts)[:800]
+    return {
+        "bbox_pt": bbox_pt,
+        "html": "",
+        "img_file": tfname,
+        "width": int(cw),
+        "height": int(ch),
+        "alt_text": alt_text,
+    }
 
 
 def expand_to_enclosing_frame(rgb: np.ndarray, box: list[float]) -> list[float]:
@@ -593,6 +885,7 @@ def load_hybrid_cache(cache_path: Path) -> dict[int, HybridPageResult]:
                 lines=[LineBox(**l) for l in rec.get("lines", [])],
                 layer_mode=rec.get("layer_mode", "flattened_raster"),
                 recovery_event=rec.get("recovery_event"),
+                tables=list(rec.get("tables", [])),
             )
         except (KeyError, TypeError, ValueError) as exc:
             record_pipeline_error("hybrid_cache", "decode_record_failed", exc, level="warn", extra={"pdf_page": pno})

@@ -46,7 +46,7 @@ class TestV312TocLinksAndHeadings(unittest.TestCase):
         self.norm = SpanishNormalizer("es")
 
     def test_version_is_3_1_2(self) -> None:
-        self.assertEqual(__version__, "3.1.2")
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:3]), (3, 1, 2))
 
     def test_convert_visual_photo_book_accepts_no_covers(self) -> None:
         sig = inspect.signature(pipeline.convert_visual_photo_book)

@@ -26,6 +26,21 @@ _MONTHS_PAT = (
     r"janvier|f[eé]vrier|mars|avril|mai|juin|juillet|ao[uû]t|septembre|octobre|novembre|d[eé]cembre|"
     r"janeiro|fevereiro|mar[cç]o|maio|junho|julho|setembro|outubro|novembro|dezembro)"
 )
+_MAJOR_CHAPTER_HEAD_RE = re.compile(
+    r"^(?:"
+    r"[IVXLCDM]{1,5}\.\s+[A-ZÁÉÍÓÚÜÑ]|"
+    r"(?:CAP[IÍ]TULO|CHAPTER|CHAPITRE|PARTE|PART|SECCI[OÓ]N|SECTION)\b|"
+    r"(?:AGRADECIMIENTOS|PR[OÓ]LOGO|PREFACIO|PREFACE|FOREWORD|PRESENTACI[OÓ]N|"
+    r"INTRODUCCI[OÓ]N|INTRODUCTION|CONCLUSI[OÓ]N(?:ES)?|CONCLUSION(?:S)?|"
+    r"EP[IÍ]LOGO|EPILOGUE|BIBLIOGRAF[IÍ]A|BIBLIOGRAPHY|REFERENCIAS|REFERENCES|"
+    r"GLOSARIO|GLOSSARY|AP[EÉ]NDICE|APPENDIX|[IÍ]NDICE\s+DE)\b"
+    r")",
+    re.I,
+)
+_CAPTION_LINE_RE = re.compile(
+    r"^(?:cua[dbp]ro|cuapro|tabla|table|foto|photo|fotograf[ií]a|mapa|map|ilustraci[oó]n|figura|figure|fig\.|gr[aá]fic[oa]|fuente|source)\b",
+    re.I,
+)
 _DATE_ONLY_HEAD_RE = re.compile(
     rf"^(?:(?:(?:fines|mediados|principios|finales|comienzos)\s+de\s+|[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]+\.?\s+)?"
     rf"(?:\d{{1,2}}(?:\s*[-–—]\s*\d{{1,2}})?(?:\s+de)?\s+{_MONTHS_PAT}(?:\s+de\s+\d{{4}})?|"
@@ -105,16 +120,25 @@ def _is_header_or_folio_line(
         # Never mistake standalone chronology date stamps (e.g. `27 abril`, `18-28 febrero`) for running headers/folios
         if _DATE_ONLY_HEAD_RE.match(t):
             return False, None
+        # Never strip table/figure/map caption labels (e.g. `CUADRO 1`, `FOTO 3`) whose trailing digit fools `_extract_folio_from_line`
+        if _CAPTION_LINE_RE.match(t) and len(t) <= 120 and not re.search(r"^\d{1,4}\s+", t):
+            return False, None
         folio = _extract_folio_from_line(t)
         # Never strip a bold display chapter title (e.g., short all-caps "PEN" at 28pt over 20pt body)
         if folio is None and ln.is_bold and page_med_fs > 0 and ln.font_size >= page_med_fs * 1.20:
+            return False, None
+        # Never strip major chapter/front-matter titles (e.g. `PRÓLOGO`, `II. LA ORGANIZACIÓN RELIGIOSA`) without a folio
+        if folio is None and _MAJOR_CHAPTER_HEAD_RE.match(t) and len(t) <= 95:
             return False, None
         if re.match(r"^\d{1,4}$", t) or ROMAN_RE.match(t):
             return True, folio
         alpha = [c for c in t if c.isalpha()]
         upper_share = sum(1 for c in alpha if c.isupper()) / max(1, len(alpha))
+        # Restrict non-folio ALL-CAPS heuristic to the true top margin strip (`yc < 0.068 * ph`);
+        # repeating running headers sitting slightly lower are caught safely by Pass-0 `repeated_headers`
+        # without eating unique section headings (`INTEGRACIÓN DE NUEVOS PEREGRINOS`) or table titles.
         if (
-            (upper_share >= 0.62 and len(t) <= 95)
+            (yc < 0.068 * ph and upper_share >= 0.62 and len(t) <= 95)
             or ("..." in t and len(t) <= 95)
             or (". . ." in t and len(t) <= 95)
             or (folio is not None and len(t) <= 85 and upper_share >= 0.45)
@@ -517,6 +541,7 @@ def _split_column_footnotes(col_lines: list[LineBox], ph: float) -> tuple[list[L
             looks_note = (
                 bool(re.match(r"^(?:[A-ZÁÉÍÓÚÜÑ*†‡]|\d{1,3}[.)]?\s*[A-ZÁÉÍÓÚÜÑ])", t_st))
                 and not re.match(r"^(?:[IVXLCDM]+\.|CAP[IÍ]TULO|CHAPTER)\b", t_st, re.I)
+                and not _CAPTION_LINE_RE.match(t_st)
             )
             if wide_gap and (h_small or fs_small) and looks_note and len(tail) <= 8:
                 split_idx = i
@@ -696,6 +721,7 @@ def clean_pages_and_infer_offset(
             if (
                 not is_hf
                 and not _DATE_ONLY_HEAD_RE.match(ln.text.strip())
+                and not _CAPTION_LINE_RE.match(ln.text.strip())
                 and (repeated_headers or repeated_exact_headers)
                 and res.height > 0
                 and yc_ln < 0.102 * res.height
@@ -869,7 +895,8 @@ def clean_pages_and_infer_offset(
         for p in cp.body_paragraphs
         if p.font_size and p.font_size > 0 and not p.is_bold and len(p.text) >= 40
     ]
-    if body_fs_samples:
+    has_bold_font_signal = bool(body_fs_samples) and any(p.is_bold for cp in cleaned_pages for p in cp.body_paragraphs)
+    if has_bold_font_signal:
         med_body_fs = float(np.median(body_fs_samples))
         for cp in cleaned_pages:
             for p in cp.body_paragraphs:
@@ -902,6 +929,41 @@ def clean_pages_and_infer_offset(
                     p.kind = "h2"
                 elif p.font_size >= med_body_fs * 0.94:
                     p.kind = "h3"
+    else:
+        # Scanned/OCR book fallback (where `is_bold` and `font_size` are unavailable):
+        # promote clear chapter openers (`h2`) and standalone all-caps subheadings (`h3`).
+        for cp in cleaned_pages:
+            for p_idx, p in enumerate(cp.body_paragraphs):
+                if p.kind != "p":
+                    continue
+                t_st = p.text.strip()
+                words_h = t_st.split()
+                if not (3 <= len(t_st) <= 95) or len(words_h) > 12:
+                    continue
+                if t_st[0].islower() or t_st.lower().startswith(("http://", "https://", "www.")):
+                    continue
+                if _DATE_ONLY_HEAD_RE.match(t_st) or _CAPTION_LINE_RE.match(t_st):
+                    continue
+                if t_st.endswith((",", ";", ":", "-", "–", "…", "...", "(")):
+                    continue
+                if re.search(r"[?!]\s+\S", t_st):
+                    continue
+                if t_st.endswith(".") and len(words_h) >= 4:
+                    continue
+                last_tok = re.sub(r"^[^A-Za-zÀ-ÿ0-9]+|[^A-Za-zÀ-ÿ0-9]+$", "", words_h[-1]).lower()
+                if last_tok in _dangling_end:
+                    continue
+                alpha_h = [c for c in t_st if c.isalpha()]
+                if len(alpha_h) < 4:
+                    continue
+                upper_share = sum(1 for c in alpha_h if c.isupper()) / len(alpha_h)
+                if _MAJOR_CHAPTER_HEAD_RE.match(t_st) and (p_idx <= 2 or upper_share >= 0.65):
+                    p.kind = "h2"
+                elif upper_share >= 0.80 and len(words_h) <= 10 and not ROMAN_RE.match(t_st):
+                    # Avoid promoting short running-header fragments or table-like digit lines
+                    digits_h = sum(1 for c in t_st if c.isdigit())
+                    if digits_h <= 2:
+                        p.kind = "h3"
     return cleaned_pages, offset
 
 
